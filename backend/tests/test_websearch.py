@@ -172,3 +172,52 @@ def test_unrelated_headlines_are_not_evidence_and_loose_ones_cannot_refute(monke
     assert "News: CBS News" not in stances                 # different story: dropped
     assert stances["News: Reuters"] == "NOT ENOUGH INFO"   # related, too loose to refute
     assert stances["News: DW"] == "SUPPORTS"
+
+
+def test_brave_articles_one_per_trusted_outlet_never_own_site(monkeypatch):
+    monkeypatch.setattr(websearch, "BRAVE_API_KEY", "test-key")
+    monkeypatch.setattr(websearch, "_brave", lambda query, bucket: (
+        ("ESA story", "https://www.bbc.com/news/esa", "BBC snippet"),          # own organisation
+        ("ESA votes", "https://www.reuters.com/science/esa", "Reuters snippet"),
+        ("ESA again", "https://www.reuters.com/world/esa-2", "Second Reuters"),  # same outlet
+        ("ESA blog", "https://random-blog.example/esa", "Blog"),                 # not trusted
+        ("ESA plan", "https://www.dw.com/en/esa", "DW snippet"),
+    ))
+    monkeypatch.setattr(websearch, "_read_page", lambda url: None)  # page unreadable: use snippet
+    found = websearch.brave_articles("ESA independence", exclude="bbc.co.uk")
+    assert [(item["name"], item["text"]) for item in found] == [
+        ("reuters.com", "Reuters snippet"), ("dw.com", "DW snippet")]
+
+
+def test_cross_check_uses_full_articles_when_brave_is_on(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(websearch, "BRAVE_API_KEY", "test-key")
+    monkeypatch.setattr(websearch, "_google_news", lambda *a: ())   # headlines worded differently: none match
+    monkeypatch.setattr(websearch, "brave_articles", lambda query, exclude="", limit=3: [
+        {"name": "Reuters", "title": "Europe space vote", "url": "https://reuters.com/a", "published": "",
+         "text": "Ministers backed a plan. European ministers voted to develop an independent astronaut programme."},
+        {"name": "DW", "title": "Cricket", "url": "https://dw.com/b", "published": "",
+         "text": "India won the cricket series on Sunday."},
+    ])
+    monkeypatch.setattr(detector, "_nli_scores", lambda premise, hypothesis: (
+        scores(0.92, 0.01) if "astronaut" in premise else scores(0.05, 0.1)))
+    result = detector.cross_check("Europe votes to develop independent astronaut programme", "bbc.com")
+    assert [o["name"] for o in result["reporting"]] == ["Reuters"]
+    assert "independent astronaut programme" in result["reporting"][0]["quote"]
+    assert result["disputing"] == []
+
+
+def test_brave_pauses_after_rate_limit(monkeypatch):
+    websearch._brave.cache_clear()
+    monkeypatch.setattr(websearch, "_brave_down_until", 0.0)
+    monkeypatch.setattr(websearch, "BRAVE_INTERVAL", 0)
+
+    def limited(url, **kw):
+        raise httpx.HTTPStatusError("429", request=httpx.Request("GET", url),
+                                    response=httpx.Response(429, request=httpx.Request("GET", url)))
+    monkeypatch.setattr(websearch, "_get", limited)
+    with pytest.raises(httpx.HTTPStatusError):
+        websearch._brave("q1", 0)
+    monkeypatch.setattr(websearch, "_get", lambda *a, **k: pytest.fail("called during the pause"))
+    with pytest.raises(httpx.HTTPError):
+        websearch._brave("q2", 0)

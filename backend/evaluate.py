@@ -32,6 +32,7 @@ from pathlib import Path
 
 import httpx
 
+import envfile  # noqa: F401 - loads backend/.env
 import detector
 import wikilocal
 

@@ -89,6 +89,20 @@ and whether the article's own text backs up its headline (NLI). Every link and r
 http(s) on ports 80/443, and never private, local or cloud-metadata addresses. Sites that block automated readers or
 need a login return a message asking the user to paste the text instead.
 
+## Private settings (API keys)
+Copy `backend/.env.example` to `backend/.env` and fill in the keys you have (all optional and free):
+`BRAVE_API_KEY` (Brave Search free plan), `FACTCHECK_KEY` (Google Fact Check Tools) and `WIKIPEDIA_CONTACT`.
+The backend reads the file when it starts (restart it after a change); values set in the real environment win.
+`.env` is in `.gitignore`: never commit it.
+
+## News links: cross-check with other outlets
+For a pasted link, the article's own site is never used as evidence. Its headline and first sentence are searched
+on Google News, and other trusted outlets reporting the same story are listed. With a Brave key, the top trusted
+articles about the story are also opened and searched for the sentence that matches the headline, so outlets that
+word their headlines differently still count (the quote is shown). Two or more confirming outlets give "Likely
+REAL"; satire sites answer "SATIRE: not real news"; fact-check sites answer with their own finding. Brave requests
+are spaced about a second apart (free-plan rate) and paused for 5 minutes after HTTP 429.
+
 ## Local Wikipedia copy (no rate limits)
 Wikipedia's online API limits how many requests one server can send. `python build_wikipedia_index.py` builds a
 local, searchable copy of English Wikipedia from the free Wikimedia dump on Hugging Face (`wikimedia/wikipedia`,
