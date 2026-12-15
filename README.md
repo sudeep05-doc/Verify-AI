@@ -15,6 +15,16 @@ The first verification downloads the style and NLI models from Hugging Face and 
 `DATABASE_URL` (Neon/Supabase Postgres URL for production), `FACTCHECK_KEY` (free Google Fact Check Tools key),
 `TEXT_MODEL`, `FAKE_LABEL` (check the model card for which label means fake), `COOKIE_SECURE=1` (HTTPS only).
 `WIKIPEDIA_CONTACT` (optional URL or email added to the Wikipedia User-Agent, as Wikimedia asks; reduces HTTP 429 throttling).
+`WIKIPEDIA_CACHE` (SQLite file for cached Wikipedia responses, default `backend/.cache/wikipedia.sqlite`; `0` disables),
+`WIKIPEDIA_CACHE_TTL` (seconds, default 7 days), `GDELT_TIMEOUT` (seconds, default 3), `FACTCHECK_WARMUP=0` (skip
+loading the models at server start).
+
+## Performance
+- Models are loaded once in the background when the server starts, so the first check is not slowed by loading.
+- Claims are checked in parallel (up to 4 at a time) while the experimental style model runs; at most 3 Wikipedia
+  requests are in flight, identical requests are shared, and responses are cached on disk, so repeat checks are fast
+  and give the same answer.
+- After a GDELT failure, GDELT is skipped for 5 minutes instead of every claim waiting for the same timeout.
 Wikipedia search/extract and recent-news search through the GDELT DOC API work without a key. The GDELT lookup
 searches the prior week; each source request has a 5-second timeout and results are cached in memory (LRU).
 Authenticated verification requests are limited to 6 per user per minute.

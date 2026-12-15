@@ -10,6 +10,14 @@ import detector
 from evaluate import score_predictions
 
 
+@pytest.fixture(autouse=True)
+def _reset_gdelt_cooldown(monkeypatch):
+    detector._gdelt_down_until = 0.0
+    monkeypatch.setattr(detector, "_wikipedia_cache", None)  # no disk cache in tests
+    yield
+    detector._gdelt_down_until = 0.0
+
+
 def nli_scores(label, score):
     """Mocked NLI probabilities with `score` on `label` and the rest split evenly."""
     key = {"SUPPORTS": "entailment", "REFUTES": "contradiction", "NOT ENOUGH INFO": "neutral"}[label]
@@ -191,7 +199,7 @@ def test_gdelt_news_search_is_cached_and_uses_one_week_timeout(monkeypatch):
     assert calls[0][1]["params"]["mode"] == "artlist"
     assert calls[0][1]["params"]["timespan"] == "1week"
     assert calls[0][1]["params"]["sort"] == "datedesc"
-    assert calls[0][1]["timeout"] == detector.SOURCE_TIMEOUT
+    assert calls[0][1]["timeout"] == detector.GDELT_TIMEOUT
     assert len(calls) == 1
 
 
@@ -463,7 +471,7 @@ def test_style_input_matches_model_card_title_content_format(monkeypatch):
     assert classifier_calls[0][1] == {
         "truncation": True,
         "max_length": 512,
-        "padding": "max_length",
+        "padding": True,
         "batch_size": 8,
     }
     assert detector._format_style_input("One sentence only.") == (
@@ -952,3 +960,84 @@ def test_subject_article_wins_a_conflict_with_a_related_article():
     # Without a decisive primary article the conflict stands.
     evidence[0]["_scores"] = nli_scores("NOT ENOUGH INFO", 0.9)
     assert detector._aggregate_stance([e["_scores"] for e in evidence])[0] == "SUPPORTS"
+
+
+# --- Speed: Wikipedia cache and shared in-flight requests ------------------------
+
+class _WikiResponse:
+    status_code = 200
+    headers = {}
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {"query": {"search": []}}
+
+
+def test_wikipedia_disk_cache_serves_repeat_requests(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(detector.httpx, "get", lambda *a, **k: calls.append(1) or _WikiResponse())
+    monkeypatch.setattr(detector, "_wikipedia_cache", detector._WikipediaCache(str(tmp_path / "w.sqlite"), 60))
+    params = {"action": "query", "list": "search", "srsearch": "DNA"}
+    assert detector._wikipedia_get(params, "test") == detector._wikipedia_get(params, "test")
+    assert len(calls) == 1
+
+
+def test_parallel_identical_wikipedia_requests_share_one_fetch(monkeypatch):
+    import threading as _threading
+    import time as _time
+    calls = []
+
+    def slow_get(*args, **kwargs):
+        calls.append(1)
+        _time.sleep(0.2)
+        return _WikiResponse()
+
+    monkeypatch.setattr(detector.httpx, "get", slow_get)
+    params = {"action": "query", "pageids": "123"}
+    results = []
+    threads = [_threading.Thread(target=lambda: results.append(detector._wikipedia_get(params, "t")))
+               for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(calls) == 1
+    assert len(results) == 4
+
+
+def test_gdelt_is_skipped_after_a_failure(monkeypatch):
+    calls = []
+
+    def fail(_query):
+        calls.append(1)
+        raise detector.httpx.ConnectTimeout("slow")
+
+    monkeypatch.setattr(detector, "_cached_gdelt_news", fail)
+    assert detector._gdelt_news("a") is None
+    assert detector._gdelt_news("b") is None
+    assert len(calls) == 1
+
+
+# --- Accuracy: plate tectonics paragraph ----------------------------------------
+
+PLATE_PARAGRAPH = (
+    "Plate tectonics is the scientific theory explaining how Earth's rigid outer shell, known as "
+    "the asthenosphere, is divided into several large and small tectonic plates that glide slowly "
+    "over the hotter, more fluid lithosphere beneath them. Driven largely by ocean currents, lunar "
+    "gravity, and heat escaping from Earth's crust, these plates move at rates of several meters "
+    "per year. Where plates collide, pull apart, or slide past one another, intense geological "
+    "activity occurs. These boundary interactions generate earthquakes, trigger volcanic eruptions, "
+    "build major mountain ranges like the Himalayas, and continuously reshape the distribution of "
+    "Earth's continents and ocean basins over a few decades."
+)
+
+
+def test_lowercase_topic_appositive_and_references_back_to_topic():
+    pairs = detector._claims_with_topics(PLATE_PARAGRAPH)
+    claims = [claim for claim, _topic in pairs]
+    assert len(claims) == 4
+    assert "known as the asthenosphere, is divided" in claims[0]  # not split at the appositive
+    assert {topic for _claim, topic in pairs} == {"Plate tectonics"}
+    assert all(detector._wikipedia_subject(claim, topic) == "Plate tectonics" for claim, topic in pairs)
