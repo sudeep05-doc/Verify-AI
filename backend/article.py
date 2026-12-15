@@ -162,6 +162,17 @@ def fetch_html(url, client=None, resolve=socket.getaddrinfo):
 
 _SKIP_TAGS = {"script", "style", "noscript", "nav", "header", "footer", "aside", "form", "figure", "svg"}
 _BLOCK_TAGS = {"p", "h1", "h2", "h3", "li", "blockquote"}
+_BOILERPLATE = re.compile(
+    r"community guidelines|be respectful|all rights reserved|subscribe|sign up for|sign in to|log in to|"
+    r"follow us|download the app|cookie|privacy policy|terms of (use|service)|advertisement|"
+    r"read more|also read|recommended for you|trending now|you may also like|copyright",
+    re.I,
+)
+
+
+def _looks_like_prose(text):
+    """A sentence, not a headline: ends like a sentence and has a verb-sized length."""
+    return bool(re.search(r"[.!?\"'\u201d)]$", text)) and len(text.split()) >= 10
 
 
 class _PageParser(HTMLParser):
@@ -180,6 +191,8 @@ class _PageParser(HTMLParser):
         self._buffer = []
         self._in_article = 0
         self.article_paragraphs = []
+        self._in_link = 0
+        self._link_chars = 0
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -196,9 +209,12 @@ class _PageParser(HTMLParser):
             self._skip += 1
         elif tag == "article":
             self._in_article += 1
+        elif tag == "a":
+            self._in_link += 1
         elif tag in _BLOCK_TAGS and not self._skip:
             self._block = tag
             self._buffer = []
+            self._link_chars = 0
 
     def handle_endtag(self, tag):
         if tag == "title":
@@ -211,9 +227,14 @@ class _PageParser(HTMLParser):
             self._skip = max(0, self._skip - 1)
         elif tag == "article":
             self._in_article = max(0, self._in_article - 1)
+        elif tag == "a":
+            self._in_link = max(0, self._in_link - 1)
         elif tag == self._block:
             text = re.sub(r"\s+", " ", "".join(self._buffer)).strip()
-            if tag == "p" or len(text) >= 80:
+            mostly_link = text and self._link_chars >= 0.6 * len(text)
+            if mostly_link or _BOILERPLATE.search(text):
+                pass  # "related stories" lists, menus, "community guidelines" and similar
+            elif tag == "p" or (len(text) >= 80 and _looks_like_prose(text)):
                 self.paragraphs.append(text)
                 if self._in_article:
                     self.article_paragraphs.append(text)
@@ -225,6 +246,8 @@ class _PageParser(HTMLParser):
             self.title += data
         elif self._in_json_ld or (self._block and not self._skip):
             self._buffer.append(data)
+            if self._block and self._in_link:
+                self._link_chars += len(data.strip())
 
 
 def _json_ld_fields(blobs):
@@ -242,6 +265,7 @@ def _json_ld_fields(blobs):
             kinds = kind if isinstance(kind, list) else [kind]
             if any(str(k).endswith(("Article", "NewsArticle", "Report", "BlogPosting")) for k in kinds):
                 found.setdefault("headline", item.get("headline"))
+                found.setdefault("body", item.get("articleBody"))
                 found.setdefault("date", item.get("datePublished"))
                 publisher = item.get("publisher")
                 if isinstance(publisher, dict):
@@ -256,6 +280,11 @@ def _fallback_extract(html):
     meta = parser.meta
     paragraphs = parser.article_paragraphs or parser.paragraphs
     text = "\n".join(p for p in paragraphs if len(p) >= 40)
+    body = _clean(ld.get("body") or "")
+    if len(body) >= MIN_TEXT_CHARS:
+        # The publisher's own copy of the article text: no menus or "related stories".
+        sentences = re.split(r"(?<=[a-z0-9)\"'\u201d][.!?])\s*(?=[A-Z\u201c\"][a-z]?)", body)
+        text = "\n".join(sentences)
     return {
         "title": ld.get("headline") or meta.get("og:title") or meta.get("twitter:title") or parser.title,
         "site": ld.get("site") or meta.get("og:site_name") or "",
