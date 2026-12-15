@@ -101,6 +101,22 @@ Tailscale, sign in, then `tailscale funnel --bg 8080`. Keep the Mac on power, aw
 should be reachable. For a paid server later, the `Dockerfile` builds the same app; build or copy the Wikipedia copy
 on the server (`requirements-build.txt`, `python build_wikipedia_dump.py`) and mount it at `WIKIPEDIA_LOCAL_PATH`.
 
+### Changing the site while it is live
+
+The live site runs in production mode and serves a built copy, so editing files never changes
+what visitors see until you publish.
+
+1. Work on a branch: `git checkout -b ui/my-change`.
+2. `scripts/dev.sh` starts the backend (port 8000) and the website (http://localhost:5173), both
+   reloading as you edit, with their own test database `backend/dev.db` (the live `verify.db` is
+   never used). The live site keeps running. Ctrl+C stops both. A second backend needs about 3 GB
+   more memory.
+3. Merge to `main`, then `scripts/publish.sh`: it checks that the website builds and the backend
+   starts (if not, nothing is restarted), restarts the live site (about 10-30 s offline), waits
+   until it is healthy and checks the public address.
+
+Do not run `npm run build` by hand while the site is live: it replaces the copy visitors are served.
+
 ### Daily database backup
 
 `scripts/backup-db.sh --install` backs up `backend/verify.db` (accounts, history, guest counts) every day at 03:00, or at the next wake if the Mac was asleep. Each copy is taken with SQLite's online backup (the site keeps running), integrity-checked, gzipped and kept for 14 days in `~/Backups/Verify-AI`. Run `scripts/backup-db.sh` for a backup now, `--remove` to stop the schedule.
