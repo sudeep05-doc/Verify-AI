@@ -101,6 +101,12 @@ Tailscale, sign in, then `tailscale funnel --bg 8080`. Keep the Mac on power, aw
 should be reachable. For a paid server later, the `Dockerfile` builds the same app; build or copy the Wikipedia copy
 on the server (`requirements-build.txt`, `python build_wikipedia_dump.py`) and mount it at `WIKIPEDIA_LOCAL_PATH`.
 
+### Daily database backup
+
+`scripts/backup-db.sh --install` backs up `backend/verify.db` (accounts, history, guest counts) every day at 03:00, or at the next wake if the Mac was asleep. Each copy is taken with SQLite's online backup (the site keeps running), integrity-checked, gzipped and kept for 14 days in `~/Backups/Verify-AI`. Run `scripts/backup-db.sh` for a backup now, `--remove` to stop the schedule.
+
+To restore: stop the server, then `gunzip -c ~/Backups/Verify-AI/verify-<date>.db.gz > backend/verify.db`, and start it again.
+
 ## Private settings (API keys)
 Copy `backend/.env.example` to `backend/.env` and fill in the keys you have (all optional and free):
 `BRAVE_API_KEY` (Brave Search free plan), `FACTCHECK_KEY` (Google Fact Check Tools) and `WIKIPEDIA_CONTACT`.
