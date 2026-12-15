@@ -1,5 +1,7 @@
 """Claim verification using free public evidence sources and a writing-style model."""
 import contextvars
+from collections import Counter
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -131,6 +133,34 @@ _DIRECTIONAL = re.compile(
 _TOPIC = contextvars.ContextVar("claim_topic", default="")
 
 # NLI thresholds for claim-level aggregation (max-evidence logic).
+# Switches for the ablation study in evaluate.py. Everything is on in production.
+FEATURES = {
+    "max_evidence": True,      # off: majority vote of passage stances
+    "sentence_premise": True,  # off: the first INTRO_CHARS characters of each page
+    "direction_check": True,   # reversed "A into B" claims
+    "amount_check": True,      # numbers and units compared with the source
+    "primary_override": True,  # the subject's own article settles conflicts
+}
+INTRO_CHARS = 1200
+
+
+@contextmanager
+def features(**flags):
+    """Temporarily switch pipeline features on or off (used by evaluate.py)."""
+    unknown = set(flags) - set(FEATURES)
+    if unknown:
+        raise ValueError(f"Unknown features: {sorted(unknown)}")
+    saved = dict(FEATURES)
+    FEATURES.update(flags)
+    _cached_wikipedia_for_topic.cache_clear()
+    try:
+        yield
+    finally:
+        FEATURES.clear()
+        FEATURES.update(saved)
+        _cached_wikipedia_for_topic.cache_clear()
+
+
 STRONG_STANCE = 0.6
 BLOCKING_STANCE = 0.5
 MAX_EVIDENCE_PAGES = 3
@@ -235,8 +265,18 @@ def _fake_probs(texts):
     ]
 
 
+# A sentence runs to . ! or ? but not through decimals (50.5%), titles (Dr.) or initials (J. K.).
+_SEGMENT = re.compile(
+    r"(?:(?<=\d)\.(?=\d)"
+    r"|\b(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|No)\.(?=\s)"
+    r"|(?<![A-Za-z])(?:[A-Z]\.){2,}(?=\s+[a-z0-9])"
+    r"|(?<![A-Za-z])[A-Z]\.(?=\s?[A-Z])"
+    r"|[^.!?\n])+[.!?]*\s*|\n+"
+)
+
+
 def _segments(text):
-    segments = re.findall(r"[^.!?\n]+[.!?]*\s*|\n+", text)
+    segments = _SEGMENT.findall(text)
     return segments if "".join(segments) == text else [text]
 
 
@@ -737,7 +777,7 @@ def _title_shares_entity(title, entity_terms):
 
 def _best_page_passage(claim, title, extract):
     """Return (score, premise) built from the page's 1-3 best-matching whole sentences."""
-    has_amounts = bool(quantities.find_quantities(claim))
+    has_amounts = FEATURES["amount_check"] and bool(quantities.find_quantities(claim))
     scored = [
         (
             _keyword_overlap_score(claim, sentence, title)
@@ -753,6 +793,8 @@ def _best_page_passage(claim, title, extract):
     if not scored:
         return 0.0, ""
     best = sorted(scored, key=lambda item: (-item[0], item[1]))[:MAX_PREMISE_SENTENCES]
+    if not FEATURES["sentence_premise"]:
+        return best[0][0], extract[:INTRO_CHARS]
     premise = " ".join(sentence for _, _, sentence in sorted(best, key=lambda item: item[1]))
     return best[0][0], premise
 
@@ -1014,6 +1056,11 @@ _SCORE_KEYS = {
 
 def _nli_scores(premise, hypothesis):
     """Return entailment/neutral/contradiction probabilities for premise -> hypothesis."""
+    return dict(_cached_nli_scores(premise, hypothesis))
+
+
+@lru_cache(maxsize=4096)
+def _cached_nli_scores(premise, hypothesis):
     classifier = _nli_classifier()
     with _nli_lock:
         outputs = classifier(
@@ -1029,7 +1076,7 @@ def _nli_scores(premise, hypothesis):
     for output in outputs:
         key = _SCORE_KEYS[_nli_label(output["label"], classifier)]
         scores[key] = max(scores[key], float(output["score"]))
-    return scores
+    return tuple(scores.items())
 
 
 def _classify_stance(premise, hypothesis):
@@ -1062,7 +1109,7 @@ def _direction_checked_scores(premise, claim, scores):
     swapped version is clearly entailed and the original is not, the passage counts
     as contradicting the claim.
     """
-    swapped = _swapped_claim(claim)
+    swapped = _swapped_claim(claim) if FEATURES["direction_check"] else None
     if not swapped:
         return scores
     for sentence in _split_evidence_sentences(premise) or [premise]:
@@ -1099,7 +1146,7 @@ def _amount_checked_scores(scores, comparisons, any_agreement):
     simply be about a different measurement than the mismatching sentence.
     """
     mismatches = [item for item in comparisons if not item.agrees]
-    if not mismatches or any_agreement:
+    if not FEATURES["amount_check"] or not mismatches or any_agreement:
         return scores
     worst = max(mismatches, key=lambda item: item.factor)
     contradiction = max(scores["contradiction"], quantities.mismatch_confidence(worst.factor))
@@ -1130,7 +1177,7 @@ def _primary_override(label, confidence, evidence):
     E.g. "Photosynthesis" contradicts a reversed claim while "Artificial
     photosynthesis" (a different topic) appears to support it.
     """
-    if label != "CONFLICTING":
+    if label != "CONFLICTING" or not FEATURES["primary_override"]:
         return label, confidence
     primary = [item["_scores"] for item in evidence if item.get("_primary")]
     if not primary:
@@ -1152,6 +1199,8 @@ def _aggregate_stance(evidence_scores):
     """
     if not evidence_scores:
         return "NOT ENOUGH INFO", 0.0
+    if not FEATURES["max_evidence"]:
+        return _majority_stance(evidence_scores)
     entailment = max(scores["entailment"] for scores in evidence_scores)
     contradiction = max(scores["contradiction"] for scores in evidence_scores)
     if entailment >= STRONG_STANCE and contradiction < BLOCKING_STANCE:
@@ -1161,6 +1210,18 @@ def _aggregate_stance(evidence_scores):
     if entailment >= STRONG_STANCE or contradiction >= STRONG_STANCE:
         return "CONFLICTING", max(entailment, contradiction)
     return "NOT ENOUGH INFO", max(scores["neutral"] for scores in evidence_scores)
+
+
+def _majority_stance(evidence_scores):
+    """Ablation baseline: the most common passage stance wins (ties: not enough info)."""
+    votes = Counter(_passage_stance(scores) for scores in evidence_scores)
+    ranked = votes.most_common()
+    if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+        label = "NOT ENOUGH INFO"
+    else:
+        label = ranked[0][0]
+    key = _SCORE_KEYS[label]
+    return label, max(scores[key] for scores in evidence_scores)
 
 
 def _evidence_status(label, evidence, source_error):
@@ -1182,30 +1243,15 @@ def _public_evidence(evidence):
     ]
 
 
-def _check_claim(claim):
-    normalized_claim = normalize_claim(claim)
-    retrieval_result = _retrieve_evidence(normalized_claim)
-    source_error = getattr(retrieval_result, "source_error", False)
-    retrieved = list(retrieval_result)
-    reason, entity_news = _reportedness_check(claim, normalized_claim, retrieved)
-    known_urls = {item["url"] for item in retrieved}
-    for title, url, domain, published in entity_news:
-        if url not in known_urls:
-            retrieved.append({
-                "source": f"GDELT: {domain}",
-                "url": url,
-                "snippet": title,
-                "_published": published,
-            })
-            known_urls.add(url)
-
-    comparisons = [_amount_comparisons(normalized_claim, item) for item in retrieved]
+def _score_passages(claim, retrieved):
+    """NLI scores (with the direction and amount checks) for each retrieved passage."""
+    comparisons = [_amount_comparisons(claim, item) for item in retrieved]
     any_agreement = any(item.agrees for found in comparisons for item in found)
     evidence = []
     for item, compared in zip(retrieved, comparisons):
         # The premise is exactly the snippet shown in the UI.
-        scores = _nli_scores(item["snippet"], normalized_claim)
-        scores = _direction_checked_scores(item["snippet"], normalized_claim, scores)
+        scores = _nli_scores(item["snippet"], claim)
+        scores = _direction_checked_scores(item["snippet"], claim, scores)
         scores = _amount_checked_scores(scores, compared, any_agreement)
         note = (
             "The source states the reverse direction of this claim."
@@ -1224,6 +1270,44 @@ def _check_claim(claim):
             "_primary": item.get("_primary", False),
             "_title": item.get("_title", ""),
         })
+    return evidence
+
+
+def verify_with_evidence(claim, passages):
+    """Label a claim against given passages instead of retrieved ones (evaluate.py).
+
+    passages: list of {"snippet": str, "title": str (optional)}.
+    """
+    claim = normalize_claim(claim)
+    retrieved = [
+        {"source": "given", "url": "", "snippet": item["snippet"], "_title": item.get("title", "")}
+        for item in passages if item.get("snippet", "").strip()
+    ]
+    evidence = _score_passages(claim, retrieved)
+    if not evidence:
+        return "NOT ENOUGH INFO", 0.0
+    label, confidence = _aggregate_stance([item["_scores"] for item in evidence])
+    return _primary_override(label, confidence, evidence)
+
+
+def _check_claim(claim):
+    normalized_claim = normalize_claim(claim)
+    retrieval_result = _retrieve_evidence(normalized_claim)
+    source_error = getattr(retrieval_result, "source_error", False)
+    retrieved = list(retrieval_result)
+    reason, entity_news = _reportedness_check(claim, normalized_claim, retrieved)
+    known_urls = {item["url"] for item in retrieved}
+    for title, url, domain, published in entity_news:
+        if url not in known_urls:
+            retrieved.append({
+                "source": f"GDELT: {domain}",
+                "url": url,
+                "snippet": title,
+                "_published": published,
+            })
+            known_urls.add(url)
+
+    evidence = _score_passages(normalized_claim, retrieved)
 
     if reason:
         evidence_status, evidence_reason = _evidence_status(
@@ -1466,6 +1550,32 @@ def _style_scores(text, segments, indices):
     if indices:
         scores[indices[0]] = full_score
     return full_score, scores
+
+
+def headline_check(headline, body):
+    """Does an article's own text back up its headline? (clickbait / misleading headlines)
+
+    Returns {"result": "matches" | "contradicts" | "unclear", "quote": str, "scores": {...}}
+    or None when there is no headline or body.
+    """
+    headline = re.sub(r"\s+", " ", headline or "").strip()
+    if not headline or not body:
+        return None
+    _, premise = _best_page_passage(headline, "", body)
+    if not premise:
+        return {"result": "unclear", "quote": "", "scores": {}}
+    scores = _nli_scores(premise, headline)
+    if scores["entailment"] >= STRONG_STANCE and scores["contradiction"] < BLOCKING_STANCE:
+        result = "matches"
+    elif scores["contradiction"] >= STRONG_STANCE and scores["entailment"] < BLOCKING_STANCE:
+        result = "contradicts"
+    else:
+        result = "unclear"
+    return {
+        "result": result,
+        "quote": _quote(premise),
+        "scores": {key: round(value, 4) for key, value in scores.items()},
+    }
 
 
 def _verify_with_topic(claim, topic):

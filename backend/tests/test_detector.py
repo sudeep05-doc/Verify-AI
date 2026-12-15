@@ -7,12 +7,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import detector
-from evaluate import score_predictions
+import evaluate
 
 
 @pytest.fixture(autouse=True)
 def _reset_gdelt_cooldown(monkeypatch, request):
     detector._gdelt_down_until = 0.0
+    detector._cached_nli_scores.cache_clear()
     if "real_model" not in request.node.name:
         # Mocked tests never touch the disk cache; live tests may use it (fewer HTTP 429s).
         monkeypatch.setattr(detector, "_wikipedia_cache", None)
@@ -594,10 +595,13 @@ def test_overall_verdict_aggregates_supported_and_refuted_claims():
 
 
 def test_fever_evaluation_reports_accuracy_and_three_class_macro_f1():
-    accuracy, macro_f1 = score_predictions(
+    result = evaluate.score(
         ["SUPPORTS", "REFUTES", "NOT ENOUGH INFO"],
         ["SUPPORTS", "SUPPORTS", "NOT ENOUGH INFO"],
+        ["NOT ENOUGH INFO", "REFUTES", "SUPPORTS"],
+        seed=1,
     )
+    accuracy, macro_f1 = result["accuracy"], result["macro_f1"]
 
     assert accuracy == 2 / 3
     assert macro_f1 == pytest.approx(5 / 9)
@@ -1043,3 +1047,16 @@ def test_lowercase_topic_appositive_and_references_back_to_topic():
     assert "known as the asthenosphere, is divided" in claims[0]  # not split at the appositive
     assert {topic for _claim, topic in pairs} == {"Plate tectonics"}
     assert all(detector._wikipedia_subject(claim, topic) == "Plate tectonics" for claim, topic in pairs)
+
+
+def test_sentences_are_not_split_inside_decimals_titles_or_initials():
+    text = (
+        "A new plan projects reductions of 50.5% by 2030, against a target of 63%. "
+        "Dr. Smith agreed. J. K. Rowling wrote it. The U.S. economy grew!"
+    )
+    assert detector._segments(text) == [
+        "A new plan projects reductions of 50.5% by 2030, against a target of 63%. ",
+        "Dr. Smith agreed. ",
+        "J. K. Rowling wrote it. ",
+        "The U.S. economy grew!",
+    ]

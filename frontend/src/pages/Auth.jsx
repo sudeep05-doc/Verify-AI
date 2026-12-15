@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Link, Navigate, useNavigate } from 'react-router-dom'
+import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../auth.jsx'
 import { Icon, Logo } from '../ui.jsx'
 
@@ -19,13 +19,18 @@ export default function Auth({ mode }) {
   const su = mode === 'signup'
   const { user, login, signup } = useAuth()
   const nav = useNavigate()
+  const [params] = useSearchParams()
+  // Where to go after logging in (only paths on this site).
+  const nextParam = params.get('next') || ''
+  const next = /^\/(?!\/)/.test(nextParam) ? nextParam : '/dashboard'
+  const keep = next !== '/dashboard' ? `?next=${encodeURIComponent(next)}` : ''
   const [f, setF] = useState({ name: '', email: '', password: '' })
   const [err, setErr] = useState(''), [busy, setBusy] = useState(false), [show, setShow] = useState(false)
-  if (user) return <Navigate to="/dashboard" replace />
+  if (user) return <Navigate to={next} replace />
   const set = k => e => setF({ ...f, [k]: e.target.value })
   const submit = async e => {
     e.preventDefault(); setBusy(true); setErr('')
-    try { await (su ? signup(f) : login({ email: f.email, password: f.password })); nav('/dashboard') }
+    try { await (su ? signup(f) : login({ email: f.email, password: f.password })); nav(next) }
     catch (x) { setErr(x.message); setBusy(false) }
   }
   const s = strength(f.password)
@@ -34,7 +39,7 @@ export default function Auth({ mode }) {
       <header className="px-3 pt-4 sm:px-5">
         <div className="glass mx-auto flex max-w-6xl items-center rounded-2xl px-4 py-2.5">
           <Logo />
-          <Link to={su ? '/login' : '/signup'} className="ml-auto rounded-lg px-3 py-2 text-sm font-semibold text-brand hover:bg-white">
+          <Link to={(su ? '/login' : '/signup') + keep} className="ml-auto rounded-lg px-3 py-2 text-sm font-semibold text-brand hover:bg-white">
             {su ? 'Log in' : 'Create account'}
           </Link>
         </div>
@@ -50,8 +55,8 @@ export default function Auth({ mode }) {
           </div>
 
           <div className="mt-6 grid grid-cols-2 rounded-xl bg-slate-100/80 p-1 text-sm font-semibold">
-            <Link to="/login" className={`rounded-lg py-2 text-center transition ${!su ? 'bg-white text-brand shadow-sm' : 'text-mut hover:text-ink'}`}>Log in</Link>
-            <Link to="/signup" className={`rounded-lg py-2 text-center transition ${su ? 'bg-white text-brand shadow-sm' : 'text-mut hover:text-ink'}`}>Sign up</Link>
+            <Link to={"/login" + keep} className={`rounded-lg py-2 text-center transition ${!su ? 'bg-white text-brand shadow-sm' : 'text-mut hover:text-ink'}`}>Log in</Link>
+            <Link to={"/signup" + keep} className={`rounded-lg py-2 text-center transition ${su ? 'bg-white text-brand shadow-sm' : 'text-mut hover:text-ink'}`}>Sign up</Link>
           </div>
 
           <form onSubmit={submit} className="mt-6 space-y-4">
@@ -82,8 +87,8 @@ export default function Auth({ mode }) {
             </button>
           </form>
           <p className="mt-5 text-center text-sm text-mut">
-            {su ? <>Already registered? <Link className="font-semibold text-brand hover:underline" to="/login">Log in</Link></>
-              : <>New here? <Link className="font-semibold text-brand hover:underline" to="/signup">Create an account</Link></>}
+            {su ? <>Already registered? <Link className="font-semibold text-brand hover:underline" to={"/login" + keep}>Log in</Link></>
+              : <>New here? <Link className="font-semibold text-brand hover:underline" to={"/signup" + keep}>Create an account</Link></>}
           </p>
         </div>
       </main>

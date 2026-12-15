@@ -1,5 +1,5 @@
 import time
-from sqlalchemy import JSON, Float, ForeignKey, String, Text
+from sqlalchemy import JSON, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from db import Base
@@ -47,3 +47,11 @@ class CheckInput(Base):
     url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
     file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)  # object-storage key
     mime: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
+
+class GuestUsage(Base):
+    """Free checks used without an account, per guest cookie and per IP address per day."""
+    __tablename__ = "guest_usage"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)  # sha256 of the guest token or ip+day
+    count: Mapped[int] = mapped_column(Integer, default=0)
+    updated: Mapped[float] = mapped_column(Float, default=time.time)

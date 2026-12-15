@@ -1,4 +1,4 @@
-"""Verify AI API: accounts, text verification, history, stats."""
+"""Verify AI API: accounts, text and news-link verification, history, stats."""
 import hashlib, logging, os, re, secrets, threading, time
 from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -8,14 +8,24 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+import article as articles
 import detector
 from auth import check_pw, hash_pw, throttle
 from db import Base, engine, get_db
-from models import Check, CheckInput, User, UserSession
+from models import Check, CheckInput, GuestUsage, User, UserSession
 
 Base.metadata.create_all(engine)  # add Alembic migrations once the schema stabilises
 SESSION_SECONDS = 14 * 86400
 SECURE_COOKIE = os.getenv("COOKIE_SECURE") == "1"
+# Visitors without an account get a few free checks (per browser), with a daily cap per IP address
+# so clearing cookies doesn't give unlimited checks; a whole classroom behind one IP still fits.
+GUEST_FREE_CHECKS = int(os.getenv("GUEST_FREE_CHECKS", "2"))
+GUEST_IP_DAILY = int(os.getenv("GUEST_IP_DAILY", "20"))
+GUEST_COOKIE_SECONDS = 365 * 86400
+GUEST_LIMIT_MESSAGE = (
+    f"You've used your {GUEST_FREE_CHECKS} free checks. "
+    "Create a free account or log in to keep verifying."
+)
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
 app = FastAPI(title="Verify AI")
@@ -37,8 +47,13 @@ class LoginIn(BaseModel):
     email: str = Field(max_length=120)
     password: str = Field(max_length=128)
 
+MIN_TEXT = 30
+
+
 class VerifyIn(BaseModel):
-    text: str = Field(min_length=30, max_length=8000)
+    # Either text to check or a link to a news article.
+    text: str | None = Field(default=None, max_length=8000)
+    url: str | None = Field(default=None, max_length=2000)
 
 class NameIn(BaseModel):
     name: str = Field(min_length=1, max_length=60)
@@ -70,9 +85,81 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
     raise HTTPException(401, "Please log in.")
 
 
+def optional_user(request: Request, db: Session = Depends(get_db)) -> User | None:
+    try:
+        return current_user(request, db)
+    except HTTPException:
+        return None
+
+
+def _guest_keys(request: Request, response: Response):
+    """(browser key, ip-per-day key); gives the browser a guest token on its first visit."""
+    token = request.cookies.get("gid")
+    if not token:
+        token = secrets.token_urlsafe(24)
+        response.set_cookie("gid", token, max_age=GUEST_COOKIE_SECONDS, httponly=True,
+                            samesite="lax", secure=SECURE_COOKIE)
+    ip = request.client.host if request.client else "unknown"
+    return sha("guest:" + token), sha(f"ip:{ip}:{time.strftime('%Y-%m-%d', time.gmtime())}")
+
+
+def _guest_used(db: Session, key: str) -> int:
+    row = db.get(GuestUsage, key)
+    return row.count if row else 0
+
+
+def guest_status(request: Request, response: Response, db: Session):
+    browser_key, ip_key = _guest_keys(request, response)
+    used = _guest_used(db, browser_key)
+    blocked = _guest_used(db, ip_key) >= GUEST_IP_DAILY
+    remaining = 0 if blocked else max(0, GUEST_FREE_CHECKS - used)
+    return {"limit": GUEST_FREE_CHECKS, "used": min(used, GUEST_FREE_CHECKS), "remaining": remaining}, (browser_key, ip_key)
+
+
+def _count_guest_check(db: Session, keys):
+    for key in keys:
+        row = db.get(GuestUsage, key) or GuestUsage(key=key, count=0)
+        row.count += 1
+        row.updated = time.time()
+        db.add(row)
+    db.commit()
+
+
 def check_out(c: Check):
     text = next((i.content for i in c.inputs if i.kind == "text"), "")
+    if not text:
+        # Link checks are listed by the article's headline (or the link itself).
+        link = next((i.url for i in c.inputs if i.kind == "url"), "")
+        text = (c.result.get("source") or {}).get("title") or link or ""
     return {"id": c.id, "created": c.created, "input_type": c.input_type, "text": text, **c.result}
+
+
+def _headline_signal(headline):
+    if not headline or headline["result"] == "unclear":
+        return None
+    if headline["result"] == "contradicts":
+        return {"kind": "headline", "tone": "bad",
+                "text": "The headline is not backed up by the article's own text. It may be misleading."}
+    return {"kind": "headline", "tone": "good", "text": "The headline matches what the article itself says."}
+
+
+def analyze_link(url: str):
+    """Fetch the article, check its claims (headline first) and add link-specific notes."""
+    try:
+        page = articles.fetch_article(url)
+    except articles.ArticleError as error:
+        raise HTTPException(422, str(error)) from error
+    title = page.title.strip()
+    if title and title[-1] not in ".!?":
+        title += "."
+    result = detector.analyze(f"{title}\n\n{page.text}" if title else page.text)
+    headline = detector.headline_check(page.title, page.text)
+    source = page.to_dict()
+    source["headline"] = headline
+    if signal := _headline_signal(headline):
+        source["signals"] = [signal, *source["signals"]]
+    result["source"] = source
+    return page, result
 
 
 @app.post("/api/signup")
@@ -141,14 +228,32 @@ def delete_account(body: ConfirmIn, resp: Response, u: User = Depends(current_us
     return {"ok": True}
 
 
+@app.get("/api/guest")
+def guest(request: Request, response: Response, db: Session = Depends(get_db)):
+    """How many free checks a visitor without an account has left."""
+    return guest_status(request, response, db)[0]
+
+
 @app.post("/api/verify")
-def verify(body: VerifyIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session = Depends(get_db),
+           request: Request = None, response: Response = None):
     try:
+        url = (body.url or "").strip()
+        text = (body.text or "").strip()
+        if not url and len(text) < MIN_TEXT:
+            raise HTTPException(422, f"Please enter at least {MIN_TEXT} characters, or a news link.")
+        if u is None:
+            return verify_as_guest(url, text, request, response, db)
         throttle(f"verify:{u.id}", 6, 60)
-        text = body.text.strip()
-        result = detector.analyze(text)  # sync endpoint: runs in a worker thread
-        c = Check(user_id=u.id, input_type="text", verdict=result["verdict"], probability=result["probability"],
-                  result=result, inputs=[CheckInput(kind="text", content=text)])
+        # Sync endpoint: runs in a worker thread.
+        if url:
+            page, result = analyze_link(url)
+            kind, inputs = "url", [CheckInput(kind="url", url=page.final_url, content=page.text)]
+        else:
+            result = detector.analyze(text)
+            kind, inputs = "text", [CheckInput(kind="text", content=text)]
+        c = Check(user_id=u.id, input_type=kind, verdict=result["verdict"], probability=result["probability"],
+                  result=result, inputs=inputs)
         db.add(c); db.commit()
         return check_out(c)
     except HTTPException:
@@ -163,6 +268,31 @@ def verify(body: VerifyIn, u: User = Depends(current_user), db: Session = Depend
             status_code=503,
             detail="Verification is temporarily unavailable. Please try again later.",
         ) from error
+
+
+def _analyze(url: str, text: str):
+    if url:
+        page, result = analyze_link(url)
+        return "url", page.text, result
+    return "text", text, detector.analyze(text)
+
+
+def verify_as_guest(url: str, text: str, request: Request, response: Response, db: Session):
+    """Free checks without an account: not saved to any history, limited per browser and IP."""
+    status, keys = guest_status(request, response, db)
+    if status["remaining"] <= 0:
+        raise HTTPException(403, GUEST_LIMIT_MESSAGE)
+    ip = request.client.host if request.client else "unknown"
+    throttle(f"verify:guest:{ip}", 6, 60)
+    kind, content, result = _analyze(url, text)
+    # Only successful checks count, so a broken link doesn't use up a free check.
+    _count_guest_check(db, keys)
+    left = status["remaining"] - 1
+    shown = content if kind == "text" else (result.get("source") or {}).get("title") or url
+    return {
+        "id": None, "created": time.time(), "input_type": kind, "text": shown, **result,
+        "guest": {"limit": GUEST_FREE_CHECKS, "used": GUEST_FREE_CHECKS - left, "remaining": left},
+    }
 
 
 @app.get("/api/history")
