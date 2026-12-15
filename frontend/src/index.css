@@ -1,0 +1,8 @@
+@import "tailwindcss";
+@theme {
+  --color-ink: #0f1b2d; --color-paper: #f3f5f7; --color-line: #dde2e8; --color-mut: #5b6677;
+  --color-bad: #b8322a; --color-ok: #1f7a4d; --color-warn: #9a6200;
+  --font-serif: "Source Serif 4", Georgia, serif; --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+}
+body { @apply bg-paper text-ink font-sans; }
+:focus-visible { outline: 3px solid #ffe14d; outline-offset: 2px; box-shadow: 0 0 0 1px #0f1b2d; }

@@ -1,0 +1,49 @@
+import time
+from sqlalchemy import JSON, Float, ForeignKey, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from db import Base
+
+JSONType = JSON().with_variant(JSONB(), "postgresql")
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(60))
+    email: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    pw_hash: Mapped[str] = mapped_column(String(200))
+    created: Mapped[float] = mapped_column(Float, default=time.time)
+    sessions = relationship("UserSession", cascade="all, delete-orphan")
+    checks = relationship("Check", cascade="all, delete-orphan")
+
+
+class UserSession(Base):
+    __tablename__ = "sessions"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires: Mapped[float] = mapped_column(Float)
+
+
+class Check(Base):
+    """One verification request. It can have several inputs (text now; image, pdf, url later)."""
+    __tablename__ = "checks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    input_type: Mapped[str] = mapped_column(String(10), default="text")  # text | image | pdf | url | mixed
+    verdict: Mapped[str] = mapped_column(String(20))
+    probability: Mapped[float] = mapped_column(Float)
+    result: Mapped[dict] = mapped_column(JSONType)  # flexible: sentence scores now, image scores later
+    created: Mapped[float] = mapped_column(Float, default=time.time)
+    inputs = relationship("CheckInput", cascade="all, delete-orphan", lazy="selectin")
+
+
+class CheckInput(Base):
+    __tablename__ = "check_inputs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    check_id: Mapped[int] = mapped_column(ForeignKey("checks.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(10))  # text | image | pdf | url
+    content: Mapped[str | None] = mapped_column(Text, nullable=True)  # text or extracted text
+    url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)  # object-storage key
+    mime: Mapped[str | None] = mapped_column(String(100), nullable=True)
