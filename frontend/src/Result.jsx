@@ -249,6 +249,7 @@ function SourceCard({ s }) {
               <li key={i} className="text-sm">
                 <a href={o.url} target="_blank" rel="noopener noreferrer nofollow" className="font-semibold text-brand underline">{o.name}</a>
                 <span className="text-mut">: {o.title}</span>
+                {o.quote && <p className="mt-1 border-l-2 border-line pl-3 text-mut">&ldquo;{o.quote}&rdquo;</p>}
               </li>
             ))}
           </ul>

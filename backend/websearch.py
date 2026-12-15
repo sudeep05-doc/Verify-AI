@@ -343,10 +343,33 @@ def news_headlines(query, limit=MAX_NEWS, exclude=""):
 BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
 
 
+# The free plan allows about one request per second: requests queue up behind each other,
+# and after HTTP 429 (or a used-up monthly quota) Brave is skipped for a while.
+_brave_lock = threading.Lock()
+_brave_last = 0.0
+_brave_down_until = 0.0
+BRAVE_INTERVAL = 1.1
+BRAVE_COOLDOWN = 300
+
+
 @lru_cache(maxsize=256)
 def _brave(query, _bucket):
-    response = _get(BRAVE_URL, params={"q": query[:300], "count": 10, "safesearch": "strict"},
-                    headers={"X-Subscription-Token": BRAVE_API_KEY, "Accept": "application/json"})
+    global _brave_last, _brave_down_until
+    if time.time() < _brave_down_until:
+        raise httpx.HTTPError("Brave Search is rate-limiting us; skipped for now")
+    with _brave_lock:
+        wait = _brave_last + BRAVE_INTERVAL - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            response = _get(BRAVE_URL, params={"q": query[:300], "count": 10, "safesearch": "strict"},
+                            headers={"X-Subscription-Token": BRAVE_API_KEY, "Accept": "application/json"})
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code in (402, 429):
+                _brave_down_until = time.time() + BRAVE_COOLDOWN
+            raise
+        finally:
+            _brave_last = time.time()
     results = response.json().get("web", {}).get("results", [])
     return tuple(
         (item.get("title", ""), item.get("url", ""), re.sub(r"<[^>]+>", "", unescape(item.get("description", ""))))
@@ -386,6 +409,40 @@ def web_pages(claim, query, best_passage, limit=MAX_WEB_PAGES, exclude=""):
             "_title": (page.title if page else title) or "",
         })
     return [item for item in evidence if item["snippet"]]
+
+
+def brave_articles(query, exclude="", limit=3):
+    """Full articles from other trusted sites for a story, for cross-checking a news link.
+
+    One article per organisation, never from `exclude` (the article being checked).
+    Returns [{name, title, url, text}]; empty without a key.
+    """
+    if not BRAVE_API_KEY:
+        return []
+    results, seen = [], set()
+    for title, url, snippet in _brave(query, _time_bucket()):
+        domain = domain_of(url)
+        if not is_trusted(domain) or same_site(domain, exclude) or site_key(domain) in seen:
+            continue
+        seen.add(site_key(domain))
+        results.append((title, url, snippet))
+        if len(results) >= limit:
+            break
+    if not results:
+        return []
+    with ThreadPoolExecutor(max_workers=len(results)) as pool:
+        pages = list(pool.map(_read_page, [url for _, url, _ in results]))
+    found = []
+    for (title, url, snippet), page in zip(results, pages):
+        text = page.text if page is not None else ""
+        found.append({
+            "name": (page.site if page is not None and page.site else "") or domain_of(url),
+            "title": (page.title if page is not None and page.title else title),
+            "url": url,
+            "text": text or snippet,
+            "published": page.published if page is not None else "",
+        })
+    return [item for item in found if item["text"]]
 
 
 # ---------------------------------------------------------------- all together

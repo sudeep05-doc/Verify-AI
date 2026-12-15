@@ -1,6 +1,7 @@
 """Verify AI API: accounts, text and news-link verification, history, stats."""
 import hashlib, logging, os, re, secrets, threading, time
 from pathlib import Path
+import envfile  # noqa: F401 - loads backend/.env before the settings below are read
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles

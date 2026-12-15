@@ -1774,13 +1774,63 @@ def cross_check(headline, own_domain, lead=""):
             "title": item["snippet"],
             "url": item["url"],
             "published": item.get("_published", ""),
+            "_domain": item.get("_domain", ""),
         }
         if (scores["contradiction"] >= 0.6 and scores["contradiction"] > scores["entailment"]
                 and overlap >= HEADLINE_REFUTES):  # only a close match can dispute the story
             result["disputing"].append(outlet)
         elif scores["entailment"] >= SAME_STORY or overlap >= 0.6:
             result["reporting"].append(outlet)
+    _cross_check_articles(result, statements, own_domain)
+    for outlet in result["reporting"] + result["disputing"]:
+        outlet.pop("_domain", None)
     return result
+
+
+def _cross_check_articles(result, statements, own_domain):
+    """With a Brave key: read other trusted outlets' full articles about the story and look in
+    each for the sentences that match the headline or first sentence (much stronger than
+    comparing two headlines worded differently)."""
+    if not websearch.BRAVE_API_KEY:
+        return
+    try:
+        articles = websearch.brave_articles(statements[0], exclude=own_domain)
+    except (httpx.HTTPError, ValueError, KeyError) as error:
+        logger.warning("Cross-check article search failed (%s)", type(error).__name__)
+        return
+    result["searched"] = True
+    by_site = {
+        websearch.site_key(outlet.get("_domain") or websearch.domain_of(outlet["url"])): outlet
+        for outlet in result["reporting"] + result["disputing"]
+    }
+    for found in articles:
+        best = None
+        for statement in statements:
+            _, passage = _best_page_passage(statement, found["title"], found["text"])
+            if not passage:
+                continue
+            scores = _nli_scores(passage, statement)
+            if best is None or max(scores["entailment"], scores["contradiction"]) > max(
+                best[1]["entailment"], best[1]["contradiction"]
+            ):
+                best = (passage, scores)
+        if best is None:
+            continue
+        passage, scores = best
+        outlet = {
+            "name": found["name"], "title": found["title"], "url": found["url"],
+            "published": found.get("published", ""), "quote": _quote(passage),
+        }
+        site = websearch.site_key(websearch.domain_of(found["url"]))
+        if scores["entailment"] >= STRONG_STANCE and scores["entailment"] > scores["contradiction"]:
+            if site in by_site and by_site[site] in result["disputing"]:
+                result["disputing"].remove(by_site[site])
+            if site in by_site and by_site[site] in result["reporting"]:
+                by_site[site].update(quote=outlet["quote"])   # same outlet: add the article quote
+            else:
+                result["reporting"].append(outlet)
+        elif scores["contradiction"] >= 0.7 and site not in by_site:
+            result["disputing"].append(outlet)
 
 
 def warm_up():
