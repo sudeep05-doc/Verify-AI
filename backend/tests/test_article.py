@@ -179,3 +179,16 @@ def test_headline_check(monkeypatch):
     })
     assert detector.headline_check("Council approves new park", body)["result"] == "matches"
     assert detector.headline_check("", body) is None
+
+
+def test_author_bios_teasers_and_read_more_are_not_article_text(monkeypatch):
+    monkeypatch.setattr(article, "trafilatura", None)
+    page = ("<html><head><title>Bribe plot</title></head><body><article>"
+            "<p>Mahender Singh Manral is an Assistant Editor with the national bureau of The Indian Express. "
+            "He is k... Read More The CBI has arrested three Enforcement Directorate officers for allegedly "
+            "demanding a bribe of Rs 90 lakh from a Delhi-based businessman.</p>"
+            "<p>The officers were posted at the agency's Visakhapatnam sub-zonal office, officials said on Tuesday.</p>"
+            "</article></body></html>")
+    text = article.extract(page, "https://news.example/bribe")["text"]
+    assert text.startswith("The CBI has arrested three Enforcement Directorate officers")
+    assert "Assistant Editor" not in text and "He is k" not in text and "Read More" not in text

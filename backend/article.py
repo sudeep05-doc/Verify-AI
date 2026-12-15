@@ -170,6 +170,24 @@ _BOILERPLATE = re.compile(
 )
 
 
+_NOT_ARTICLE = re.compile(
+    r"^(?:read more|advertisement|also read|story continues below)\b"
+    r"|\bis an? (?:senior |chief |deputy |special |principal )?(?:assistant |associate )?"
+    r"(?:editor|correspondent|reporter|journalist|writer|columnist|contributor)\b"
+    r"|visitor analytics|visitor ids?\b|service url|cookies?\b|\bjavascript\b",
+    re.I,
+)
+
+
+def _article_line(line, title):
+    """A sentence of the story: not a byline/author bio, a "Read More" link, a cut-off
+    teaser ("He is k..."), a cookie notice or a repeat of the headline."""
+    return (
+        len(line) >= MIN_LINE_CHARS and len(line.split()) >= 6 and line.casefold() != title.casefold()
+        and not line.endswith(("...", "\u2026")) and not _NOT_ARTICLE.search(line) and not _BOILERPLATE.search(line)
+    )
+
+
 def _looks_like_prose(text):
     """A sentence, not a headline: ends like a sentence and has a verb-sized length."""
     return bool(re.search(r"[.!?\"'\u201d)]$", text)) and len(text.split()) >= 10
@@ -232,7 +250,7 @@ class _PageParser(HTMLParser):
         elif tag == self._block:
             text = re.sub(r"\s+", " ", "".join(self._buffer)).strip()
             mostly_link = text and self._link_chars >= 0.6 * len(text)
-            if mostly_link or _BOILERPLATE.search(text):
+            if mostly_link or (_BOILERPLATE.search(text) and len(text) < 160):   # long blocks are split later
                 pass  # "related stories" lists, menus, "community guidelines" and similar
             elif tag == "p" or (len(text) >= 80 and _looks_like_prose(text)):
                 self.paragraphs.append(text)
@@ -337,11 +355,11 @@ def extract(html, url):
     if site and title.endswith(site):
         title = re.sub(r"\s*[|\-–—:]\s*$", "", title[: -len(site)]).strip() or title
     # Keep sentence-like lines; drop bylines, "Published", share buttons and the repeated headline.
-    lines = [_clean(line) for line in (fields.get("text") or "").splitlines()]
-    text = "\n".join(
-        line for line in lines
-        if len(line) >= MIN_LINE_CHARS and len(line.split()) >= 6 and line.casefold() != title.casefold()
-    )
+    lines = []
+    for raw in (fields.get("text") or "").splitlines():
+        # Teasers glued to the story ("... He is k... Read More The CBI has ...") are split off first.
+        lines.extend(_clean(part) for part in re.split(r"(?<=\.\.\.)\s+|(?<=\u2026)\s+|\s*\bRead More\b\s*", raw))
+    text = "\n".join(line for line in lines if _article_line(line, title))
     return {
         "title": title,
         "site": site,

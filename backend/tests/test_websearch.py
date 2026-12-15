@@ -319,3 +319,71 @@ def test_fact_check_verdict_from_headline():
     assert detector._fact_check_verdict("No, the PM did not ban cash withdrawals") == "false"
     assert detector._fact_check_verdict("Video Claiming To Show A Drunk Bhagwant Mann Is Not Real") == "false"
     assert detector._fact_check_verdict("Real photo of the new Parliament building") == "true"
+
+
+def test_cut_off_fragments_are_not_claims():
+    assert detector._too_thin("He is k...")
+    assert not detector._too_thin("Saturn has rings.")
+    claims = detector.extract_claims("The CBI arrested three ED officers in Delhi. He is k... Saturn has rings.")
+    assert "He is k..." not in claims
+
+
+def test_headline_cannot_refute_a_claim_it_shares_no_words_with():
+    item = {"source": "News: The Guardian", "snippet": "An insult: owners not told about plan to rename K'gari"}
+    assert detector._headline_overlap("He is.", item) is False
+
+
+def test_cross_check_reads_abbreviations_and_two_part_headlines(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(websearch, "_google_news", lambda query, bucket: (
+        ("Lt Governor Manoj Sinha nominates 5 members to J&K Assembly, House strength rises to 95", "u1",
+         "indiatoday.in", "India Today", ""),
+        ("J&K Lt Governor nominates 5 to assembly, including killed Kashmiri Pandits' children", "u2",
+         "indianexpress.com", "The Indian Express", ""),
+        ("Ladakh rally: Wangchuk asks Centre to restore rights", "u3", "thehindu.com", "The Hindu", ""),
+    ))
+    monkeypatch.setattr(detector, "_nli_scores", lambda premise, hypothesis: (
+        scores(0.85, 0.02) if "nominat" in premise and "nominat" in hypothesis else scores(0.1, 0.1)))
+    result = detector.cross_check(
+        "LG nominates 5 to J&K assembly; Valley parties allege bid to disempower Muslims, facilitate Op Lotus",
+        "timesofindia.indiatimes.com",
+        "Lieutenant governor Manoj Sinha nominated five persons as members of the Jammu and Kashmir assembly on Tuesday.",
+    )
+    assert sorted(o["name"] for o in result["reporting"]) == ["India Today", "The Indian Express"]
+
+
+def test_expand_abbreviations():
+    assert detector._expand_abbreviations("LG nominates 5 to J&K assembly") == \
+        "Lieutenant Governor nominates 5 to Jammu and Kashmir assembly"
+    assert detector._expand_abbreviations("US, UK and the HC") == "United States, United Kingdom and the High Court"
+    assert detector._expand_abbreviations("let us go") == "let us go"
+
+
+def test_differently_worded_headline_is_not_a_dispute_when_our_lead_agrees(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(websearch, "_google_news", lambda query, bucket: (
+        ("CBI arrests 3 ED officials for demanding Rs 90 lakh bribe from businessman", "u1", "deccanherald.com",
+         "Deccan Herald", ""),
+    ))
+    lead = "The CBI has arrested three ED officers for allegedly demanding a bribe of Rs 90 lakh from a businessman."
+    # headline vs headline looks contradictory to the model; our first sentence agrees with theirs
+    monkeypatch.setattr(detector, "_nli_scores", lambda premise, hypothesis: (
+        scores(0.9, 0.02) if premise == lead else scores(0.05, 0.8)))
+    result = detector.cross_check("A Rs 90 lakh bribe plot, a 'Virat Kohli' link, and 3 ED officials arrested",
+                                  "indianexpress.com", lead)
+    assert result["disputing"] == [] and [o["name"] for o in result["reporting"]] == ["Deccan Herald"]
+
+
+def test_outlets_that_only_differ_on_figures_still_report_the_story(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(websearch, "_google_news", lambda query, bucket: (
+        ("Code word 'Virat Kohli 657': CBI arrests 3 ED officials for demanding Rs 1 crore bribe", "u1",
+         "deccanherald.com", "Deccan Herald", ""),
+    ))
+    # Contradiction only while the amounts are in the sentences.
+    monkeypatch.setattr(detector, "_nli_scores", lambda premise, hypothesis: (
+        scores(0.1, 0.9) if any(ch.isdigit() for ch in premise + hypothesis) else scores(0.6, 0.05)))
+    result = detector.cross_check("CBI arrests 3 ED officials over Rs 90 lakh bribe, 'Virat Kohli 657' code word",
+                                  "indianexpress.com")
+    assert result["disputing"] == []
+    assert [(o["name"], o.get("figures_differ")) for o in result["reporting"]] == [("Deccan Herald", True)]

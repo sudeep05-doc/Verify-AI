@@ -188,6 +188,8 @@ def analyze_link(url: str):
     cross = {"searched": False, "reporting": [], "disputing": []} if is_satire else (
         detector.cross_check(page.title, page.domain, lead)
     )
+    if not is_satire:
+        _add_headline_support(result, cross, page)
     is_fact_check_page = any(signal["kind"] == "fact_checker" for signal in page.signals)
     fact_checks = [] if is_satire or is_fact_check_page else detector.fact_checker_lookup(page.title, lead, page.domain)
     result["fact_checks"] = fact_checks
@@ -202,6 +204,28 @@ def analyze_link(url: str):
     _link_answer(result, page, headline, cross)
     _apply_fact_checks(result, fact_checks, len(cross.get("reporting", [])))
     return page, result
+
+
+def _add_headline_support(result, cross, page):
+    """Outlets whose headline confirmed the article's own headline while its statements were
+    checked are outlets reporting the story too (the two checks must not disagree)."""
+    title = (page.title or "").strip().rstrip(".").casefold()
+    if not title:
+        return
+
+    def from_headline(claim):   # the whole headline, or one part of a two-part headline
+        text = claim["claim"].strip().rstrip(".").casefold()
+        return len(text) >= 15 and (title.startswith(text) or text.startswith(title[:40]) or text in title)
+
+    known = {outlet["name"].casefold() for outlet in cross["reporting"] + cross["disputing"]}
+    headline_claims = [claim for claim in result.get("claims") or [] if from_headline(claim)]
+    for item in (item for claim in headline_claims for item in claim.get("evidence", [])):
+        name = item["source"].partition(": ")[2]
+        if (item["source"].startswith("News:") and item.get("stance") == "SUPPORTS"
+                and name and name.casefold() not in known):
+            cross["reporting"].append({"name": name, "title": item["snippet"], "url": item["url"], "published": ""})
+            known.add(name.casefold())
+            cross["searched"] = True
 
 
 def analyze_text(text: str):
@@ -277,9 +301,10 @@ def _cross_check_signal(cross, page):
                 "text": f"Other trusted outlets report this differently: {_outlet_names(disputing)}."}
     if reporting:
         count = len(reporting)
-        return {"kind": "cross_check", "tone": "good",
+        differ = (f" Some report details differently: {_outlet_names(disputing)}." if disputing else "")
+        return {"kind": "cross_check", "tone": "warn" if disputing else "good",
                 "text": f"Also reported by {count} other trusted news outlet{'s' if count > 1 else ''}: "
-                        f"{_outlet_names(reporting)}."}
+                        f"{_outlet_names(reporting)}.{differ}"}
     if fact_check:
         return None  # a fact-check debunks a rumour; other outlets rarely repeat its wording
     return {"kind": "cross_check", "tone": "warn",
@@ -317,16 +342,27 @@ def _link_answer(result, page, headline, cross):
                              f"Its finding: {finding}.")
         return
     reporting = cross.get("reporting", [])
+    refuted = sum(1 for claim in result.get("claims", []) if claim.get("label") == "REFUTES")
     if (
-        result["overall_verdict"] == "Not enough evidence"
-        and len(reporting) >= 2
+        len(reporting) >= 2
         and headline.get("result") != "contradicts"
-        and not cross.get("disputing")
+        and len(reporting) > len(cross.get("disputing", []))
+        and (result["overall_verdict"] == "Not enough evidence" or refuted <= 1)
     ):
+        # Other outlets confirm the story. One sentence that conflicts with a source (often a
+        # sentence about the past, read out of context) does not make the whole story fake.
         result["overall_verdict"] = "Mostly supported"
+        note = (" One statement in the article conflicts with a source; see \u201cWhy?\u201d below."
+                if refuted else "")
+        if cross.get("disputing"):
+            note += (f" Some details differ between outlets ({_outlet_names(cross['disputing'])}): "
+                     "compare them before sharing.")
+        figures = [outlet for outlet in reporting if outlet.get("figures_differ")]
+        if figures:
+            note += f" {_outlet_names(figures)} report{'s' if len(figures) == 1 else ''} different figures."
         plain.update(tone="real", answer="Likely REAL",
                      summary=f"{len(reporting)} other trusted news outlets report the same story "
-                             f"({_outlet_names(reporting)}).")
+                             f"({_outlet_names(reporting)}).{note}")
     elif result["overall_verdict"] == "Not enough evidence" and cross.get("searched") and not reporting:
         plain["summary"] = "No other trusted news outlet has reported this story yet, so we can't confirm it."
 
