@@ -1935,6 +1935,87 @@ def _cross_check_articles(result, statements, own_domain):
             result["disputing"].append(outlet)
 
 
+FACT_CHECK_FALSE = re.compile(
+    r"\b(?:false(?:ly)?|fake|misleading|doctored|morphed|edited|ai[\s-]?(?:edited|generated|made)|deepfake|"
+    r"manipulated|fabricated|hoax|debunk\w*|not true|old (?:video|image|photo|clip)|unrelated|"
+    r"misattributed|scripted|satire|no evidence|(?:is|are|isn't|aren't|not) (?:not )?(?:real|genuine|authentic))\b"
+    r"|^\s*no,", re.I)
+FACT_CHECK_TRUE = re.compile(r"\b(?:true|correct|genuine|accurate|real)\b|^\s*yes,", re.I)
+FACT_CHECK_MATCH = 0.6   # share of the fact-check's distinctive words the story must contain
+# Words every fact-check headline uses; they say nothing about which claim it is about.
+_FACT_CHECK_GENERIC = {
+    "fact", "check", "viral", "video", "clip", "image", "photo", "picture", "post", "claim", "share",
+    "show", "false", "falsely", "fake", "misleading", "edit", "manipulat", "doctor", "morph", "deepfake",
+    "old", "unrelat", "real", "true", "new", "social", "media", "netizen", "user", "debunk", "here",
+    "truth", "know", "not", "allegedly", "original", "footage", "ai", "generat", "made", "state", "dont",
+}
+
+
+def _stem(word):
+    for suffix in ("ing", "ed", "es", "s"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 4:
+            return word[: -len(suffix)]
+    return word
+
+
+def _claim_words(text):
+    return {_stem(word) for word in _content_words(text)} - _FACT_CHECK_GENERIC
+
+
+def _fact_check_verdict(title):
+    if FACT_CHECK_FALSE.search(title):
+        return "false"
+    if FACT_CHECK_TRUE.search(title):
+        return "true"
+    return "unclear"
+
+
+def _without_site_suffix(title):
+    return re.sub(r"\s+[|\-\u2013\u2014]\s+[^|\-\u2013\u2014]{2,30}$", "", title).strip()
+
+
+def _fact_check_matches(story, title, names_from=""):
+    """Is this fact-check about the story's own claim (not another claim about the same person)?
+
+    Most of the fact-check headline's distinctive words must appear in the story, at least three,
+    including at least one that is not a name: "Woman blaming Punjab CM Mann for drug addiction"
+    matches a story about that video, but "Punjab CM Mann in an intoxicated state" does not.
+    """
+    title = _without_site_suffix(title)   # "... | BOOM"
+    theirs = _claim_words(title)
+    ours = _claim_words(story)
+    if len(theirs) < 3:
+        return False
+    shared = theirs & ours
+    # Names come from the story's own sentence: fact-check headlines are usually in Title Case.
+    names = {_stem(name) for name in _key_names(names_from or story)}
+    return len(shared) >= 3 and len(shared) / len(theirs) >= FACT_CHECK_MATCH and bool(shared - names)
+
+
+def fact_checker_lookup(headline, lead="", own_domain=""):
+    """Fact-checkers (Alt News, BOOM, Factly, Snopes ...) that have checked this story's claim.
+
+    Returns [{name, title, url, published, verdict}] with verdict "false", "true" or "unclear",
+    read from the fact-check's headline. The story's own website never counts.
+    """
+    story = f"{headline or ''} {lead or ''}".strip()
+    if not WEB_SEARCH or len(_claim_words(story)) < 3:
+        return []
+    query = headline if len(_content_words(headline or "")) >= 3 else (_build_retrieval_query(lead) or lead)
+    try:
+        found = websearch.fact_check_headlines(query, exclude=own_domain)
+    except (httpx.HTTPError, ValueError, KeyError) as error:
+        logger.warning("Fact-checker search failed (%s)", type(error).__name__)
+        return []
+    matches = []
+    for item in found:
+        if _fact_check_matches(story, item["title"], lead or headline):
+            item = {key: value for key, value in item.items() if not key.startswith("_")}
+            item["title"] = _without_site_suffix(item["title"])
+            matches.append({**item, "verdict": _fact_check_verdict(item["title"])})
+    return matches
+
+
 def warm_up():
     """Load both models ahead of the first request (called at server start)."""
     try:

@@ -310,6 +310,43 @@ def _google_news(query, _bucket):
     return tuple(items)
 
 
+# Independent fact-checkers (IFCN signatories and similar). General outlets' fact-check desks
+# (India Today, The Quint, AFP, Reuters ...) count when the headline says it is a fact-check.
+FACT_CHECK_SITES = (
+    "altnews.in", "boomlive.in", "factly.in", "newschecker.in", "vishvasnews.com", "factcrescendo.com",
+    "newsmeter.in", "newsmobile.in", "thelogicalindian.com", "snopes.com", "politifact.com",
+    "factcheck.org", "fullfact.org", "leadstories.com", "checkyourfact.com", "africacheck.org",
+    "factcheck.afp.com", "healthfeedback.org", "sciencefeedback.co",
+)
+_FACT_CHECK_TITLE = re.compile(r"\bfact[\s-]?check", re.I)
+
+
+def _is_fact_check(domain, title):
+    if any(domain == site or domain.endswith("." + site) for site in FACT_CHECK_SITES):
+        return True
+    return is_trusted(domain) and bool(_FACT_CHECK_TITLE.search(title)) or (
+        domain.endswith("pib.gov.in") and bool(_FACT_CHECK_TITLE.search(title)))
+
+
+def fact_check_headlines(query, limit=8, exclude=""):
+    """Fact-checkers' articles about the query: their headlines usually state the claim and verdict."""
+    sites = " OR ".join(f"site:{site}" for site in FACT_CHECK_SITES[:12])
+    found, seen = [], set()
+    for search in (f"{query[:150]} ({sites})", f"{query[:150]} fact check"):
+        for title, link, domain, name, published in _google_news(search, _time_bucket()):
+            if not title or link in seen or same_site(domain, exclude) or not _is_fact_check(domain, title):
+                continue
+            seen.add(link)
+            try:
+                day = parsedate_to_datetime(published).date().isoformat() if published else ""
+            except (TypeError, ValueError):
+                day = ""
+            found.append({"name": name or domain, "title": title, "url": link, "published": day, "_domain": domain})
+        if len(found) >= limit:
+            break
+    return found[:limit]
+
+
 def news_headlines(query, limit=MAX_NEWS, exclude=""):
     """Recent headlines about the query from trusted outlets (newest results first).
 

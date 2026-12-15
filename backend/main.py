@@ -188,14 +188,75 @@ def analyze_link(url: str):
     cross = {"searched": False, "reporting": [], "disputing": []} if is_satire else (
         detector.cross_check(page.title, page.domain, lead)
     )
+    is_fact_check_page = any(signal["kind"] == "fact_checker" for signal in page.signals)
+    fact_checks = [] if is_satire or is_fact_check_page else detector.fact_checker_lookup(page.title, lead, page.domain)
+    result["fact_checks"] = fact_checks
     source = page.to_dict()
     source["headline"] = headline
     source["cross_check"] = cross
-    signals = [signal for signal in (_headline_signal(headline), _cross_check_signal(cross, page)) if signal]
+    signals = [signal for signal in (
+        _fact_check_signal(fact_checks), _headline_signal(headline), _cross_check_signal(cross, page),
+    ) if signal]
     source["signals"] = [*signals, *source["signals"]]
     result["source"] = source
     _link_answer(result, page, headline, cross)
+    _apply_fact_checks(result, fact_checks, len(cross.get("reporting", [])))
     return page, result
+
+
+def analyze_text(text: str):
+    """Check pasted text, and ask fact-checkers whether its main claim has been checked already
+    (most viral fakes, e.g. WhatsApp forwards, are debunked within hours)."""
+    result = detector.analyze(text)
+    segments = [segment.strip() for segment in detector._segments(text) if len(segment.strip()) >= 25]
+    fact_checks = detector.fact_checker_lookup(segments[0], segments[1] if len(segments) > 1 else "") if segments else []
+    result["fact_checks"] = fact_checks
+    _apply_fact_checks(result, fact_checks, 0)
+    return result
+
+
+def _fact_check_names(items):
+    names = list(dict.fromkeys(item["name"].replace(" Fact Check", "") for item in items))
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _fact_check_signal(fact_checks):
+    false = [item for item in fact_checks if item["verdict"] == "false"]
+    true = [item for item in fact_checks if item["verdict"] == "true"]
+    if false:
+        return {"kind": "fact_check_lookup", "tone": "bad",
+                "text": f"Debunked by {_fact_check_names(false)}: \u201c{false[0]['title']}\u201d"}
+    if true:
+        return {"kind": "fact_check_lookup", "tone": "good",
+                "text": f"Checked and found true by {_fact_check_names(true)}."}
+    if fact_checks:
+        return {"kind": "fact_check_lookup", "tone": "warn",
+                "text": f"Fact-checkers have looked at this claim ({_fact_check_names(fact_checks)}). Read their verdict."}
+    return None
+
+
+def _apply_fact_checks(result, fact_checks, reporting):
+    """A fact-checker's debunk of the same claim decides the answer: "Likely FAKE"
+    (or "Disputed" when several trusted outlets also report the story as true)."""
+    plain = result.get("plain")
+    if plain is None or "overall_verdict" not in result or plain.get("answer", "").startswith(("SATIRE", "Trusted")):
+        return
+    false = [item for item in fact_checks if item["verdict"] == "false"]
+    true = [item for item in fact_checks if item["verdict"] == "true"]
+    if false and reporting >= 2:
+        result["overall_verdict"] = "Mixed"
+        plain.update(tone="mixed", answer="Disputed",
+                     summary=f"Trusted outlets report this story, but {_fact_check_names(false)} found the claim "
+                             f"false: \u201c{false[0]['title']}\u201d. Read the fact-check before sharing.")
+    elif false:
+        result["overall_verdict"] = "Mostly refuted"
+        plain.update(tone="fake", answer="Likely FAKE",
+                     summary=f"Fact-checkers have debunked this. {_fact_check_names(false)}: "
+                             f"\u201c{false[0]['title']}\u201d")
+    elif true and result["overall_verdict"] == "Not enough evidence":
+        result["overall_verdict"] = "Mostly supported"
+        plain.update(tone="real", answer="Likely REAL",
+                     summary=f"{_fact_check_names(true)} checked this claim and found it true.")
 
 
 def _outlet_names(outlets, limit=3):
@@ -226,10 +287,8 @@ def _cross_check_signal(cross, page):
                     "Wait for other outlets to confirm it before sharing."}
 
 
-_FACT_CHECK_FALSE = re.compile(
-    r"\b(?:false(?:ly)?|fake|misleading|doctored|morphed|edited|manipulated|fabricated|hoax|"
-    r"debunk\w*|not true|no,|old (?:video|image|photo|clip)|unrelated|misattributed|satire)\b", re.I)
-_FACT_CHECK_TRUE = re.compile(r"\b(?:true|correct|genuine|accurate|real|yes,)\b", re.I)
+_FACT_CHECK_FALSE = detector.FACT_CHECK_FALSE   # shared with the fact-checker lookup
+_FACT_CHECK_TRUE = detector.FACT_CHECK_TRUE
 
 
 def _link_answer(result, page, headline, cross):
@@ -360,7 +419,7 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
             page, result = analyze_link(url)
             kind, inputs = "url", [CheckInput(kind="url", url=page.final_url, content=page.text)]
         else:
-            result = detector.analyze(text)
+            result = analyze_text(text)
             kind, inputs = "text", [CheckInput(kind="text", content=text)]
         c = Check(user_id=u.id, input_type=kind, verdict=result["verdict"], probability=result["probability"],
                   result=result, inputs=inputs)
@@ -384,7 +443,7 @@ def _analyze(url: str, text: str):
     if url:
         page, result = analyze_link(url)
         return "url", page.text, result
-    return "text", text, detector.analyze(text)
+    return "text", text, analyze_text(text)
 
 
 def verify_as_guest(url: str, text: str, request: Request, response: Response, db: Session):

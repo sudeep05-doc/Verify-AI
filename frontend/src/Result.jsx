@@ -262,6 +262,39 @@ function SourceCard({ s }) {
   )
 }
 
+const FACT_CHECK_VERDICT = {
+  false: ['Found false', 'bg-rose-50 text-rose-700 ring-rose-200'],
+  true: ['Found true', 'bg-emerald-50 text-emerald-700 ring-emerald-200'],
+  unclear: ['Checked', 'bg-amber-50 text-amber-700 ring-amber-200'],
+}
+
+function FactChecks({ items }) {
+  return (
+    <div className="glass animate-fade-up rounded-3xl p-5 sm:p-6">
+      <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-mut uppercase">
+        <Icon name="shield" className="h-4 w-4" /> Fact-checkers on this claim
+      </div>
+      <ul className="mt-3 space-y-2.5">
+        {items.slice(0, 4).map((f, i) => {
+          const [label, cls] = FACT_CHECK_VERDICT[f.verdict] || FACT_CHECK_VERDICT.unclear
+          return (
+            <li key={i} className="flex flex-wrap items-start gap-2 text-sm">
+              <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-bold ring-1 ${cls}`}>{label}</span>
+              <span className="min-w-0 flex-1">
+                <a href={f.url} target="_blank" rel="noopener noreferrer nofollow" className="font-semibold text-brand underline">
+                  {f.name.replace(' Fact Check', '')}
+                </a>
+                <span className="text-mut">: {f.title}</span>
+                {f.published && <span className="text-mut"> · {longDate(f.published)}</span>}
+              </span>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
 const FILTERS = [
   ['All', () => true],
   ['Supported', c => c.label === 'SUPPORTS'],
@@ -297,6 +330,8 @@ export default function Result({ r }) {
               </div>
             </div>
           </div>
+
+          {r.fact_checks?.length > 0 && <FactChecks items={r.fact_checks} />}
 
           {claims.length > 0 && <WhyList claims={claims} />}
 
