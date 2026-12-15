@@ -320,6 +320,7 @@ def run(datasets, sizes, seed, out_dir, systems_filter=None):
                     for category in sorted({e["category"] for e in examples})
                 }
             results["datasets"][dataset]["systems"][system] = metrics
+            _write(out_dir, results, rows)  # saved after every system: stopping loses nothing
             print(
                 f"{dataset:14s} {system:18s} acc {metrics['accuracy']:.3f}  "
                 f"macro-F1 {metrics['macro_f1']:.3f}  coverage {metrics['coverage']:.2f}  "
@@ -327,13 +328,17 @@ def run(datasets, sizes, seed, out_dir, systems_filter=None):
                 flush=True,
             )
 
+    _write(out_dir, results, rows)
+    return results
+
+
+def _write(out_dir, results, rows):
     (out_dir / "results.json").write_text(json.dumps(results, indent=2))
     with (out_dir / "predictions.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]) if rows else ["dataset"])
         writer.writeheader()
         writer.writerows(rows)
     (out_dir / "results.md").write_text(markdown_report(results))
-    return results
 
 
 SYSTEM_TITLES = {
@@ -404,6 +409,8 @@ def main():
             parser.error("--offline needs the local Wikipedia copy: run build_wikipedia_index.py first")
         detector.WIKIPEDIA_ONLINE = False
         detector.WEB_SEARCH = False  # live web results change over time
+        detector.FACTCHECK_KEY = None
+        detector._gdelt_news = lambda query: ()  # no live news: every run sees the same evidence
         print(f"Offline: local Wikipedia snapshot {local.snapshot}, {local.pages:,} pages")
     if args.size is not None and not 3 <= args.size <= 3000:
         parser.error("--size must be between 3 and 3000")

@@ -89,6 +89,18 @@ and whether the article's own text backs up its headline (NLI). Every link and r
 http(s) on ports 80/443, and never private, local or cloud-metadata addresses. Sites that block automated readers or
 need a login return a message asking the user to paste the text instead.
 
+## Running the public site from this Mac
+The Mac is the server: `scripts/serve-mac.sh` builds the React site and serves site + API from one backend on
+`127.0.0.1:8080` (no auto-reload, secure HTTPS-only cookies, security headers, visitor addresses taken from the
+tunnel). `scripts/install-mac-service.sh` makes it a background service that starts at login, restarts after a
+crash and keeps the Mac awake on power (`--remove` uninstalls it). Log: `backend/logs/server.log`; status:
+`curl -s http://127.0.0.1:8080/api/health`.
+
+**Tailscale Funnel** publishes it at a stable HTTPS address without opening anything on the router: install
+Tailscale, sign in, then `tailscale funnel --bg 8080`. Keep the Mac on power, awake and online while the site
+should be reachable. For a paid server later, the `Dockerfile` builds the same app; build or copy the Wikipedia copy
+on the server (`requirements-build.txt`, `python build_wikipedia_dump.py`) and mount it at `WIKIPEDIA_LOCAL_PATH`.
+
 ## Private settings (API keys)
 Copy `backend/.env.example` to `backend/.env` and fill in the keys you have (all optional and free):
 `BRAVE_API_KEY` (Brave Search free plan), `FACTCHECK_KEY` (Google Fact Check Tools) and `WIKIPEDIA_CONTACT`.
@@ -104,18 +116,22 @@ REAL"; satire sites answer "SATIRE: not real news"; fact-check sites answer with
 are spaced about a second apart (free-plan rate) and paused for 5 minutes after HTTP 429.
 
 ## Local Wikipedia copy (no rate limits)
-Wikipedia's online API limits how many requests one server can send. `python build_wikipedia_index.py` builds a
-local, searchable copy of English Wikipedia from the free Wikimedia dump on Hugging Face (`wikimedia/wikipedia`,
-snapshot 2023-11-01, about 6.4 million articles). It downloads about 11.6 GB in 41 pieces, indexes each and deletes
-it, leaving about 13–14 GB in `backend/.cache/wikipedia-local/enwiki.sqlite` (SQLite FTS5 with BM25, title
-weighted). It resumes where it stopped and needs `pyarrow` for building only. Try it first with `--shards 1`.
+Wikipedia's online API limits how many requests one server can send. `python build_wikipedia_dump.py` builds a
+local, searchable copy of the complete English Wikipedia (about 6.8 million articles) from Wikimedia's official
+dump (dumps.wikimedia.org, latest finished dump, e.g. 3 December 2026). It streams the ~27 GB of dump parts and
+converts Wikipedia's markup to plain text on the fly (`mwparserfromhell`, see `requirements-build.txt`), so the
+downloads are never stored; the result is about 15 GB in `backend/.cache/wikipedia-local/enwiki.sqlite` (SQLite
+FTS5 with BM25, title weighted). It resumes at the next unfinished part; try it with `--parts 1 --limit-mb 20`.
+Wikimedia publishes a new dump twice a month, so rebuilding every month or two keeps it current.
+(`build_wikipedia_index.py` builds an older, incomplete copy from the Hugging Face `wikimedia/wikipedia` 2023 dump,
+which lacks some very large articles.)
 
 When the copy is complete, the checker searches it and reads article text from it (milliseconds, no network) and
 only asks the online API for pages the copy lacks (newer articles, redirects such as "USA"). `WIKIPEDIA_ONLINE=0`
 turns that fallback off; `WIKIPEDIA_LOCAL=0` ignores the copy; `python evaluate.py --offline` runs the evaluation
 against the copy only, so results are reproducible. Delete the file to free the space.
 
-The free dump lacks some very large articles (for example India, Jupiter, DNA, Eiffel Tower), so a short, name-like search with no article of exactly that title is sent to the online API. Searches order their words rarest first and leave out words found in 200,000+ articles, which keeps every search to milliseconds.
+A short, name-like search with no article of exactly that title (an article newer than the dump, or one the older Hugging Face copy lacks) is sent to the online API. Searches order their words rarest first and leave out words found in 200,000+ articles, which keeps every search to milliseconds.
 
 ## Live web evidence (third step)
 Evidence is gathered in three steps: the local Wikipedia copy, then online Wikipedia, then `backend/websearch.py`:

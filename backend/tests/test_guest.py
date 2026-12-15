@@ -90,3 +90,12 @@ def test_logged_in_users_have_no_guest_limit(client):
         assert response.status_code == 200
         assert "guest" not in response.json() and response.json()["id"]
     assert len(client.get("/api/history").json()) == 3
+
+
+def test_health_page_and_security_headers(client):
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    assert set(response.json()) >= {"models_loaded", "wikipedia_local", "uptime_seconds"}
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
