@@ -148,6 +148,8 @@ _DIRECTIONAL = re.compile(
 _TOPIC = contextvars.ContextVar("claim_topic", default="")
 # Domain of an article being checked from a link: it must never count as evidence for itself.
 _EXCLUDE_SITE = contextvars.ContextVar("exclude_site", default="")
+# News mode (claims from a news link): background sources may only decide claims about their own story.
+_NEWS_MODE = contextvars.ContextVar("news_mode", default=False)
 
 
 def _evidence_domain(item):
@@ -1393,6 +1395,54 @@ def _limit_headline_refutation(claim, item):
             "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")}}
 
 
+NEWS_TOPIC_OVERLAP = 0.3   # news mode: share of the claim's key words a background source must share
+
+
+def _key_names(text):
+    """Names, acronyms and numbers in a claim: India, US, Goyal, 500 ..."""
+    names = set()
+    for word in re.findall(r"\b(?:[A-Z][A-Za-z]+|[A-Z]{2,}|\d[\d,.]*)", text or ""):
+        word = word.rstrip(".,").casefold()
+        if word and word not in _NON_ENTITY_WORDS and word not in _QUERY_STOPWORDS:
+            names.add(word)
+    return names
+
+
+def _about_story(claim, item):
+    """News mode: is this background source (an encyclopedia article, a Wikidata fact) about
+    the claim's own story, or only about a word in it ("Dairy" for a trade-deal story)?"""
+    names = _key_names(claim)
+    text = f"{item.get('_title', '')} {item.get('snippet', '')}"
+    words = set(re.findall(r"[a-z0-9]+", text.casefold()))
+    shared_names = {name for name in names if all(part in words for part in re.findall(r"[a-z0-9]+", name))}
+    ours = _content_words(claim)
+    overlap = len(ours & _content_words(text)) / len(ours) if ours else 0.0
+    return bool(names) and len(shared_names) >= min(2, len(names)) and overlap >= NEWS_TOPIC_OVERLAP
+
+
+def _story_gate(claim, evidence):
+    """In news mode, sources that are not about this story stay visible as background but
+    cannot mark the claim true or false. News outlets' headlines have their own relevance rule."""
+    if not _NEWS_MODE.get():
+        return evidence
+    gated = []
+    for item in evidence:
+        if item.get("_gated") or item.get("source", "").startswith(("News:", "GDELT:")) or _about_story(claim, item):
+            gated.append(item)
+            continue
+        scores = {
+            **item["_scores"],
+            "entailment": min(item["_scores"]["entailment"], BLOCKING_STANCE - 0.01),
+            "contradiction": min(item["_scores"]["contradiction"], BLOCKING_STANCE - 0.01),
+        }
+        gated.append({
+            **item, "_scores": scores, "_gated": True, "stance": _passage_stance(scores), "_primary": False,
+            "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")},
+            "note": "Background only: this source is not about this news story.",
+        })
+    return gated
+
+
 def _fresh_override(claim, label, confidence, evidence):
     """Live sources outrank Wikipedia for things that change (leaders, populations) and when
     Wikipedia's strong passages come only from articles about something else."""
@@ -1444,8 +1494,9 @@ def _check_claim(claim):
             known_urls.add(url)
 
     retrieved = _without_own_site(retrieved)
-    evidence = _score_passages(normalized_claim, retrieved)
+    evidence = _story_gate(normalized_claim, _score_passages(normalized_claim, retrieved))
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
+    evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)
 
     if reason:
@@ -1722,19 +1773,61 @@ def headline_check(headline, body):
 def _verify_with_topic(claim, topic, exclude_site=""):
     token = _TOPIC.set(topic)
     site_token = _EXCLUDE_SITE.set(exclude_site)
+    news_token = _NEWS_MODE.set(bool(exclude_site))   # claims from a news link
     try:
         return _verify_claim(claim)
     finally:
+        _NEWS_MODE.reset(news_token)
         _EXCLUDE_SITE.reset(site_token)
         _TOPIC.reset(token)
 
 
-CROSS_CHECK_LIMIT = 12   # other outlets' headlines compared with the article's
+CROSS_CHECK_LIMIT = 18   # other outlets' headlines compared with the article's
 SAME_STORY = 0.5         # entailment from another outlet's headline to ours
 
 
 def _content_words(text):
     return {word for word in re.findall(r"[a-z0-9]+", text.casefold()) if len(word) > 2} - _QUERY_STOPWORDS
+
+
+def _story_terms(headline, lead):
+    """The story's key names (India, US, Goyal) and topic words (trade, deal), from its
+    headline and first sentence: what other outlets' coverage of the same story shares.
+    Headlines are often in title case, so a capitalised headline word only counts as a name
+    when it is an acronym or the first sentence capitalises it too."""
+    headline, lead = headline or "", lead or ""
+    lead_names = _key_names(lead)
+    ordered = []
+    for word in re.findall(r"\b(?:[A-Z]{2,}|[A-Z][A-Za-z]+)", headline):
+        key = word.casefold()
+        if (word.isupper() or not lead or key in lead_names) and key in _key_names(word):
+            ordered.append(word)
+    # Multi-word names stay together ("New Delhi"); the sentence's opening word is not a name.
+    for match in re.finditer(r"\b(?:[A-Z]{2,}|[A-Z][a-z]+)(?:\s+(?:[A-Z]{2,}|[A-Z][a-z]+))*", lead):
+        phrase = match.group()
+        if match.start() == 0 and " " not in phrase and not phrase.isupper():
+            continue
+        if all(part.casefold() in lead_names for part in phrase.split()):
+            ordered.append(phrase)
+    names = []
+    for word in ordered:
+        if word.casefold() not in {name.casefold() for name in names}:
+            names.append(word)
+    name_keys = {part.casefold() for name in names for part in name.split()}
+    lead_words = _content_words(lead)
+    topic = [word for word in re.findall(r"[a-z0-9]+", headline.casefold())
+             if len(word) > 2 and word not in _QUERY_STOPWORDS and word not in name_keys]
+    topic = sorted(dict.fromkeys(topic), key=lambda word: word not in lead_words)
+    return names[:4], topic[:5]
+
+
+def _same_story_topic(names, topic, headline):
+    """Another outlet's headline about the same story: two of its key names and a topic word."""
+    if len(names) < 2:
+        return False   # one name is too loose to call it the same story
+    words = set(re.findall(r"[a-z0-9]+", headline.casefold()))
+    shared_names = [name for name in names if all(part.casefold() in words for part in name.split())]
+    return len(shared_names) >= 2 and bool(words & set(topic))
 
 
 def cross_check(headline, own_domain, lead=""):
@@ -1751,8 +1844,12 @@ def cross_check(headline, own_domain, lead=""):
     ]
     if not statements or not WEB_SEARCH:
         return result
+    names, topic = _story_terms(headline, lead)
+    queries = [statements[0], *(_build_retrieval_query(text) or text[:150] for text in statements[1:])]
+    if len(names) + len(topic) >= 3:
+        queries.append(" ".join(names + topic[:3]))   # the story's names and topic, not its exact wording
     items, seen = [], set()
-    for query in [statements[0], *(_build_retrieval_query(text) or text[:150] for text in statements[1:])]:
+    for query in queries:
         try:
             found = websearch.news_headlines(query, limit=CROSS_CHECK_LIMIT, exclude=own_domain)
         except (httpx.HTTPError, ValueError, KeyError) as error:
@@ -1769,7 +1866,8 @@ def cross_check(headline, own_domain, lead=""):
         overlap, statement = max(
             (len(_content_words(text) & theirs) / len(_content_words(text)), text) for text in statements
         )
-        if overlap < 0.25:
+        same_topic = bool(names) and _same_story_topic(names, topic, item["snippet"])
+        if overlap < 0.25 and not same_topic:
             continue
         scores = _nli_scores(item["snippet"], statement)
         outlet = {
@@ -1782,7 +1880,8 @@ def cross_check(headline, own_domain, lead=""):
         if (scores["contradiction"] >= 0.6 and scores["contradiction"] > scores["entailment"]
                 and overlap >= HEADLINE_REFUTES):  # only a close match can dispute the story
             result["disputing"].append(outlet)
-        elif scores["entailment"] >= SAME_STORY or overlap >= 0.6:
+        elif (scores["entailment"] >= SAME_STORY or overlap >= 0.6
+              or (same_topic and scores["contradiction"] < BLOCKING_STANCE)):
             result["reporting"].append(outlet)
     _cross_check_articles(result, statements, own_domain)
     for outlet in result["reporting"] + result["disputing"]:

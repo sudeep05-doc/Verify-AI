@@ -102,6 +102,38 @@ def test_built_in_extractor_reads_headline_date_and_article_text(monkeypatch):
     assert fields["extractor"] == "built-in"
 
 
+CLUTTERED_PAGE = """<html><head><title>Trade deal explained | The Daily Example</title></head><body>
+<div><p>Be respectful \u00b7 Example community guidelines</p>
+<ul><li><a href="/a">India-US interim trade deal signed after PM meets President at G20 Summit</a></li>
+<li><a href="/b">Dairy, cereals and sugar off the table: Understanding India's red lines in trade deal</a></li></ul>
+<p><a href="/c">AI cheating in campus tests prompts companies to withdraw job offers this year</a></p>
+<p>India's plan to buy goods worth $500 billion from the US over five years is not legally binding, the minister said.</p>
+<p>The purchases will depend on product availability, technical feasibility and commercial terms, he added.</p>
+<p>The figure forms part of the interim India-US trade agreement signed earlier this month in Johannesburg.</p>
+</div></body></html>"""
+
+
+def test_built_in_extractor_skips_related_links_and_boilerplate(monkeypatch):
+    monkeypatch.setattr(article, "trafilatura", None)
+    text = article.extract(CLUTTERED_PAGE, "https://daily.example/trade")["text"]
+    assert "$500 billion" in text and "commercial terms" in text
+    assert "community guidelines" not in text
+    assert "red lines" not in text and "AI cheating" not in text
+
+
+def test_built_in_extractor_prefers_publisher_article_body(monkeypatch):
+    monkeypatch.setattr(article, "trafilatura", None)
+    body = ("NEW DELHI: The plan is not a legally binding commitment, the minister said. "
+            "It will depend on product availability, technical feasibility and commercial terms, officials explained. "
+            "Private sector considerations will also be taken into account over the five years.The list covers energy products, aircraft and data centre equipment.")
+    page = ('<html><head><script type="application/ld+json">{"@type": "NewsArticle", "headline": "Deal explained",'
+            ' "articleBody": "%s"}</script></head><body><p><a href="/x">Unrelated related story headline about'
+            ' something else entirely</a></p></body></html>' % body)
+    lines = article.extract(page, "https://daily.example/deal")["text"].splitlines()
+    assert lines[0].startswith("NEW DELHI") and "Unrelated" not in " ".join(lines)
+    assert "The list covers energy products, aircraft and data centre equipment." in lines  # glued sentence split off
+
+
 def test_fetch_article_end_to_end_with_signals(monkeypatch):
     monkeypatch.setattr(article, "trafilatura", None)
     client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, html=PAGE)))

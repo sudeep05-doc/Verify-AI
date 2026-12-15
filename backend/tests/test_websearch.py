@@ -221,3 +221,64 @@ def test_brave_pauses_after_rate_limit(monkeypatch):
     monkeypatch.setattr(websearch, "_get", lambda *a, **k: pytest.fail("called during the pause"))
     with pytest.raises(httpx.HTTPError):
         websearch._brave("q2", 0)
+
+
+# ---- news mode: background sources must be about the story; cross-check by names and topic
+
+TRADE_HEADLINE = "Dairy, cereals and sugar off the table: Understanding India's red lines in US trade deal"
+TRADE_LEAD = ("Even as New Delhi seeks better access to international markets for its exporters, it has drawn "
+              "firm red lines in the interim trade agreement between India and the United States.")
+
+
+def test_news_mode_background_article_about_one_word_cannot_decide(monkeypatch):
+    monkeypatch.setattr(detector, "_retrieve_evidence", lambda claim: [
+        {"source": "Wikipedia: Dairy", "url": "https://en.wikipedia.org/wiki/Dairy", "_title": "Dairy",
+         "snippet": "A dairy is a place where milk is stored and where butter, cheese and ice cream are made."},
+    ])
+    monkeypatch.setattr(detector, "_reportedness_check", lambda *a: (None, []))
+    monkeypatch.setattr(detector, "_nli_scores", lambda premise, hypothesis: scores(0.02, 0.95))
+    news = detector._verify_with_topic(TRADE_HEADLINE, "", "timesofindia.indiatimes.com")
+    assert news["label"] == "NOT ENOUGH INFO"
+    assert news["evidence"][0]["note"].startswith("Background only")
+    # The same text pasted as plain text (not news mode) is judged as before.
+    assert detector._verify_with_topic(TRADE_HEADLINE, "")["label"] == "REFUTES"
+
+
+def test_news_mode_keeps_sources_about_the_story():
+    claim = "India and the US signed an interim trade deal at the G20 summit in December 2026."
+    about = {"_title": "India–United States relations",
+             "snippet": "India and the US signed an interim trade deal at the G20 summit in December 2026."}
+    unrelated = {"_title": "VinFast", "snippet": "VinFast is opening new factories in India this year."}
+    assert detector._about_story(claim, about) is True
+    assert detector._about_story(claim, unrelated) is False
+    assert detector._about_story("This approach is reflected in the agreement.", about) is False  # no names
+
+
+def test_story_terms_ignore_title_case_and_keep_multi_word_names():
+    names, topic = detector._story_terms(TRADE_HEADLINE, TRADE_LEAD)
+    assert names == ["India", "US", "New Delhi", "United States"]
+    assert "trade" in topic and "understanding" not in topic
+    same = detector._same_story_topic
+    assert same(names, topic, "India, US sign 'historic' interim trade deal after PM Modi, Trump meet")
+    assert not same(names, topic, "Australia and US agree new trade terms")   # one name only
+    assert not same(names, topic, "India beat US in cricket thriller")       # names, different topic
+
+
+def test_cross_check_counts_differently_worded_coverage_of_the_same_story(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    queries = []
+
+    def google_news(query, bucket):
+        queries.append(query)
+        return (
+            ("India, US sign 'historic' interim trade deal after PM Modi, Trump meet", "u1", "ndtv.com", "NDTV", ""),
+            ("Piyush Goyal: India-US trade pact keeps dairy out", "u2", "thehindu.com", "The Hindu", ""),
+            ("India beat US in cricket thriller", "u3", "espncricinfo.com", "ESPNcricinfo", ""),
+            ("Australia and US agree new trade terms", "u4", "reuters.com", "Reuters", ""),
+        )
+    monkeypatch.setattr(websearch, "_google_news", google_news)
+    monkeypatch.setattr(detector, "_nli_scores", lambda premise, hypothesis: scores(0.2, 0.1))  # neutral wording
+    result = detector.cross_check(TRADE_HEADLINE, "timesofindia.indiatimes.com", TRADE_LEAD)
+    assert any("India" in q and "trade" in q and "Understanding" not in q for q in queries)
+    assert sorted(o["name"] for o in result["reporting"]) == ["NDTV", "The Hindu"]
+    assert result["disputing"] == []
