@@ -177,3 +177,52 @@ def test_satire_and_fact_check_pages_keep_their_answer():
     result = {"overall_verdict": "Mostly refuted", "plain": {"tone": "fake", "answer": "SATIRE: not real news"}}
     main._apply_fact_checks(result, debunk, reporting=0)
     assert result["plain"]["answer"] == "SATIRE: not real news"
+
+
+def test_outlets_confirming_the_headline_count_as_reporting():
+    page = SimpleNamespace(title="LG nominates 5 to J&K assembly; Valley parties allege bid to disempower Muslims")
+    result = {"claims": [
+        {"claim": "LG nominates 5 to J&K assembly.", "evidence": [
+            {"source": "News: India Today", "stance": "SUPPORTS", "snippet": "Lt Governor nominates 5 members",
+             "url": "https://www.indiatoday.in/x"},
+            {"source": "Wikipedia: Jammu", "stance": "SUPPORTS", "snippet": "...", "url": "w"},
+        ]},
+        {"claim": "Five persons were nominated on Tuesday.", "evidence": [
+            {"source": "News: NDTV", "stance": "SUPPORTS", "snippet": "...", "url": "n"}]},
+    ]}
+    cross = {"searched": False, "reporting": [], "disputing": []}
+    main._add_headline_support(result, cross, page)
+    assert [o["name"] for o in cross["reporting"]] == ["India Today"]   # headline only, news only
+
+
+def _link_page():
+    return SimpleNamespace(signals=[], site="Al Jazeera", domain="aljazeera.com", title="Putin in, Zelenskyy out")
+
+
+def _outlets(*names):
+    return [{"name": n, "title": "t", "url": "u", "published": ""} for n in names]
+
+
+def test_widely_reported_story_with_one_conflicting_sentence_is_likely_real():
+    result = {"overall_verdict": "Mostly refuted", "plain": {"tone": "fake", "answer": "Likely FAKE"},
+              "claims": [{"label": "REFUTES"}, {"label": "NOT ENOUGH INFO"}]}
+    cross = {"searched": True, "reporting": _outlets("NBC News", "AP News"), "disputing": []}
+    main._link_answer(result, _link_page(), {"result": "supports"}, cross)
+    assert result["plain"]["answer"] == "Likely REAL" and "conflicts with a source" in result["plain"]["summary"]
+
+
+def test_two_refuted_sentences_or_a_disputing_outlet_keep_the_warning():
+    many = {"overall_verdict": "Mixed", "plain": {"tone": "mixed", "answer": "Partly FALSE"},
+            "claims": [{"label": "REFUTES"}, {"label": "REFUTES"}, {"label": "SUPPORTS"}]}
+    main._link_answer(many, _link_page(), {}, {"searched": True, "reporting": _outlets("A", "B"), "disputing": []})
+    assert many["plain"]["answer"] == "Partly FALSE"
+    def fresh():
+        return {"overall_verdict": "Not enough evidence", "plain": {"tone": "unclear", "answer": "Can't tell"}, "claims": []}
+    # As many outlets disagree as confirm: no verdict.
+    even = fresh()
+    main._link_answer(even, _link_page(), {}, {"searched": True, "reporting": _outlets("A", "B"), "disputing": _outlets("C", "D")})
+    assert even["plain"]["answer"] == "Can't tell"
+    # More confirm than differ on details: real, with a warning to compare them.
+    more = fresh()
+    main._link_answer(more, _link_page(), {}, {"searched": True, "reporting": _outlets("A", "B", "E"), "disputing": _outlets("C")})
+    assert more["plain"]["answer"] == "Likely REAL" and "details differ" in more["plain"]["summary"]

@@ -331,6 +331,12 @@ def _format_style_input(text):
     return f"<title> {title} <content> {content} <end>"
 
 
+def _too_thin(claim):
+    """A cut-off fragment ("He is k...") or a phrase too short to check."""
+    stripped = claim.strip()
+    return stripped.endswith(("...", "\u2026")) or len(_content_words(stripped)) < 2
+
+
 def extract_claims(text):
     """Return up to five factual-looking statements, excluding opinions and questions."""
     return [claim for claim, _topic in _claims_with_topics(text)]
@@ -356,7 +362,7 @@ def _claims_with_topics(text):
             sentence = _resolve_leading_pronoun(sentence, topic)
         topic = _sentence_topic(sentence) or topic or _build_entity_only_query(sentence)
         for claim in _split_atomic_claims(sentence):
-            if not claim or claim.endswith("?") or _OPINION.search(claim):
+            if not claim or claim.endswith("?") or _OPINION.search(claim) or _too_thin(claim):
                 continue
             words = claim.split()
             first_word = re.sub(r"^[^A-Za-z]+|[^A-Za-z]+$", "", words[0])
@@ -1379,7 +1385,7 @@ def _headline_overlap(claim, item):
         return None
     ours = _content_words(claim)
     if not ours:
-        return None
+        return False   # nothing to compare: a headline can't be evidence for it
     shared = ours & _content_words(item.get("snippet", ""))
     overlap = len(shared) / len(ours)
     return overlap if len(shared) >= 2 and overlap >= HEADLINE_RELEVANT else False
@@ -1790,6 +1796,22 @@ def _content_words(text):
     return {word for word in re.findall(r"[a-z0-9]+", text.casefold()) if len(word) > 2} - _QUERY_STOPWORDS
 
 
+def _name_phrases(run, lead_names, has_lead):
+    """Split a run of capitalised headline words into names the first sentence confirms:
+    "Understanding India" -> ["India"], "United States" -> ["United States"]."""
+    phrases, current = [], []
+    for word in run.split():
+        key = word.casefold()
+        if (word.isupper() or not has_lead or key in lead_names) and key in _key_names(word):
+            current.append(word)
+        elif current:
+            phrases.append(" ".join(current))
+            current = []
+    if current:
+        phrases.append(" ".join(current))
+    return phrases
+
+
 def _story_terms(headline, lead):
     """The story's key names (India, US, Goyal) and topic words (trade, deal), from its
     headline and first sentence: what other outlets' coverage of the same story shares.
@@ -1798,10 +1820,10 @@ def _story_terms(headline, lead):
     headline, lead = headline or "", lead or ""
     lead_names = _key_names(lead)
     ordered = []
-    for word in re.findall(r"\b(?:[A-Z]{2,}|[A-Z][A-Za-z]+)", headline):
-        key = word.casefold()
-        if (word.isupper() or not lead or key in lead_names) and key in _key_names(word):
-            ordered.append(word)
+    name_run = r"\b(?:[A-Z]{2,}|[A-Z][a-z]+)(?:\s+(?:[A-Z]{2,}|[A-Z][a-z]+))*"
+    for match in re.finditer(name_run, headline):   # "United States" stays one name
+        for phrase in _name_phrases(match.group(), lead_names, bool(lead)):
+            ordered.append(phrase)
     # Multi-word names stay together ("New Delhi"); the sentence's opening word is not a name.
     for match in re.finditer(r"\b(?:[A-Z]{2,}|[A-Z][a-z]+)(?:\s+(?:[A-Z]{2,}|[A-Z][a-z]+))*", lead):
         phrase = match.group()
@@ -1818,7 +1840,47 @@ def _story_terms(headline, lead):
     topic = [word for word in re.findall(r"[a-z0-9]+", headline.casefold())
              if len(word) > 2 and word not in _QUERY_STOPWORDS and word not in name_keys]
     topic = sorted(dict.fromkeys(topic), key=lambda word: word not in lead_words)
-    return names[:4], topic[:5]
+    # Words the first sentence repeats about the story ("summit", "nominated") help too.
+    extra = [word for word in re.findall(r"[a-z0-9]+", lead.casefold())
+             if len(word) > 3 and word not in _QUERY_STOPWORDS and word not in name_keys and word not in topic]
+    return names[:6], (topic[:5] + list(dict.fromkeys(extra))[:3])
+
+
+_ABBREVIATIONS = (
+    (re.compile(r"\bJ\s*&\s*K\b"), "Jammu and Kashmir"),
+    (re.compile(r"\bLt\.?\s+Gov(?:ernor|\.)?|\bLG\b"), "Lieutenant Governor"),
+    (re.compile(r"\bHC\b"), "High Court"),
+    (re.compile(r"\bSC\b"), "Supreme Court"),
+    (re.compile(r"\bCM\b"), "Chief Minister"),
+    (re.compile(r"\bPM\b"), "Prime Minister"),
+    (re.compile(r"\bU\.S\.(?:A\.)?|\bUSA?\b"), "United States"),
+    (re.compile(r"\bU\.?K\.?\b(?!\w)"), "United Kingdom"),
+    (re.compile(r"\bLoP\b"), "Leader of the Opposition"),
+)
+
+
+def _expand_abbreviations(text):
+    """Headlines abbreviate what articles spell out: J&K, LG, HC, PM, US ..."""
+    for pattern, full in _ABBREVIATIONS:
+        text = pattern.sub(full, text)
+    return text
+
+
+def _stems(text):
+    return {_stem(word) for word in _content_words(text)} or {""}
+
+
+_FIGURE = re.compile(
+    r"(?:rs\.?|inr|\u20b9|\$|\u00a3|\u20ac)?\s*\d[\d,.]*\s*(?:lakh|crore|million|billion|thousand|"
+    r"per\s*cent|percent|%|km|kg)?\b", re.I)
+
+
+def _only_figures_differ(theirs, ours):
+    """Do two headlines agree once their amounts and numbers are taken out?"""
+    a, b = _FIGURE.sub(" ", theirs), _FIGURE.sub(" ", ours)
+    if a == theirs and b == ours:
+        return False   # no figures: the contradiction is about something else
+    return _nli_scores(a, b)["contradiction"] < BLOCKING_STANCE
 
 
 def _same_story_topic(names, topic, headline):
@@ -1837,11 +1899,14 @@ def cross_check(headline, own_domain, lead=""):
     {name, title, url, published}. The article's own site is never counted.
     """
     result = {"searched": False, "reporting": [], "disputing": []}
-    # The story is described by its headline and its first sentence (often the real summary).
-    statements = [
-        text.strip() for text in (headline or "", lead or "")
+    headline, lead = _expand_abbreviations(headline or ""), _expand_abbreviations(lead or "")
+    # The story is described by its headline, each part of a two-part headline
+    # ("LG nominates 5 to J&K assembly; Valley parties allege ...") and its first sentence.
+    clauses = [part.strip() for part in re.split(r"[;:]\s+", headline)] if re.search(r"[;:]\s", headline) else []
+    statements = list(dict.fromkeys(
+        text.strip() for text in (headline, *clauses, lead)
         if len(_content_words(text or "")) >= 3   # "Home", "Live updates" ... are not stories
-    ]
+    ))
     if not statements or not WEB_SEARCH:
         return result
     names, topic = _story_terms(headline, lead)
@@ -1861,15 +1926,27 @@ def cross_check(headline, own_domain, lead=""):
                 seen.add(websearch.site_key(item["_domain"]))
                 items.append(item)
     for item in items[:CROSS_CHECK_LIMIT]:
-        theirs = _content_words(item["snippet"])
+        their_title = _expand_abbreviations(item["snippet"])
+        theirs = _stems(their_title)
         # Pick the statement this headline is closest to; skip different stories.
         overlap, statement = max(
-            (len(_content_words(text) & theirs) / len(_content_words(text)), text) for text in statements
+            (len(_stems(text) & theirs) / len(_stems(text)), text) for text in statements
         )
-        same_topic = bool(names) and _same_story_topic(names, topic, item["snippet"])
+        same_topic = bool(names) and _same_story_topic(names, topic, their_title)
         if overlap < 0.25 and not same_topic:
             continue
-        scores = _nli_scores(item["snippet"], statement)
+        scores = _nli_scores(their_title, statement)
+        # The other direction: our article's first sentence states what their headline says
+        # (a headline is short, so it rarely entails our longer sentence by itself).
+        backward = None
+        if lead and len(_content_words(lead)) >= 3:
+            backward = _nli_scores(lead, their_title)
+            if backward["entailment"] > scores["entailment"] and backward["contradiction"] < BLOCKING_STANCE:
+                scores = {**scores, "entailment": backward["entailment"]}
+            if backward["contradiction"] < BLOCKING_STANCE:
+                # Two short headlines often look contradictory to the model when they are only worded
+                # differently: a dispute needs our article's first sentence to contradict theirs too.
+                scores = {**scores, "contradiction": min(scores["contradiction"], BLOCKING_STANCE - 0.01)}
         outlet = {
             "name": item["source"].partition(": ")[2] or item["_domain"],
             "title": item["snippet"],
@@ -1877,8 +1954,13 @@ def cross_check(headline, own_domain, lead=""):
             "published": item.get("_published", ""),
             "_domain": item.get("_domain", ""),
         }
-        if (scores["contradiction"] >= 0.6 and scores["contradiction"] > scores["entailment"]
-                and overlap >= HEADLINE_REFUTES):  # only a close match can dispute the story
+        disputes = (scores["contradiction"] >= 0.6 and scores["contradiction"] > scores["entailment"]
+                    and overlap >= HEADLINE_REFUTES)   # only a close match can dispute the story
+        if disputes and _only_figures_differ(their_title, statement):
+            # Same event, different figures (Rs 1 crore demanded vs Rs 90 lakh agreed):
+            # the outlet reports the story; the figures are flagged for the reader.
+            result["reporting"].append({**outlet, "figures_differ": True})
+        elif disputes:
             result["disputing"].append(outlet)
         elif (scores["entailment"] >= SAME_STORY or overlap >= 0.6
               or (same_topic and scores["contradiction"] < BLOCKING_STANCE)):
