@@ -115,6 +115,8 @@ only asks the online API for pages the copy lacks (newer articles, redirects suc
 turns that fallback off; `WIKIPEDIA_LOCAL=0` ignores the copy; `python evaluate.py --offline` runs the evaluation
 against the copy only, so results are reproducible. Delete the file to free the space.
 
+The free dump lacks some very large articles (for example India, Jupiter, DNA, Eiffel Tower), so a short, name-like search with no article of exactly that title is sent to the online API. Searches order their words rarest first and leave out words found in 200,000+ articles, which keeps every search to milliseconds.
+
 ## Live web evidence (third step)
 Evidence is gathered in three steps: the local Wikipedia copy, then online Wikipedia, then `backend/websearch.py`:
 live **Wikidata** facts (heads of government, capitals, populations, dates, positions held with start/end dates),

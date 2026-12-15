@@ -20,6 +20,8 @@ DEFAULT_PATH = Path(__file__).resolve().parent / ".cache" / "wikipedia-local" / 
 LEAD_CHARS = 1200       # text indexed for search (the intro carries most of the facts)
 MAX_BODY_CHARS = 60000  # stored article text (long enough for "History" sections)
 TITLE_WEIGHT = 10.0
+COMMON_TERM = 200_000   # terms in more articles than this are left out of searches
+RARE_TERM = 50_000      # a single remaining term must be rarer than this
 
 _STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "is",
@@ -69,18 +71,69 @@ class LocalWikipedia:
         page_id, title, url = row
         return title, url or f"https://en.wikipedia.org/?curid={page_id}", str(page_id)
 
+    def has_title(self, name):
+        """True if an article is titled exactly `name` (ignoring case and punctuation)."""
+        row = self._db().execute("SELECT 1 FROM pages WHERE title_key = ? LIMIT 1", (title_key(name),)).fetchone()
+        return row is not None
+
+    def _doc_count(self, term):
+        """How many articles contain the term (counted up to COMMON_TERM; cached)."""
+        cache = self._local.__dict__.setdefault("doc_counts", {})
+        if term not in cache:
+            try:
+                cache[term] = self._db().execute(
+                    "SELECT count(*) FROM (SELECT rowid FROM search WHERE search MATCH ? LIMIT ?)",
+                    (_quoted(term), COMMON_TERM),
+                ).fetchone()[0]
+            except sqlite3.OperationalError:
+                cache[term] = 0
+        return cache[term]
+
+    def _ranked(self, match, limit):
+        try:
+            return self._db().execute(
+                "SELECT p.id, p.title, p.url FROM search JOIN pages p ON p.id = search.rowid "
+                "WHERE search MATCH ? ORDER BY bm25(search, ?, 1.0) LIMIT ?",
+                (match, TITLE_WEIGHT, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
     def search(self, query, limit=3):
-        """Best pages for a query: an exact title match first, then BM25 (title weighted)."""
-        db = self._db()
+        """Best pages for a query, in milliseconds even on the full copy.
+
+        1. an article titled exactly like the query;
+        2. articles whose title contains every term;
+        3. articles containing every term, then (if too few) every term but the most common
+           one, and so on. Terms are ordered rarest first and very common words are left out,
+           because ranking millions of matches (an OR query over "list", "largest" ...) takes
+           tens of seconds.
+        """
         results, seen = [], set()
-        for row in db.execute(
-            "SELECT id, title, url FROM pages WHERE title_key = ? LIMIT 1", (title_key(query),)
-        ):
-            results.append(self._result(row))
-            seen.add(str(row[0]))
+
+        def add(rows):
+            for row in rows:
+                if str(row[0]) not in seen and len(results) < limit:
+                    results.append(self._result(row))
+                    seen.add(str(row[0]))
+
+        add(self._db().execute("SELECT id, title, url FROM pages WHERE title_key = ? LIMIT 1", (title_key(query),)))
         terms = search_terms(query)
-        if not terms:
-            return tuple(results[:limit])
+        if not terms or len(results) >= limit:
+            return tuple(results)
+        counts = {term: self._doc_count(term) for term in terms}
+        terms = sorted((term for term in terms if counts[term] > 0), key=counts.get)
+        useful = [term for term in terms if counts[term] < COMMON_TERM] or terms[:1]
+        if not useful:
+            return tuple(results)
+        add(self._ranked("title : (" + " AND ".join(_quoted(term) for term in useful) + ")", limit + len(seen)))
+        for size in range(len(useful), 0, -1):
+            if len(results) >= limit:
+                break
+            if size == 1 and len(useful) > 1 and counts[useful[0]] >= RARE_TERM:
+                break  # one common word alone finds nothing useful
+            add(self._ranked(" AND ".join(_quoted(term) for term in useful[:size]), limit + len(seen)))
+        return tuple(results)
         # All terms first; if that finds too little, any term (still ranked by BM25).
         for joiner in (" AND ", " OR "):
             if len(results) >= limit:
