@@ -46,7 +46,7 @@ export default function Auth({ mode }) {
               <Icon name={su ? 'sparkles' : 'shield'} className="h-7 w-7" />
             </span>
             <h1 className="mt-4 font-display text-2xl font-extrabold">{su ? 'Create your account' : 'Welcome back'}</h1>
-            <p className="mt-1 text-sm text-mut">{su ? 'Start checking claims against real evidence.' : 'Log in to continue to FactChecker.ai'}</p>
+            <p className="mt-1 text-sm text-mut">{su ? 'Start checking claims against real evidence.' : 'Log in to continue to Verify AI'}</p>
           </div>
 
           <div className="mt-6 grid grid-cols-2 rounded-xl bg-slate-100/80 p-1 text-sm font-semibold">

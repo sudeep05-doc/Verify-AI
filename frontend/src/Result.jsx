@@ -11,6 +11,67 @@ const verdictSummary = r => {
   return `${supported} of ${claims.length} claim${claims.length === 1 ? '' : 's'} supported`
 }
 
+// Plain-English answer; older stored results have no `plain`, so fall back to the verdict.
+const plainAnswer = (r, v) => r.plain || {
+  answer: v.plain, summary: 'Evidence-based verdict across the extracted claims.', breakdown: verdictSummary(r),
+}
+
+const FALLBACK_WHY = {
+  SUPPORTS: 'A trusted source confirms this.',
+  REFUTES: 'A trusted source says something different.',
+  CONFLICTING: 'Trusted sources disagree about this, so treat it with caution.',
+  UNCONFIRMED: 'We found no credible reports that this happened.',
+}
+const explanationOf = c => c.explanation || {
+  result: c.label === 'SUPPORTS' ? 'true' : c.label === 'REFUTES' ? 'false' : 'unclear',
+  why: FALLBACK_WHY[c.label] || "We couldn't find a trusted source that confirms or denies this.",
+}
+const REASON_STYLE = {
+  false: { icon: 'close', badge: 'False', cls: 'bg-rose-500', ring: 'ring-rose-100', text: 'text-rose-700' },
+  true: { icon: 'check', badge: 'True', cls: 'bg-emerald-500', ring: 'ring-emerald-100', text: 'text-emerald-700' },
+  unclear: { icon: 'search', badge: 'Unclear', cls: 'bg-amber-400', ring: 'ring-amber-100', text: 'text-amber-700' },
+}
+const ORDER = { false: 0, true: 1, unclear: 2 }
+
+function WhyList({ claims }) {
+  const items = claims
+    .map((claim, index) => ({ claim, index, e: explanationOf(claim) }))
+    .sort((a, b) => ORDER[a.e.result] - ORDER[b.e.result] || a.index - b.index)
+  return (
+    <div className="glass animate-fade-up rounded-3xl p-5 sm:p-6">
+      <h3 className="font-display text-xl font-bold">Why?</h3>
+      <p className="mt-0.5 text-sm text-mut">Each statement in your text, checked against trusted sources.</p>
+      <ul className="mt-4 space-y-3">
+        {items.map(({ claim, index, e }) => {
+          const st = REASON_STYLE[e.result] || REASON_STYLE.unclear
+          return (
+            <li key={index} className={`rounded-2xl bg-white/85 p-4 ring-1 ${st.ring}`}>
+              <div className="flex items-start gap-3">
+                <span className={`mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-full text-white ${st.cls}`}>
+                  <Icon name={st.icon} className="h-4 w-4" strokeWidth={3} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-[15px] leading-6 text-slate-600">
+                    <b className={`mr-1.5 ${st.text}`}>{st.badge}:</b>&ldquo;{claim.claim}&rdquo;
+                  </p>
+                  <p className="mt-1.5 font-semibold leading-6 text-ink">{e.why}</p>
+                  {e.quote && (
+                    <blockquote className="mt-2 border-l-4 border-slate-200 pl-3 text-sm leading-6 text-slate-600 italic">
+                      &ldquo;{e.quote}&rdquo;
+                      {e.url && <a className="ml-1.5 inline-flex items-center gap-1 font-semibold text-brand not-italic hover:underline"
+                        href={e.url} target="_blank" rel="noopener noreferrer">{e.source} <Icon name="link" className="h-3.5 w-3.5" /></a>}
+                    </blockquote>
+                  )}
+                </div>
+              </div>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
 const RING = [
   ['SUPPORTS', '#ffffff'], ['REFUTES', '#f43f5e'], ['CONFLICTING', '#fb923c'],
   ['UNCONFIRMED', '#8b5cf6'], ['NOT ENOUGH INFO', '#fbbf24'],
@@ -159,6 +220,7 @@ export default function Result({ r }) {
   const claims = r.claims || []
   const v = verdictStyle[r.overall_verdict] || verdictStyle['Not enough evidence']
   const shown = claims.filter(FILTERS.find(([n]) => n === filter)[1])
+  const plain = plainAnswer(r, v)
 
   return (
     <section className="mt-8 space-y-5">
@@ -169,15 +231,19 @@ export default function Result({ r }) {
             <div className="relative flex flex-wrap items-center gap-6">
               <ClaimRing claims={claims} />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 text-sm font-semibold text-white/85"><Icon name={v.icon} className="h-4 w-4" /> Overall verdict</div>
-                <div className="mt-1 flex flex-wrap items-center gap-3">
-                  <h2 className="font-display text-3xl font-extrabold sm:text-4xl">{r.overall_verdict}</h2>
-                  <span className="rounded-full bg-white/20 px-3 py-1 text-sm font-bold ring-1 ring-white/40">{v.plain}</span>
-                </div>
-                {verdictSummary(r) && <p className="mt-1 font-medium text-white/90">{verdictSummary(r)}</p>}
-                <p className="mt-2 text-sm text-white/75">Evidence-based verdict across the extracted claims.</p>
+                <div className="flex items-center gap-2 text-sm font-semibold text-white/85"><Icon name={v.icon} className="h-4 w-4" /> Our answer</div>
+                <h2 className="mt-1 font-display text-4xl font-extrabold tracking-tight sm:text-5xl">{plain.answer}</h2>
+                <p className="mt-2 text-lg font-semibold text-white">{plain.summary}</p>
+                {plain.breakdown && <p className="mt-1 font-medium text-white/85">{plain.breakdown}</p>}
               </div>
             </div>
+          </div>
+
+          {claims.length > 0 && <WhyList claims={claims} />}
+
+          <div className="pt-2">
+            <h3 className="font-display text-lg font-bold">Full evidence</h3>
+            <p className="text-sm text-mut">The source passages and model scores behind each answer, for anyone who wants the details.</p>
           </div>
 
           {claims.length > 1 && (

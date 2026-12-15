@@ -41,12 +41,12 @@ export function Icon({ name, className = 'h-5 w-5', strokeWidth = 2 }) {
 /* ---------- Brand ---------- */
 export function Logo({ to = '/', dark = false }) {
   return (
-    <Link to={to} className="group flex items-center gap-2.5" aria-label="FactChecker.ai home">
+    <Link to={to} className="group flex items-center gap-2.5" aria-label="Verify AI home">
       <span className="grid h-9 w-9 place-items-center rounded-xl bg-gradient-brand text-white shadow-md shadow-indigo-500/30 transition group-hover:rotate-6">
         <Icon name="check" className="h-5 w-5" strokeWidth={3} />
       </span>
       <span className={`font-display text-lg font-bold tracking-tight ${dark ? 'text-white' : 'text-ink'}`}>
-        FactChecker<span className="text-gradient">.ai</span>
+        Verify <span className="text-gradient">AI</span>
       </span>
     </Link>
   )
@@ -125,7 +125,7 @@ export function Footer() {
       </div>
       <div className="relative border-t border-white/10">
         <p className="mx-auto max-w-6xl px-6 py-5 text-xs text-slate-500">
-          © {new Date().getFullYear()} FactChecker.ai · Automated estimates, not proof. Verify important claims with trusted sources.
+          © {new Date().getFullYear()} Verify AI · Automated estimates, not proof. Verify important claims with trusted sources.
         </p>
       </div>
     </footer>
