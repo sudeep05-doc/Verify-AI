@@ -10,6 +10,15 @@ import detector
 from evaluate import score_predictions
 
 
+def nli_scores(label, score):
+    """Mocked NLI probabilities with `score` on `label` and the rest split evenly."""
+    key = {"SUPPORTS": "entailment", "REFUTES": "contradiction", "NOT ENOUGH INFO": "neutral"}[label]
+    scores = {name: (1 - score) / 2 for name in ("entailment", "neutral", "contradiction")}
+    scores[key] = score
+    return scores
+
+
+
 def test_extract_claims_skips_questions_and_opinions_and_caps_at_five():
     text = (
         "Is the Earth round? I think this is wonderful. "
@@ -50,18 +59,20 @@ def test_wikipedia_retrieval_is_cached_and_returns_ranked_sentences(monkeypatch)
                 {"title": "Second", "pageid": 2},
                 {"title": "Third", "pageid": 3},
             ]}})
-        return Response({"query": {"pages": {
+        pages = {
             "3": {"title": "Third", "pageid": 3, "fullurl": "https://en.wikipedia.org/wiki/Third",
                   "extract": "Earth facts include the third passage about the planet Earth."},
             "1": {"title": "First", "pageid": 1, "fullurl": "https://en.wikipedia.org/wiki/First",
                   "extract": "Earth facts include the first passage about the planet Earth."},
             "2": {"title": "Second", "pageid": 2, "fullurl": "https://en.wikipedia.org/wiki/Second",
                   "extract": "Earth facts include the second passage about the planet Earth."},
-        }}})
+        }
+        # Like the real API, one full extract per request.
+        return Response({"query": {"pages": {params["pageids"]: pages[params["pageids"]]}}})
 
     detector._cached_wikipedia.cache_clear()
     detector._cached_wikipedia_search.cache_clear()
-    detector._cached_wikipedia_page_extracts.cache_clear()
+    detector._cached_wikipedia_page_extract.cache_clear()
     monkeypatch.setattr(detector.httpx, "get", fake_get)
 
     first = detector._cached_wikipedia("Earth facts")
@@ -69,7 +80,9 @@ def test_wikipedia_retrieval_is_cached_and_returns_ranked_sentences(monkeypatch)
 
     assert first == second
     assert [item[0] for item in first] == ["First", "Second", "Third"]
-    assert len(calls) == 2
+    # One search plus one extract request per page; the second lookup is fully cached.
+    assert len(calls) == 4
+    assert [call[1]["params"].get("pageids") for call in calls[1:]] == ["1", "2", "3"]
     assert all(call[1]["timeout"] == detector.SOURCE_TIMEOUT for call in calls)
 
 
@@ -306,9 +319,9 @@ def test_verify_claim_uses_mocked_nli_and_returns_evidence_stance(monkeypatch):
 
     def mocked_nli(premise, hypothesis):
         model_calls.append((premise, hypothesis))
-        return "SUPPORTS", 0.91
+        return nli_scores("SUPPORTS", 0.91)
 
-    monkeypatch.setattr(detector, "_classify_stance", mocked_nli)
+    monkeypatch.setattr(detector, "_nli_scores", mocked_nli)
 
     result = detector._verify_claim("The example fact is documented.")
 
@@ -319,6 +332,7 @@ def test_verify_claim_uses_mocked_nli_and_returns_evidence_stance(monkeypatch):
         "url": "https://example.test/",
         "snippet": "The example fact is documented here.",
         "stance": "SUPPORTS",
+        "scores": {"entailment": 0.91, "neutral": 0.045, "contradiction": 0.045},
     }]
     assert result["evidence_status"] == "supporting"
     assert model_calls == [("The example fact is documented here.", "The example fact is documented.")]
@@ -331,7 +345,7 @@ def test_neutral_evidence_is_retained_for_inspection(monkeypatch):
         "snippet": "A neutral passage about the subject.",
     }])
     monkeypatch.setattr(
-        detector, "_classify_stance", lambda _premise, _hypothesis: ("NOT ENOUGH INFO", 0.72)
+        detector, "_nli_scores", lambda _premise, _hypothesis: nli_scores("NOT ENOUGH INFO", 0.72)
     )
 
     result = detector._verify_claim("The museum is open every day.")
@@ -364,8 +378,8 @@ def test_unreported_extraordinary_claim_is_unconfirmed_with_reason(monkeypatch):
     monkeypatch.setattr(detector, "_cached_gdelt_news", news_search)
     monkeypatch.setattr(
         detector,
-        "_classify_stance",
-        lambda _premise, _hypothesis: ("NOT ENOUGH INFO", 0.72),
+        "_nli_scores",
+        lambda _premise, _hypothesis: nli_scores("NOT ENOUGH INFO", 0.72),
     )
 
     result = detector._verify_claim("PM Modi Ji have died.")
@@ -397,8 +411,8 @@ def test_extraordinary_claim_is_not_marked_unconfirmed_when_news_reports_event(m
     )
     monkeypatch.setattr(
         detector,
-        "_classify_stance",
-        lambda _premise, _hypothesis: ("SUPPORTS", 0.91),
+        "_nli_scores",
+        lambda _premise, _hypothesis: nli_scores("SUPPORTS", 0.91),
     )
 
     result = detector._verify_claim("PM Modi has died.")
@@ -530,11 +544,22 @@ def test_overall_verdict_aggregates_supported_and_refuted_claims():
     assert detector._overall_verdict([
         {"label": "SUPPORTS"}, {"label": "SUPPORTS"},
     ]) == "Mostly supported"
+    # Any refuted claim prevents "Mostly supported".
     assert detector._overall_verdict([
         {"label": "SUPPORTS"}, {"label": "SUPPORTS"},
         {"label": "SUPPORTS"}, {"label": "SUPPORTS"},
         {"label": "REFUTES"},
+    ]) == "Mixed"
+    # 3 of 5 (60%) supported with no refutation is enough.
+    assert detector._overall_verdict([
+        {"label": "SUPPORTS"}, {"label": "SUPPORTS"}, {"label": "SUPPORTS"},
+        {"label": "NOT ENOUGH INFO"}, {"label": "CONFLICTING"},
     ]) == "Mostly supported"
+    # 2 of 5 (40%) supported is not.
+    assert detector._overall_verdict([
+        {"label": "SUPPORTS"}, {"label": "SUPPORTS"},
+        {"label": "NOT ENOUGH INFO"}, {"label": "NOT ENOUGH INFO"}, {"label": "NOT ENOUGH INFO"},
+    ]) == "Not enough evidence"
     assert detector._overall_verdict([
         {"label": "REFUTES"},
     ]) == "Mostly refuted"
@@ -578,3 +603,245 @@ def test_real_model_verification_smoke():
     assert 0 <= style_risk <= 1
     assert stance == "SUPPORTS"
     assert 0 <= confidence <= 1
+
+
+# --- Claim-level aggregation -------------------------------------------------
+
+def test_neutral_passages_never_outvote_a_supporting_passage():
+    label, confidence = detector._aggregate_stance([
+        nli_scores("NOT ENOUGH INFO", 0.99),
+        nli_scores("NOT ENOUGH INFO", 0.97),
+        nli_scores("SUPPORTS", 0.7),
+    ])
+    assert (label, confidence) == ("SUPPORTS", 0.7)
+
+    label, confidence = detector._aggregate_stance([
+        nli_scores("NOT ENOUGH INFO", 0.99),
+        nli_scores("REFUTES", 0.8),
+    ])
+    assert (label, confidence) == ("REFUTES", 0.8)
+
+
+def test_aggregation_thresholds_conflicts_and_blocking():
+    # Strong support blocked by a passage with contradiction >= 0.5.
+    assert detector._aggregate_stance([
+        nli_scores("SUPPORTS", 0.9),
+        {"entailment": 0.1, "neutral": 0.35, "contradiction": 0.55},
+    ])[0] == "CONFLICTING"
+    # Both directions strong.
+    assert detector._aggregate_stance([
+        nli_scores("SUPPORTS", 0.9), nli_scores("REFUTES", 0.9),
+    ])[0] == "CONFLICTING"
+    # Contradiction below 0.5 does not block support.
+    assert detector._aggregate_stance([
+        nli_scores("SUPPORTS", 0.6),
+        {"entailment": 0.1, "neutral": 0.41, "contradiction": 0.49},
+    ])[0] == "SUPPORTS"
+    # Nothing strong -> not enough info.
+    assert detector._aggregate_stance([
+        {"entailment": 0.59, "neutral": 0.4, "contradiction": 0.01},
+    ])[0] == "NOT ENOUGH INFO"
+    assert detector._aggregate_stance([]) == ("NOT ENOUGH INFO", 0.0)
+
+
+def test_verdict_summary_reports_counts():
+    claims = [{"label": "SUPPORTS"}] * 4 + [{"label": "NOT ENOUGH INFO"}]
+    assert detector._verdict_summary(claims) == (
+        "4 of 5 claims supported, 1 without enough evidence"
+    )
+    assert detector._claim_counts(claims) == {
+        "total": 5, "supported": 4, "refuted": 0, "conflicting": 0, "not_enough_info": 1,
+    }
+
+
+# --- Entity extraction and retrieval ------------------------------------------
+
+def test_entity_mentions_keep_acronyms_and_subject_before_comma_or_or():
+    assert detector._entity_mentions("DNA is made of four nucleotide bases.") == ["DNA"]
+    assert detector._entity_mentions("NASA and the WHO published reports.")[:2] == ["NASA", "WHO"]
+    assert detector._entity_mentions("RNA or ribonucleic acid is a polymer.")[0] == "RNA"
+    assert detector._entity_mentions("Photosynthesis, a process in plants, makes sugar.")[0] == (
+        "Photosynthesis"
+    )
+
+
+def test_wikipedia_includes_subject_page_and_drops_unrelated_titles(monkeypatch):
+    def search(query):
+        if query == "DNA":
+            return (("DNA", "https://en.wikipedia.org/?curid=1", "1"),)
+        return (
+            ("Nucleic acid sequence", "https://en.wikipedia.org/?curid=2", "2"),
+            ("DNA replication", "https://en.wikipedia.org/?curid=3", "3"),
+        )
+
+    requested_ids = []
+
+    def extracts(page_ids):
+        requested_ids.append(page_ids)
+        pages = {
+            "1": ("DNA", "Deoxyribonucleic acid is a polymer made of two chains that form a double helix. "
+                         "DNA carries genetic instructions for all known organisms. "
+                         "This final sentence was cut off by the extract li"),
+            "3": ("DNA replication", "DNA replication copies a double helix molecule before cell division."),
+        }
+        return tuple(
+            (page_id, pages[page_id][0], f"https://en.wikipedia.org/?curid={page_id}", pages[page_id][1])
+            for page_id in page_ids if page_id in pages
+        )
+
+    monkeypatch.setattr(detector, "_cached_wikipedia_search", search)
+    monkeypatch.setattr(detector, "_cached_wikipedia_page_extracts", extracts)
+    detector._cached_wikipedia.cache_clear()
+
+    evidence = detector._cached_wikipedia("DNA is a molecule that forms a double helix.")
+    detector._cached_wikipedia.cache_clear()
+
+    titles = [title for title, _url, _premise in evidence]
+    assert titles[0] == "DNA"
+    assert "Nucleic acid sequence" not in titles  # shares no entity with the claim
+    assert "2" not in requested_ids[0]
+    dna_premise = evidence[0][2]
+    assert "double helix" in dna_premise
+    assert "cut off" not in dna_premise  # truncated trailing sentence is never shown
+    assert dna_premise.endswith(".")
+
+
+def test_premise_is_best_matching_whole_sentences_in_page_order():
+    extract = (
+        "Paris is the capital of France. "
+        "The city hosts many museums and galleries across its districts. "
+        "The Eiffel Tower was completed in 1889 for the World's Fair. "
+        "The Eiffel Tower is 330 metres tall. "
+        "Bakeries are common in every neighbourhood of the city today."
+    )
+    _score, premise = detector._best_page_passage(
+        "The Eiffel Tower is 330 metres tall and was completed in 1889.", "Eiffel Tower", extract
+    )
+    sentences = detector._split_evidence_sentences(premise)
+    assert 1 <= len(sentences) <= 3
+    assert "The Eiffel Tower is 330 metres tall." in sentences
+    assert "The Eiffel Tower was completed in 1889 for the World's Fair." in sentences
+    assert premise.index("completed in 1889") < premise.index("330 metres")
+    assert all(sentence in extract for sentence in sentences)
+
+
+# --- Regression: DNA paragraph --------------------------------------------------
+
+DNA_PARAGRAPH = (
+    "DNA, or deoxyribonucleic acid, is a molecule that carries the genetic instructions "
+    "of all known living organisms. It is composed of two polynucleotide chains that coil "
+    "around each other to form a double helix. DNA is made of four nucleotide bases: "
+    "adenine, cytosine, guanine and thymine. The double helix structure of DNA was "
+    "discovered by James Watson and Francis Crick in 1953. In eukaryotic cells, DNA is "
+    "found mainly in the cell nucleus."
+)
+
+DNA_EXTRACT = (
+    "Deoxyribonucleic acid (DNA) is a polymer composed of two polynucleotide chains that "
+    "coil around each other to form a double helix. The polymer carries genetic instructions "
+    "for the development, functioning, growth and reproduction of all known organisms and "
+    "many viruses. The two DNA strands are known as polynucleotides as they are composed of "
+    "simpler monomeric units called nucleotides. Each nucleotide is composed of one of four "
+    "nitrogen-containing nucleobases: cytosine, guanine, adenine or thymine. In 1953, James "
+    "Watson and Francis Crick proposed the double helix model of DNA structure. In eukaryotic "
+    "cells, most DNA is located in the cell nucleus, with small amounts in mitochondria. "
+    "The extract stops here mid-wo"
+)
+
+# Which fact in the DNA article entails which claim (keyed by a phrase of the claim).
+DNA_FACTS = {
+    "genetic instructions": "carries genetic instructions",
+    "two polynucleotide chains": "two polynucleotide chains",
+    "four nucleotide bases": "cytosine, guanine, adenine or thymine",
+    "James Watson": "In 1953, James Watson and Francis Crick",
+    "cell nucleus": "located in the cell nucleus",
+}
+
+
+def test_dna_paragraph_regression_is_mostly_supported_with_mocked_nli(monkeypatch):
+    def search(query):
+        if query == "DNA":
+            return (("DNA", "https://en.wikipedia.org/?curid=7955", "7955"),)
+        return (
+            ("DNA", "https://en.wikipedia.org/?curid=7955", "7955"),
+            ("Wolf", "https://en.wikipedia.org/?curid=33702", "33702"),
+        )
+
+    def extracts(page_ids):
+        assert "33702" not in page_ids  # unrelated title dropped before fetching
+        return (("7955", "DNA", "https://en.wikipedia.org/wiki/DNA", DNA_EXTRACT),)
+
+    def gdelt(_query):
+        # Unrelated news headlines: neutral to every claim, with very high confidence.
+        return ((
+            "Scientists sequence a new plant species", "https://news.example/a",
+            "news.example", "20261215T120000Z",
+        ),)
+
+    premises = []
+
+    def mocked_nli(premise, hypothesis):
+        premises.append((premise, hypothesis))
+        for claim_phrase, fact in DNA_FACTS.items():
+            if claim_phrase in hypothesis and fact in premise:
+                return nli_scores("SUPPORTS", 0.93)
+        return nli_scores("NOT ENOUGH INFO", 0.99)
+
+    for cached in (
+        detector._cached_wikipedia, detector._cached_wikipedia_search,
+        detector._cached_wikipedia_page_extract, detector._cached_gdelt_news,
+    ):
+        cached.cache_clear()
+    monkeypatch.setattr(detector, "FACTCHECK_KEY", None)
+    monkeypatch.setattr(detector, "_cached_wikipedia_search", search)
+    monkeypatch.setattr(detector, "_cached_wikipedia_page_extracts", extracts)
+    monkeypatch.setattr(detector, "_cached_gdelt_news", gdelt)
+    monkeypatch.setattr(detector, "_nli_scores", mocked_nli)
+    monkeypatch.setattr(detector, "_fake_probs", lambda texts: [0.5] * len(texts))
+
+    result = detector.analyze(DNA_PARAGRAPH)
+    detector._cached_wikipedia.cache_clear()
+
+    claims = result["claims"]
+    assert [claim["claim"] for claim in claims] == [
+        "DNA is a molecule that carries the genetic instructions of all known living organisms.",
+        "DNA is composed of two polynucleotide chains that coil around each other to form a double helix.",
+        "DNA is made of four nucleotide bases: adenine, cytosine, guanine and thymine.",
+        "The double helix structure of DNA was discovered by James Watson and Francis Crick in 1953.",
+        "In eukaryotic cells, DNA is found mainly in the cell nucleus.",
+    ]
+    assert [claim["label"] for claim in claims] == ["SUPPORTS"] * 5
+    assert result["overall_verdict"] == "Mostly supported"
+    assert result["verdict_summary"] == "5 of 5 claims supported"
+    assert result["claim_counts"]["supported"] == 5
+    for claim in claims:
+        # The neutral news headline is still shown, but did not outvote Wikipedia.
+        assert any(item["source"].startswith("GDELT:") for item in claim["evidence"])
+        top = claim["evidence"][0]
+        assert top["source"] == "Wikipedia: DNA"
+        assert top["stance"] == "SUPPORTS"
+        # The premise sent to NLI is exactly the snippet shown, whole sentences only.
+        assert (top["snippet"], claim["normalized_claim"]) in premises
+        sentences = detector._split_evidence_sentences(top["snippet"])
+        assert 1 <= len(sentences) <= 3
+        assert all(sentence in DNA_EXTRACT for sentence in sentences)
+        assert top["snippet"].endswith(".") and "mid-wo" not in top["snippet"]
+
+
+@pytest.mark.skipif(
+    os.getenv("RUN_REAL_MODELS") != "1",
+    reason="set RUN_REAL_MODELS=1 to query Wikipedia and run the real NLI model",
+)
+def test_dna_paragraph_real_model_supports_at_least_four_claims():
+    result = detector.analyze(DNA_PARAGRAPH)
+
+    labels = [claim["label"] for claim in result["claims"]]
+    assert len(labels) == 5
+    assert labels.count("SUPPORTS") >= 4, [
+        (claim["claim"], claim["label"], [
+            (item["source"], item["stance"], item["snippet"][:200]) for item in claim["evidence"]
+        ])
+        for claim in result["claims"]
+    ]
+    assert "REFUTES" not in labels
+    assert result["overall_verdict"] == "Mostly supported"
