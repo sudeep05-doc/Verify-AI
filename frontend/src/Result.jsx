@@ -203,6 +203,51 @@ function ClaimCard({ claim, index }) {
   )
 }
 
+const SIGNAL_STYLE = {
+  bad: ['alert', 'bg-rose-50 text-rose-800 ring-rose-200'],
+  warn: ['alert', 'bg-amber-50 text-amber-900 ring-amber-200'],
+  good: ['check', 'bg-emerald-50 text-emerald-800 ring-emerald-200'],
+}
+
+const longDate = iso => {
+  const d = new Date(iso + 'T00:00:00')
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString([], { dateStyle: 'medium' })
+}
+
+function SourceCard({ s }) {
+  const meta = [s.site, s.site && s.site !== s.domain ? s.domain : null, s.published ? `Published ${longDate(s.published)}` : null]
+    .filter(Boolean)
+  return (
+    <div className="glass animate-fade-up rounded-3xl p-5 sm:p-6">
+      <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-mut uppercase">
+        <Icon name="news" className="h-4 w-4" /> Article we checked
+      </div>
+      <h3 className="mt-2 font-display text-xl leading-snug font-bold break-words">{s.title || s.domain}</h3>
+      {meta.length > 0 && <p className="mt-1 text-sm text-mut">{meta.join(' · ')}</p>}
+      <a href={s.final_url || s.url} target="_blank" rel="noopener noreferrer nofollow"
+        className="mt-2 inline-flex items-center gap-1 text-sm font-semibold text-brand underline">
+        Open the article <Icon name="link" className="h-3.5 w-3.5" />
+      </a>
+      {s.signals?.length > 0 && (
+        <ul className="mt-4 space-y-2">
+          {s.signals.map((sig, i) => {
+            const [icon, cls] = SIGNAL_STYLE[sig.tone] || SIGNAL_STYLE.warn
+            return (
+              <li key={i} className={`flex items-start gap-2.5 rounded-xl px-3 py-2.5 text-sm ring-1 ${cls}`}>
+                <Icon name={icon} className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{sig.text}</span>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      {s.headline?.result === 'contradicts' && s.headline.quote && (
+        <p className="mt-3 border-l-2 border-line pl-3 text-sm text-mut">The article itself says: &ldquo;{s.headline.quote}&rdquo;</p>
+      )}
+    </div>
+  )
+}
+
 const FILTERS = [
   ['All', () => true],
   ['Supported', c => c.label === 'SUPPORTS'],
@@ -223,6 +268,7 @@ export default function Result({ r }) {
 
   return (
     <section className="mt-8 space-y-5">
+      {r.source?.type === 'url' && <SourceCard s={r.source} />}
       {r.overall_verdict && (
         <>
           <div className={`relative animate-fade-up overflow-hidden rounded-3xl bg-gradient-to-br ${v.cls} p-6 text-white shadow-xl sm:p-8`}>

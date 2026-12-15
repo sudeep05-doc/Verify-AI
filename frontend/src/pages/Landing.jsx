@@ -94,7 +94,7 @@ export default function Landing() {
   const word = useTypewriter(HEADLINE_WORDS)
   const tryText = useTypewriter(TRY_EXAMPLES, { speed: 40, pause: 2200 })
   const [active, setActive] = useState(0)
-  const start = user ? '/verify' : '/signup'
+  const start = '/verify'  // visitors get free checks without an account
   const right = user
     ? <Link to="/dashboard" className="btn-primary !py-2 text-sm">Open dashboard <Icon name="arrow" className="h-4 w-4" /></Link>
     : <><Link to="/login" className="rounded-lg px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-white">Log in</Link>
@@ -122,9 +122,10 @@ export default function Landing() {
             <span className="truncate font-medium text-brand">{tryText}<span className="animate-blink">|</span></span>
           </div>
           <div className="mt-7 flex flex-wrap gap-3">
-            <Link to={start} className="btn-primary">Start verifying <Icon name="arrow" className="h-4 w-4" /></Link>
+            <Link to={start} className="btn-primary">{user ? 'Start verifying' : 'Try it free'} <Icon name="arrow" className="h-4 w-4" /></Link>
             <a href="#how" className="btn-ghost">See how it works</a>
           </div>
+          {!user && <p className="mt-3 text-sm text-mut">2 free checks, no account needed.</p>}
         </div>
         <Reveal delay={150}><HeroDemo /></Reveal>
       </section>

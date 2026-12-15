@@ -80,11 +80,34 @@ describes the rolling recent-news search and `timespan` filters. Its [terms of u
 allow use without fee; redistribution requires citing and linking to GDELT. The UI attributes and links to GDELT
 as well as the original article. Article content remains subject to each publisher's terms.
 
+## News links
+`POST /api/verify` accepts `{"url": "..."}` instead of `{"text": "..."}`. `backend/article.py` downloads the page and
+extracts the headline, site, publication date and article text (with `trafilatura` when installed, otherwise a
+built-in extractor). The headline plus article text then go through the normal claim checks, and the result gets a
+`source` block with plain-English notes: satire site, fact-checking site, old article (over a year), missing date,
+and whether the article's own text backs up its headline (NLI). Every link and redirect is checked first: only
+http(s) on ports 80/443, and never private, local or cloud-metadata addresses. Sites that block automated readers or
+need a login return a message asking the user to paste the text instead.
+
 ## Tests and evaluation
 From `backend/`, run the mocked unit tests with `python -m pytest`. To download the models and run the real-pipeline
-smoke test, use `RUN_REAL_MODELS=1 python -m pytest -k real_model_verification_smoke`. To run the pipeline against a
-small stratified FEVER development sample (requires free internet access and model downloads), run `python evaluate.py`
-or use `python evaluate.py --sample-size 15`. It prints accuracy and macro F1.
+smoke test, use `RUN_REAL_MODELS=1 python -m pytest -k real_model_verification_smoke`.
+
+`python evaluate.py` runs the evaluation and ablation study used for the research paper (free public data, downloaded
+once into `backend/.cache/eval/`):
+
+- **Datasets:** `fever` (FEVER dev, evidence retrieved live from Wikipedia), `fever-numeric` (FEVER claims containing a
+  number) and `quantemp` (QuanTemp real-world numerical claims, scored against the dataset's own BM25 evidence so every
+  system sees the same passages). Samples are stratified (equal claims per label) with a fixed seed.
+- **Systems:** `style` (writing-style classifier baseline), `basic` (NLI with every improvement off), `full` (as
+  deployed) and leave-one-out ablations such as `-amount_check`, `-direction_check`, `-max_evidence`,
+  `-sentence_premise` and `-primary_override` (switches in `detector.FEATURES`).
+- **Metrics:** accuracy, macro F1 with a 95% bootstrap interval, per-class precision/recall/F1, coverage (share of
+  decisive answers), accuracy on those, seconds per claim, and QuanTemp macro F1 by claim category.
+- **Output:** `eval_results/results.md` (tables), `results.json` and `predictions.csv` (for error analysis). A
+  non-zero "source errors" count means Wikipedia rate-limited some requests; re-run (the cache fills) before reporting.
+
+Quick run: `python evaluate.py --datasets quantemp --size 30 --systems full basic style`.
 
 ## Deploy (free, single container)
 Push to GitHub, create a HuggingFace Space with the Docker SDK, add `DATABASE_URL` as a secret. The root `Dockerfile`

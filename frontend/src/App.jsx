@@ -47,7 +47,7 @@ function UserMenu() {
   )
 }
 
-function Layout() {
+function Layout({ guestOk = false }) {
   const { user } = useAuth()
   const { pathname } = useLocation()
   useEffect(() => { window.scrollTo(0, 0) }, [pathname])
@@ -56,13 +56,23 @@ function Layout() {
       <div className="flex flex-col items-center gap-4"><Logo /><div className="h-1 w-40 overflow-hidden rounded-full skeleton" /></div>
     </div>
   )
-  if (!user) return <Navigate to="/login" replace />
+  if (!user && !guestOk) return <Navigate to="/login" replace />
   return (
     <div className="flex min-h-screen flex-col">
-      <Navbar
-        links={[{ label: 'Dashboard', to: '/dashboard' }, { label: 'Verify', to: '/verify' }, { label: 'History', to: '/history' }]}
-        right={<><Link to="/verify" className="btn-primary !py-2 text-sm"><Icon name="sparkles" className="h-4 w-4" /> New check</Link><UserMenu /></>}
-      />
+      {user ? (
+        <Navbar
+          links={[{ label: 'Dashboard', to: '/dashboard' }, { label: 'Verify', to: '/verify' }, { label: 'History', to: '/history' }]}
+          right={<><Link to="/verify" className="btn-primary !py-2 text-sm"><Icon name="sparkles" className="h-4 w-4" /> New check</Link><UserMenu /></>}
+        />
+      ) : (
+        <Navbar
+          links={[{ label: 'Home', to: '/' }, { label: 'Verify', to: '/verify' }]}
+          right={<>
+            <Link to="/login?next=/verify" className="rounded-lg px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-white">Log in</Link>
+            <Link to="/signup?next=/verify" className="btn-primary !py-2 text-sm">Sign up free</Link>
+          </>}
+        />
+      )}
       <main key={pathname} className="mx-auto w-full max-w-5xl flex-1 animate-fade-up px-5 pt-10 md:px-8"><Outlet /></main>
       <Footer />
       <ScrollTop />
@@ -89,9 +99,11 @@ export default function App() {
       <Route path="/signup" element={<Auth mode="signup" />} />
       <Route element={<Layout />}>
         <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/verify" element={<Verify />} />
         <Route path="/history" element={<History />} />
         <Route path="/profile" element={<Profile />} />
+      </Route>
+      <Route element={<Layout guestOk />}>
+        <Route path="/verify" element={<Verify />} />
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>
