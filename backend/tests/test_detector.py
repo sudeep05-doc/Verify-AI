@@ -1060,3 +1060,11 @@ def test_sentences_are_not_split_inside_decimals_titles_or_initials():
         "J. K. Rowling wrote it. ",
         "The U.S. economy grew!",
     ]
+
+
+def test_month_names_are_not_looked_up_as_names(monkeypatch):
+    monkeypatch.setattr(detector, "_cached_wikipedia_search", lambda name: (("Middle March", "", "1"),))
+    assert "March" not in detector._entity_mentions("Albert Einstein was born on 14 March 1879.")
+    assert detector.normalize_claim("Albert Einstein was born on 14 March 1879.") == (
+        "Albert Einstein was born on 14 March 1879."
+    )

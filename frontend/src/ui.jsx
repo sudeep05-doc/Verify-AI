@@ -118,6 +118,8 @@ export function Footer() {
           <h4 className="text-xs font-semibold tracking-widest text-indigo-300 uppercase">Evidence sources</h4>
           <ul className="mt-4 space-y-2.5 text-sm">
             <li><a className="hover:text-white" href="https://www.wikipedia.org/" target="_blank" rel="noopener noreferrer">Wikipedia</a></li>
+            <li><a className="hover:text-white" href="https://www.wikidata.org/" target="_blank" rel="noopener noreferrer">Wikidata</a></li>
+            <li><a className="hover:text-white" href="https://news.google.com/" target="_blank" rel="noopener noreferrer">Trusted news outlets</a></li>
             <li><a className="hover:text-white" href="https://www.gdeltproject.org/" target="_blank" rel="noopener noreferrer">GDELT news</a></li>
             <li><a className="hover:text-white" href="https://toolbox.google.com/factcheck/explorer" target="_blank" rel="noopener noreferrer">Google Fact Check</a></li>
           </ul>
