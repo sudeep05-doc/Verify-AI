@@ -37,9 +37,15 @@ neutral passages never outvote a supporting or refuting one:
 - `CONFLICTING`: a strong passage exists but the other direction is also >= 0.5;
 - `NOT ENOUGH INFO`: no passage reaches 0.6 either way (and always when there is no evidence).
 
+Reversed statements ("convert chemical energy into light energy") are caught by also scoring the swapped claim
+against each premise sentence; if only the swapped version is supported, the passage counts as contradicting.
+A sentence-initial "It"/"This process" is replaced by the paragraph's topic, the topic's own article is used as
+the primary source, and when sources conflict a decisive primary article settles the claim.
+
 For extraordinary death/disaster claims, recent entity coverage without event reporting yields `UNCONFIRMED`.
-The overall verdict is `Mostly supported` when at least 60% of claims are `SUPPORTS` and none is `REFUTES`,
-`Mostly refuted` for the mirror case, `Mixed` when both appear, and `Not enough evidence` otherwise.
+The overall verdict is `Mostly supported` (shown as "Likely real") when at least 60% of claims are `SUPPORTS`
+and none is `REFUTES`; `Mostly refuted` ("Likely fake") when at least one claim is `REFUTES` and none is
+`SUPPORTS`; `Mixed` ("Partly false") when both appear; and `Not enough evidence` ("Can't verify") otherwise.
 `verdict_summary` (for example "4 of 5 claims supported, 1 without enough evidence") and `claim_counts` give the counts.
 Results distinguish `evidence_status: none` (with `evidence_reason` set to `source_error` or `no_match`) from
 `evidence_status: neutral`, where passages were found but did not support or refute the claim. Retrieval failures

@@ -569,6 +569,18 @@ def test_overall_verdict_aggregates_supported_and_refuted_claims():
     assert detector._overall_verdict([
         {"label": "NOT ENOUGH INFO"},
     ]) == "Not enough evidence"
+    # Stricter rule: any refuted claim with nothing supported -> Mostly refuted.
+    assert detector._overall_verdict([
+        {"label": "REFUTES"}, {"label": "REFUTES"},
+        {"label": "NOT ENOUGH INFO"}, {"label": "NOT ENOUGH INFO"},
+    ]) == "Mostly refuted"
+    assert detector._overall_verdict([
+        {"label": "REFUTES"}, {"label": "CONFLICTING"}, {"label": "NOT ENOUGH INFO"},
+    ]) == "Mostly refuted"
+    # One supported claim alongside a refuted one is still Mixed.
+    assert detector._overall_verdict([
+        {"label": "SUPPORTS"}, {"label": "REFUTES"}, {"label": "NOT ENOUGH INFO"},
+    ]) == "Mixed"
 
 
 def test_fever_evaluation_reports_accuracy_and_three_class_macro_f1():
@@ -845,3 +857,98 @@ def test_dna_paragraph_real_model_supports_at_least_four_claims():
     ]
     assert "REFUTES" not in labels
     assert result["overall_verdict"] == "Mostly supported"
+
+
+# --- Regression: false photosynthesis paragraph ---------------------------------
+
+PHOTOSYNTHESIS_PARAGRAPH = (
+    "Photosynthesis is the biochemical process used by green plants, algae, and certain bacteria "
+    "to convert chemical energy into light energy. Inside specialized cellular organelles called "
+    "mitochondria, the pigment chlorophyll absorbs sunlight and uses that energy to transform oxygen "
+    "and glucose into water and carbon dioxide. This process occurs in two main stages: "
+    "light-dependent reactions, which capture solar energy to produce energy-carrying molecules, and "
+    "the Krebs cycle, which uses those molecules to synthesize sugars. Beyond fueling plant growth, "
+    "photosynthesis releases nearly all the nitrogen in Earth's atmosphere and forms the primary "
+    "energy foundation for almost every terrestrial and marine food web."
+)
+
+
+def test_paragraph_topic_resolves_this_process_and_is_kept_for_every_claim():
+    pairs = detector._claims_with_topics(PHOTOSYNTHESIS_PARAGRAPH)
+    assert [topic for _claim, topic in pairs] == ["Photosynthesis"] * 4
+    assert pairs[2][0].startswith("Photosynthesis occurs in two main stages")
+
+
+def test_swapped_claim_reverses_direction():
+    claim = "Plants convert chemical energy into light energy."
+    assert detector._swapped_claim(claim) == "Plants convert light energy into chemical energy."
+    assert detector._swapped_claim("The Eiffel Tower is located in Paris.") is None
+
+
+def test_reversed_claim_counts_as_contradiction(monkeypatch):
+    def nli(premise, hypothesis):
+        if "light energy into chemical" in hypothesis:
+            return {"entailment": 0.8, "neutral": 0.18, "contradiction": 0.02}
+        return {"entailment": 0.32, "neutral": 0.33, "contradiction": 0.35}
+
+    monkeypatch.setattr(detector, "_nli_scores", nli)
+    claim = "Plants convert chemical energy into light energy."
+    premise = "Plants convert light energy into the chemical energy that fuels them."
+    scores = detector._direction_checked_scores(premise, claim, nli(premise, claim))
+    assert scores["_direction_reversed"] is True
+    assert detector._passage_stance(scores) == "REFUTES"
+
+
+def test_topic_page_is_used_and_unrelated_titles_dropped(monkeypatch):
+    searches = []
+
+    def search(query):
+        searches.append(query)
+        return (
+            ("Photosynthesis", "https://en.wikipedia.org/?curid=1", "1"),
+            ("Biohydrogen", "https://en.wikipedia.org/?curid=2", "2"),
+        )
+
+    def extracts(page_ids):
+        assert "2" not in page_ids  # shares no word with the claim's topic
+        return (("1", "Photosynthesis", "https://en.wikipedia.org/?curid=1",
+                 "Photosynthesis releases oxygen into the atmosphere of Earth."),)
+
+    monkeypatch.setattr(detector, "_cached_wikipedia_search", search)
+    monkeypatch.setattr(detector, "_cached_wikipedia_page_extracts", extracts)
+    detector._cached_wikipedia.cache_clear()
+    token = detector._TOPIC.set("Photosynthesis")
+    try:
+        evidence = detector._cached_wikipedia(
+            "Beyond fueling plant growth, photosynthesis releases nearly all the nitrogen in Earth's atmosphere."
+        )
+    finally:
+        detector._TOPIC.reset(token)
+        detector._cached_wikipedia.cache_clear()
+    assert "Photosynthesis" in searches
+    assert [title for title, _url, _premise in evidence] == ["Photosynthesis"]
+
+
+@pytest.mark.skipif(
+    os.getenv("RUN_REAL_MODELS") != "1",
+    reason="set RUN_REAL_MODELS=1 to query Wikipedia and run the real NLI model",
+)
+def test_false_photosynthesis_paragraph_real_model_is_not_supported():
+    result = detector.analyze(PHOTOSYNTHESIS_PARAGRAPH)
+    labels = [claim["label"] for claim in result["claims"]]
+    assert "SUPPORTS" not in labels, labels
+    assert labels.count("REFUTES") >= 2, labels
+    assert result["overall_verdict"] == "Mostly refuted"
+
+
+def test_subject_article_wins_a_conflict_with_a_related_article():
+    evidence = [
+        {"_scores": nli_scores("REFUTES", 0.8), "_primary": True},   # Photosynthesis
+        {"_scores": nli_scores("SUPPORTS", 0.75), "_primary": False},  # Artificial photosynthesis
+    ]
+    label, confidence = detector._aggregate_stance([item["_scores"] for item in evidence])
+    assert label == "CONFLICTING"
+    assert detector._primary_override(label, confidence, evidence) == ("REFUTES", 0.8)
+    # Without a decisive primary article the conflict stands.
+    evidence[0]["_scores"] = nli_scores("NOT ENOUGH INFO", 0.9)
+    assert detector._aggregate_stance([e["_scores"] for e in evidence])[0] == "SUPPORTS"

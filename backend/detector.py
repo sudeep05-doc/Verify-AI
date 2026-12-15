@@ -1,4 +1,5 @@
 """Claim verification using free public evidence sources and a writing-style model."""
+import contextvars
 import logging
 import os
 import re
@@ -83,7 +84,24 @@ _SUBJECT_ALIAS = re.compile(
     r"\s*,?\s+or\s+(?P<alias>[^,()]{2,80}?)\s*,\s*",
 )
 _DISAMBIGUATION = re.compile(r"\(disambiguation\)\s*$", re.I)
-_LEADING_PRONOUN = re.compile(r"^(?P<pronoun>It|Its)\b(?P<rest>.*)$", re.S)
+_LEADING_PRONOUN = re.compile(
+    r"^(?P<pronoun>It|Its|This\s+(?:process|method|molecule|system|organism|structure|"
+    r"technique|reaction|compound|substance|organ|disease|event|theory))\b(?P<rest>.*)$",
+    re.S,
+)
+# Sentence subject before its main verb: "Photosynthesis is ...", "The Eiffel Tower was ...".
+_SENTENCE_SUBJECT = re.compile(
+    r"^(?:the\s+)?(?P<subject>[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){0,3})\s+"
+    r"(?:is|are|was|were|has|have|had|can|will|does|do)\b",
+)
+# "convert(s) A into B", "transform A into B", "turn A into B", "change A to B".
+_DIRECTIONAL = re.compile(
+    r"\b(?P<verb>(?:convert|transform|turn|chang)(?:s|es|ed|ing|e)?)\s+(?P<a>[^,;.]+?)\s+"
+    r"(?P<prep>into|to)\s+(?P<b>[^,;.]+?)(?=\s*(?:[,;.]|$|\s+(?:and|which|while|by|in|for)\b))",
+    re.I,
+)
+# Paragraph topic for the claim being verified (set by analyze()).
+_TOPIC = contextvars.ContextVar("claim_topic", default="")
 
 # NLI thresholds for claim-level aggregation (max-evidence logic).
 STRONG_STANCE = 0.6
@@ -209,13 +227,27 @@ def _format_style_input(text):
 
 def extract_claims(text):
     """Return up to five factual-looking statements, excluding opinions and questions."""
+    return [claim for claim, _topic in _claims_with_topics(text)]
+
+
+def _sentence_topic(sentence):
+    subject = _leading_subject(sentence)
+    if not subject:
+        match = _SENTENCE_SUBJECT.match(sentence)
+        if match and match.group("subject").casefold() not in _COMMON_SENTENCE_STARTS:
+            subject = match.group("subject")
+    return _clean_entity(subject) if subject else ""
+
+
+def _claims_with_topics(text):
+    """Like extract_claims, paired with the paragraph topic in force for each claim."""
     claims = []
     topic = ""
     for segment in _segments(text):
         sentence = segment.strip()
         if topic:
             sentence = _resolve_leading_pronoun(sentence, topic)
-        topic = _build_entity_only_query(sentence) or topic
+        topic = _sentence_topic(sentence) or topic or _build_entity_only_query(sentence)
         for claim in _split_atomic_claims(sentence):
             if not claim or claim.endswith("?") or _OPINION.search(claim):
                 continue
@@ -227,7 +259,7 @@ def extract_claims(text):
             if first_word.lower() not in _COMMON_SENTENCE_STARTS:
                 has_entity = has_entity or bool(re.fullmatch(r"[A-Z][a-z]+", first_word))
             if _NUMBER_OR_DATE.search(claim) or has_entity or _FACTUAL_VERB.search(claim):
-                claims.append(claim)
+                claims.append((claim, topic))
                 if len(claims) == MAX_CLAIMS:
                     return claims
     return claims
@@ -326,11 +358,11 @@ def _complete_claim_clause(clause, source):
 
 
 def _resolve_leading_pronoun(sentence, topic):
-    """Replace a sentence-initial "It"/"Its" with the paragraph's current subject."""
+    """Replace a sentence-initial "It"/"Its"/"This process" with the paragraph's subject."""
     match = _LEADING_PRONOUN.match(sentence)
     if not match:
         return sentence
-    replacement = topic if match.group("pronoun") == "It" else f"{topic}'s"
+    replacement = f"{topic}'s" if match.group("pronoun") == "Its" else topic
     return f"{replacement}{match.group('rest')}"
 
 
@@ -599,6 +631,8 @@ def _best_page_passage(claim, title, extract):
 def _wikipedia_pages(claim, subject, *queries):
     """Search results for the queries, subject page first, unrelated titles dropped."""
     entity_terms = _claim_entity_terms(claim)
+    if subject:
+        entity_terms |= {term.casefold() for term in _query_terms(subject)}
     pages = []
     seen = set()
     subject_page = None
@@ -641,11 +675,25 @@ def _wikipedia_passages(claim, pages):
     return tuple((title, url, premise) for _, _, _, title, url, premise in kept)
 
 
-@lru_cache(maxsize=256)
 def _cached_wikipedia(claim):
     """Wikipedia evidence for a claim: (page title, url, 1-3 sentence premise) per page."""
+    return _cached_wikipedia_for_topic(claim, _TOPIC.get())
+
+
+_cached_wikipedia.cache_clear = lambda: _cached_wikipedia_for_topic.cache_clear()
+
+
+def _wikipedia_subject(claim, topic):
+    # Prefer the paragraph's topic when the claim mentions it ("... photosynthesis releases ...").
+    if topic and re.search(rf"\b{re.escape(topic)}\b", claim, re.I):
+        return topic
+    return _build_entity_only_query(claim)
+
+
+@lru_cache(maxsize=256)
+def _cached_wikipedia_for_topic(claim, topic):
     query = _build_retrieval_query(claim)
-    subject = _build_entity_only_query(claim)
+    subject = _wikipedia_subject(claim, topic)
     # The subject search (e.g. "DNA") guarantees the page titled after the subject is included.
     pages = _wikipedia_pages(claim, subject, query, subject)
     return _wikipedia_passages(claim, pages)
@@ -764,6 +812,7 @@ def _retrieve_evidence(claim):
             logger.warning("Google Fact Check retrieval failed (%s)", type(error).__name__)
             source_error = True
     try:
+        subject = _wikipedia_subject(claim, _TOPIC.get())
         for title, url, snippet in _cached_wikipedia(claim):
             evidence.append({
                 "source": f"Wikipedia: {title}",
@@ -771,6 +820,8 @@ def _retrieve_evidence(claim):
                 "snippet": snippet,
                 "_claim": "",
                 "_rating": "",
+                # The article titled after the claim's subject is the primary source.
+                "_primary": _title_matches_subject(title, subject),
             })
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
         logger.warning("Wikipedia retrieval failed (%s)", type(error).__name__)
@@ -833,12 +884,75 @@ def _classify_stance(premise, hypothesis):
     return label, scores[key]
 
 
+def _swapped_claim(claim):
+    """"X converts A into B" -> "X converts B into A"; None if the claim has no direction."""
+    match = _DIRECTIONAL.search(claim)
+    if not match:
+        return None
+    a, b = match.group("a"), match.group("b")
+    return (
+        claim[: match.start("a")] + b + claim[match.end("a"): match.start("b")] + a
+        + claim[match.end("b"):]
+    )
+
+
+DIRECTION_MARGIN = 0.25
+
+
+def _direction_checked_scores(premise, claim, scores):
+    """Catch reversed statements ("chemical energy into light energy").
+
+    NLI models often miss swapped arguments. For a directional claim each premise
+    sentence is scored against the claim and against its swapped version; if the
+    swapped version is clearly entailed and the original is not, the passage counts
+    as contradicting the claim.
+    """
+    swapped = _swapped_claim(claim)
+    if not swapped:
+        return scores
+    for sentence in _split_evidence_sentences(premise) or [premise]:
+        original = _nli_scores(sentence, claim)
+        reverse = _nli_scores(sentence, swapped)
+        if (
+            reverse["entailment"] >= STRONG_STANCE
+            and original["entailment"] < BLOCKING_STANCE
+            and reverse["entailment"] - original["entailment"] >= DIRECTION_MARGIN
+        ):
+            contradiction = max(reverse["entailment"], original["contradiction"])
+            return {
+                "entailment": original["entailment"],
+                "neutral": max(0.0, 1 - contradiction - original["entailment"]),
+                "contradiction": contradiction,
+                "_direction_reversed": True,
+            }
+    return scores
+
+
 def _passage_stance(scores):
     if scores["entailment"] >= STRONG_STANCE:
         return "SUPPORTS"
     if scores["contradiction"] >= STRONG_STANCE:
         return "REFUTES"
     return "NOT ENOUGH INFO"
+
+
+def _primary_override(label, confidence, evidence):
+    """When sources conflict, trust the subject's own article if it is decisive.
+
+    E.g. "Photosynthesis" contradicts a reversed claim while "Artificial
+    photosynthesis" (a different topic) appears to support it.
+    """
+    if label != "CONFLICTING":
+        return label, confidence
+    primary = [item["_scores"] for item in evidence if item.get("_primary")]
+    if not primary:
+        return label, confidence
+    scores = primary[0]
+    if scores["entailment"] >= STRONG_STANCE and scores["contradiction"] < BLOCKING_STANCE:
+        return "SUPPORTS", scores["entailment"]
+    if scores["contradiction"] >= STRONG_STANCE and scores["entailment"] < BLOCKING_STANCE:
+        return "REFUTES", scores["contradiction"]
+    return label, confidence
 
 
 def _aggregate_stance(evidence_scores):
@@ -901,13 +1015,19 @@ def _verify_claim(claim):
     for item in retrieved:
         # The premise is exactly the snippet shown in the UI.
         scores = _nli_scores(item["snippet"], normalized_claim)
+        scores = _direction_checked_scores(item["snippet"], normalized_claim, scores)
         evidence.append({
             "source": item["source"],
             "url": item["url"],
             "snippet": item["snippet"],
             "stance": _passage_stance(scores),
-            "scores": {key: round(value, 4) for key, value in scores.items()},
+            "scores": {
+                key: round(value, 4) for key, value in scores.items() if not key.startswith("_")
+            },
+            **({"note": "The source states the reverse direction of this claim."}
+               if scores.get("_direction_reversed") else {}),
             "_scores": scores,
+            "_primary": item.get("_primary", False),
         })
 
     if reason:
@@ -940,6 +1060,7 @@ def _verify_claim(claim):
         }
 
     label, confidence = _aggregate_stance([item["_scores"] for item in evidence])
+    label, confidence = _primary_override(label, confidence, evidence)
     evidence_status, _ = _evidence_status(label, evidence, source_error)
     # Strongest passages first so the deciding evidence is visible at the top.
     order = {"SUPPORTS": "entailment", "REFUTES": "contradiction"}.get(label)
@@ -978,7 +1099,9 @@ def _overall_verdict(claims):
     total, supports, refutes = counts["total"], counts["supported"], counts["refuted"]
     if total and supports >= 0.6 * total and not refutes:
         return "Mostly supported"
-    if total and refutes >= 0.6 * total and not supports:
+    # Stricter fake-news rule: any claim proven false, with nothing supported,
+    # marks the text as likely fake.
+    if refutes and not supports:
         return "Mostly refuted"
     if supports and refutes:
         return "Mixed"
@@ -1036,7 +1159,13 @@ def analyze(text: str) -> dict:
             if indices:
                 scores[indices[0]] = full_score
 
-    claims = [_verify_claim(claim) for claim in extract_claims(text)]
+    claims = []
+    for claim, topic in _claims_with_topics(text):
+        token = _TOPIC.set(topic)
+        try:
+            claims.append(_verify_claim(claim))
+        finally:
+            _TOPIC.reset(token)
     fact_checks = _legacy_fact_checks([item["claim"] for item in claims])
     debunked = any(
         re.search(r"false|fake|misleading|incorrect|hoax|pants on fire|unproven|satire|fabricated", item["rating"], re.I)

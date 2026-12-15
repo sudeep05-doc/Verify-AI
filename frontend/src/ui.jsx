@@ -221,10 +221,10 @@ export function LabelBadge({ label, className = '' }) {
 }
 
 export const verdictStyle = {
-  'Mostly supported': { cls: 'from-emerald-500 to-teal-500', chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200', icon: 'shield' },
-  'Mostly refuted': { cls: 'from-rose-500 to-pink-500', chip: 'bg-rose-50 text-rose-700 ring-rose-200', icon: 'alert' },
-  Mixed: { cls: 'from-orange-500 to-amber-500', chip: 'bg-orange-50 text-orange-700 ring-orange-200', icon: 'scale' },
-  'Not enough evidence': { cls: 'from-slate-500 to-indigo-400', chip: 'bg-slate-100 text-slate-700 ring-slate-200', icon: 'search' },
+  'Mostly supported': { plain: "Likely real", cls: 'from-emerald-500 to-teal-500', chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200', icon: 'shield' },
+  'Mostly refuted': { plain: "Likely fake", cls: 'from-rose-500 to-pink-500', chip: 'bg-rose-50 text-rose-700 ring-rose-200', icon: 'alert' },
+  Mixed: { plain: "Partly false", cls: 'from-orange-500 to-amber-500', chip: 'bg-orange-50 text-orange-700 ring-orange-200', icon: 'scale' },
+  'Not enough evidence': { plain: "Can't verify", cls: 'from-slate-500 to-indigo-400', chip: 'bg-slate-100 text-slate-700 ring-slate-200', icon: 'search' },
 }
 export function VerdictChip({ verdict }) {
   if (!verdict) return <span className="text-sm text-mut">Open to view</span>

@@ -69,6 +69,8 @@ function Evidence({ item }) {
         <LabelBadge label={item.stance} />
       </div>
       <p className="mt-2.5 leading-6 whitespace-pre-wrap text-slate-700">{item.snippet}</p>
+      {item.note && <p className="mt-2 flex items-center gap-1.5 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700">
+        <Icon name="alert" className="h-3.5 w-3.5 shrink-0" />{item.note}</p>}
       {item.scores && (
         <div className="mt-3 space-y-1">
           <ScoreBar label="Entailment" value={item.scores.entailment} color="bg-emerald-500" />
@@ -168,7 +170,10 @@ export default function Result({ r }) {
               <ClaimRing claims={claims} />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 text-sm font-semibold text-white/85"><Icon name={v.icon} className="h-4 w-4" /> Overall verdict</div>
-                <h2 className="mt-1 font-display text-3xl font-extrabold sm:text-4xl">{r.overall_verdict}</h2>
+                <div className="mt-1 flex flex-wrap items-center gap-3">
+                  <h2 className="font-display text-3xl font-extrabold sm:text-4xl">{r.overall_verdict}</h2>
+                  <span className="rounded-full bg-white/20 px-3 py-1 text-sm font-bold ring-1 ring-white/40">{v.plain}</span>
+                </div>
                 {verdictSummary(r) && <p className="mt-1 font-medium text-white/90">{verdictSummary(r)}</p>}
                 <p className="mt-2 text-sm text-white/75">Evidence-based verdict across the extracted claims.</p>
               </div>
