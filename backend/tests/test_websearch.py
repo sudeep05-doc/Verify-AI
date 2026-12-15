@@ -282,3 +282,40 @@ def test_cross_check_counts_differently_worded_coverage_of_the_same_story(monkey
     assert any("India" in q and "trade" in q and "Understanding" not in q for q in queries)
     assert sorted(o["name"] for o in result["reporting"]) == ["NDTV", "The Hindu"]
     assert result["disputing"] == []
+
+
+# ---- fact-checker lookup: debunks of the same claim
+
+DEBUNKS = (
+    ("Video Of Woman Blaming Punjab CM Mann For Drug Addiction Is AI-Edited | BOOM", "u1", "boomlive.in", "BOOM Fact Check", ""),
+    ("This viral video allegedly showing Punjab CM Bhagwant Mann in an intoxicated state is a deepfake", "u2", "factly.in", "FACTLY", ""),
+    ("Home - Newschecker", "u3", "newschecker.in", "Newschecker", ""),
+    ("Woman blaming Mann for drugs: what the video shows", "u4", "random-blog.example", "Blog", ""),
+)
+
+
+def test_fact_checker_lookup_matches_only_the_same_claim(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(websearch, "_google_news", lambda query, bucket: DEBUNKS)
+    found = detector.fact_checker_lookup(
+        "Woman blames Punjab CM Bhagwant Mann for drug addiction in viral video",
+        "A video shows a woman accusing Punjab Chief Minister Bhagwant Mann of spreading drug addiction.",
+    )
+    assert [(f["name"], f["verdict"]) for f in found] == [("BOOM Fact Check", "false")]  # not the other Mann video
+    assert found[0]["title"] == "Video Of Woman Blaming Punjab CM Mann For Drug Addiction Is AI-Edited"
+
+
+def test_fact_checker_lookup_ignores_real_stories_on_other_topics(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(websearch, "_google_news", lambda query, bucket: DEBUNKS)
+    assert detector.fact_checker_lookup(TRADE_HEADLINE, TRADE_LEAD) == []
+
+
+def test_fact_check_verdict_from_headline():
+    assert detector._fact_check_verdict("Viral clip shared with false communal angle") == "false"
+    assert detector._fact_check_verdict("Photo of flooded airport is AI-generated") == "false"
+    assert detector._fact_check_verdict("Yes, the government did announce free rations") == "true"
+    assert detector._fact_check_verdict("What we know about the viral school notice") == "unclear"
+    assert detector._fact_check_verdict("No, the PM did not ban cash withdrawals") == "false"
+    assert detector._fact_check_verdict("Video Claiming To Show A Drunk Bhagwant Mann Is Not Real") == "false"
+    assert detector._fact_check_verdict("Real photo of the new Parliament building") == "true"

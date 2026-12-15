@@ -148,3 +148,32 @@ def test_unconfirmed_story_stays_cant_tell():
     assert result["plain"]["answer"] == "Can't tell"
     assert "No other trusted news outlet" in result["plain"]["summary"]
     assert main._cross_check_signal(cross, None)["tone"] == "warn"
+
+
+def test_debunked_story_becomes_likely_fake_unless_widely_reported():
+    debunk = [{"name": "BOOM Fact Check", "title": "Video of woman blaming Punjab CM is AI-edited",
+               "url": "https://www.boomlive.in/x", "published": "2026-12-15", "verdict": "false"}]
+
+    def fresh():
+        return {"overall_verdict": "Not enough evidence", "plain": {"tone": "unclear", "answer": "Can't tell"}}
+
+    result = fresh()
+    main._apply_fact_checks(result, debunk, reporting=0)
+    assert result["plain"]["answer"] == "Likely FAKE" and "BOOM" in result["plain"]["summary"]
+    assert result["overall_verdict"] == "Mostly refuted"
+
+    result = fresh()
+    main._apply_fact_checks(result, debunk, reporting=3)
+    assert result["plain"]["answer"] == "Disputed"
+
+    result = fresh()
+    main._apply_fact_checks(result, [], reporting=0)
+    assert result["plain"]["answer"] == "Can't tell"
+    assert main._fact_check_signal(debunk)["tone"] == "bad"
+
+
+def test_satire_and_fact_check_pages_keep_their_answer():
+    debunk = [{"name": "Snopes", "title": "Fake: story is false", "url": "u", "published": "", "verdict": "false"}]
+    result = {"overall_verdict": "Mostly refuted", "plain": {"tone": "fake", "answer": "SATIRE: not real news"}}
+    main._apply_fact_checks(result, debunk, reporting=0)
+    assert result["plain"]["answer"] == "SATIRE: not real news"
