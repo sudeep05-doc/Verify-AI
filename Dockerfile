@@ -14,5 +14,9 @@ COPY --chown=user backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
 COPY --chown=user backend/ .
 COPY --from=web --chown=user /web/dist ./static
+# The local Wikipedia copy (~15 GB) is not baked into the image: build it on the server with
+# `python build_wikipedia_dump.py` or copy it in, and mount it at this path.
+ENV WIKIPEDIA_LOCAL_PATH=/data/wikipedia/enwiki.sqlite
 EXPOSE 7860
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "7860"]
+HEALTHCHECK --interval=60s --timeout=5s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7860/api/health')"
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "7860", "--proxy-headers", "--forwarded-allow-ips", "*"]

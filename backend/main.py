@@ -30,6 +30,33 @@ GUEST_LIMIT_MESSAGE = (
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
 app = FastAPI(title="Verify AI")
+STARTED = time.time()
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Basic protections for a public site (served over HTTPS through the tunnel)."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if SECURE_COOKIE:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
+
+
+@app.get("/api/health")
+def health():
+    """Quick status check for whoever runs the server (no personal data)."""
+    local = detector.wikilocal.get()
+    return {
+        "status": "ok",
+        "uptime_seconds": round(time.time() - STARTED),
+        "models_loaded": detector._nli_clf is not None,
+        "wikipedia_local": {"snapshot": local.snapshot, "pages": local.pages} if local else None,
+        "web_search": detector.WEB_SEARCH,
+    }
 
 
 @app.on_event("startup")
@@ -400,11 +427,12 @@ def stats(u: User = Depends(current_user), db: Session = Depends(get_db)):
             "real": db.scalar(q.where(Check.verdict == "Likely real")), "recent": [check_out(c) for c in recent]}
 
 
-DIST = Path(__file__).parent / "static"  # built React app (copied in by the Dockerfile)
+# Built React app: copied in by the Dockerfile, or frontend/dist when the Mac is the server.
+DIST = Path(os.getenv("VERIFY_STATIC_DIR") or Path(__file__).parent / "static")
 if DIST.exists():
     app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
 
-    @app.get("/{path:path}")
+    @app.api_route("/{path:path}", methods=["GET", "HEAD"])  # HEAD: uptime monitors, link previews
     def spa(path: str):
         if path.startswith("api/"):
             raise HTTPException(404)
