@@ -14,6 +14,8 @@ from functools import lru_cache
 import httpx
 
 import quantities
+import websearch
+import wikilocal
 from pathlib import Path
 
 TEXT_MODEL = os.getenv("TEXT_MODEL", "hamzab/roberta-fake-news-classification")
@@ -23,6 +25,19 @@ FACTCHECK_KEY = os.getenv("FACTCHECK_KEY")
 # Wikimedia throttles anonymous API clients; a contact (URL or email) in the
 # User-Agent, as their policy asks, makes 429 responses much rarer.
 WIKIPEDIA_CONTACT = os.getenv("WIKIPEDIA_CONTACT", "")
+# With a local Wikipedia copy (wikilocal.py) the online API is only a fallback for pages the
+# copy lacks; WIKIPEDIA_ONLINE=0 turns that fallback off (fully offline, reproducible runs).
+WIKIPEDIA_ONLINE = os.getenv("WIKIPEDIA_ONLINE", "1") != "0"
+# Third step (websearch.py): live Wikidata facts, news headlines and (with BRAVE_API_KEY) web
+# pages, used when Wikipedia cannot decide or the claim is about something that changes.
+WEB_SEARCH = os.getenv("WEB_SEARCH", "1") != "0"
+_TIME_SENSITIVE = re.compile(
+    r"\b(?:current(?:ly)?|now|present|incumbent|latest|recent(?:ly)?|today|this (?:year|month|week)|"
+    r"as of|still|new(?:ly)? (?:elected|appointed)|prime minister|president|chief minister|governor|"
+    r"ceo|chief executive|chairman|chairperson|captain|head of|leader|minister|population|"
+    r"record|richest|20(?:2[3-9]|[3-9]\d))\b",
+    re.I,
+)
 MAX_CLAIMS = 5
 SOURCE_TIMEOUT = 5
 # GDELT is often slow or unreachable; fail fast and stop asking for a while.
@@ -215,6 +230,10 @@ _NON_ENTITY_WORDS = {
     "chief", "king", "queen", "pope", "earthquake", "flood", "cyclone",
     "hurricane", "typhoon", "wildfire", "fire", "tsunami", "tornado",
     "eruption", "explosion", "crash", "landslide", "died", "dies", "dead",
+    # Dates are not names to look up ("14 March 1879" must not become "Middle March").
+    "january", "february", "march", "april", "may", "june", "july", "august", "september",
+    "october", "november", "december", "monday", "tuesday", "wednesday", "thursday", "friday",
+    "saturday", "sunday",
 }
 _QUERY_STOPWORDS = {
     "a", "an", "the", "and", "or", "but", "is", "are", "was", "were",
@@ -474,6 +493,13 @@ def _split_atomic_claims(sentence):
 
 @lru_cache(maxsize=256)
 def _cached_wikipedia_search(name):
+    local = wikilocal.get()
+    if local:
+        results = local.search(name[:120], limit=3)
+        if results or not WIKIPEDIA_ONLINE:
+            return results
+    if not WIKIPEDIA_ONLINE:
+        return ()
     data = _wikipedia_get({
         "action": "query",
         "list": "search",
@@ -681,6 +707,13 @@ def _cached_wikipedia_page_extract(page_id):
     TextExtracts returns only one full (non-intro) extract per request, so pages are
     fetched one at a time and cached individually.
     """
+    local = wikilocal.get()
+    if local and (page := local.page(page_id)):
+        page_id, title, url, text = page
+        text = re.sub(r"[ \t]+", " ", text)
+        return page_id, title, url, re.sub(r"\n\s*", "\n", text).strip()
+    if not WIKIPEDIA_ONLINE:
+        return None
     data = _wikipedia_get({
         "action": "query",
         "pageids": page_id,
@@ -1268,9 +1301,59 @@ def _score_passages(claim, retrieved):
             **({"note": note} if note else {}),
             "_scores": scores,
             "_primary": item.get("_primary", False),
+            "_fresh": item.get("_fresh", False),
             "_title": item.get("_title", ""),
         })
     return evidence
+
+
+def _web_subjects(claim):
+    subjects = [_wikipedia_subject(claim, _TOPIC.get())]
+    for mention in _entity_mentions(claim):
+        if mention.casefold() not in {item.casefold() for item in subjects if item}:
+            subjects.append(mention)
+    return [item for item in subjects if item][:2]
+
+
+def _decided_by_subject_article(evidence):
+    """True if a strong passage comes from the claim's own subject article."""
+    return any(
+        item.get("_primary") and max(item["_scores"]["entailment"], item["_scores"]["contradiction"]) >= STRONG_STANCE
+        for item in evidence
+    )
+
+
+def _with_web_evidence(claim, evidence):
+    """Add live evidence when Wikipedia is undecided, decided only by unrelated-looking
+    articles, or the claim may have changed since (leaders, populations, "current" ...)."""
+    time_sensitive = bool(_TIME_SENSITIVE.search(claim))
+    if not WEB_SEARCH:
+        return evidence, False
+    label, _ = _aggregate_stance([item["_scores"] for item in evidence]) if evidence else ("NOT ENOUGH INFO", 0)
+    if label in ("SUPPORTS", "REFUTES") and not time_sensitive and _decided_by_subject_article(evidence):
+        return evidence, False
+    try:
+        extra, failed = websearch.evidence(claim, claim, _web_subjects(claim), _best_page_passage)
+    except Exception:  # noqa: BLE001 - the web step is optional
+        logger.exception("Web evidence failed")
+        return evidence, True
+    return evidence + _score_passages(claim, extra), failed
+
+
+def _fresh_override(claim, label, confidence, evidence):
+    """Live sources outrank Wikipedia for things that change (leaders, populations) and when
+    Wikipedia's strong passages come only from articles about something else."""
+    if label != "CONFLICTING":
+        return label, confidence
+    if not _TIME_SENSITIVE.search(claim) and _decided_by_subject_article(evidence):
+        return label, confidence
+    fresh = [item["_scores"] for item in evidence if item.get("_fresh")]
+    if not fresh:
+        return label, confidence
+    fresh_label, fresh_confidence = _aggregate_stance(fresh)
+    if fresh_label in ("SUPPORTS", "REFUTES"):
+        return fresh_label, fresh_confidence
+    return label, confidence
 
 
 def verify_with_evidence(claim, passages):
@@ -1308,6 +1391,8 @@ def _check_claim(claim):
             known_urls.add(url)
 
     evidence = _score_passages(normalized_claim, retrieved)
+    evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
+    source_error = source_error or (web_failed and not evidence)
 
     if reason:
         evidence_status, evidence_reason = _evidence_status(
@@ -1343,6 +1428,8 @@ def _check_claim(claim):
         }
 
     label, confidence = _aggregate_stance([item["_scores"] for item in evidence])
+    # Live facts first (for things that change), then the subject's own article.
+    label, confidence = _fresh_override(normalized_claim, label, confidence, evidence)
     label, confidence = _primary_override(label, confidence, evidence)
     evidence_status, _ = _evidence_status(label, evidence, source_error)
     # Strongest passages first so the deciding evidence is visible at the top.

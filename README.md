@@ -89,6 +89,30 @@ and whether the article's own text backs up its headline (NLI). Every link and r
 http(s) on ports 80/443, and never private, local or cloud-metadata addresses. Sites that block automated readers or
 need a login return a message asking the user to paste the text instead.
 
+## Local Wikipedia copy (no rate limits)
+Wikipedia's online API limits how many requests one server can send. `python build_wikipedia_index.py` builds a
+local, searchable copy of English Wikipedia from the free Wikimedia dump on Hugging Face (`wikimedia/wikipedia`,
+snapshot 2023-11-01, about 6.4 million articles). It downloads about 11.6 GB in 41 pieces, indexes each and deletes
+it, leaving about 13–14 GB in `backend/.cache/wikipedia-local/enwiki.sqlite` (SQLite FTS5 with BM25, title
+weighted). It resumes where it stopped and needs `pyarrow` for building only. Try it first with `--shards 1`.
+
+When the copy is complete, the checker searches it and reads article text from it (milliseconds, no network) and
+only asks the online API for pages the copy lacks (newer articles, redirects such as "USA"). `WIKIPEDIA_ONLINE=0`
+turns that fallback off; `WIKIPEDIA_LOCAL=0` ignores the copy; `python evaluate.py --offline` runs the evaluation
+against the copy only, so results are reproducible. Delete the file to free the space.
+
+## Live web evidence (third step)
+Evidence is gathered in three steps: the local Wikipedia copy, then online Wikipedia, then `backend/websearch.py`:
+live **Wikidata** facts (heads of government, capitals, populations, dates, positions held with start/end dates),
+**Google News** RSS headlines and, with a free `BRAVE_API_KEY`, **Brave Search** web pages (read with the link
+reader). The third step runs only when Wikipedia cannot decide, when its strong passages come from articles about
+something else, or when the claim is about something that changes ("current", prime minister, population, years
+from 2023 on). For those changing facts, decisive live sources outrank the Wikipedia copy. Only sites on a
+trusted list (news agencies, established newspapers, public broadcasters, government, science and fact-checking
+sites) count as evidence, results are cached for 6 hours, and each source can fail without affecting the others.
+`WEB_SEARCH=0` turns the step off; `evaluate.py --offline` always does. Headlines are short, so news evidence is
+weaker than an article: it is shown with its outlet and link.
+
 ## Tests and evaluation
 From `backend/`, run the mocked unit tests with `python -m pytest`. To download the models and run the real-pipeline
 smoke test, use `RUN_REAL_MODELS=1 python -m pytest -k real_model_verification_smoke`.

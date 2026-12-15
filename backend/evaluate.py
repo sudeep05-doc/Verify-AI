@@ -33,6 +33,7 @@ from pathlib import Path
 import httpx
 
 import detector
+import wikilocal
 
 CACHE_DIR = Path(__file__).resolve().parent / ".cache" / "eval"
 FEVER_DEV_URL = "https://fever.ai/download/fever/shared_task_dev.jsonl"
@@ -393,7 +394,16 @@ def main():
     parser.add_argument("--systems", nargs="+", help="only these systems, e.g. full basic style")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, default=Path("eval_results"))
+    parser.add_argument("--offline", action="store_true",
+                        help="use only the local Wikipedia copy (no online API): reproducible, no rate limits")
     args = parser.parse_args()
+    if args.offline:
+        local = wikilocal.get()
+        if local is None:
+            parser.error("--offline needs the local Wikipedia copy: run build_wikipedia_index.py first")
+        detector.WIKIPEDIA_ONLINE = False
+        detector.WEB_SEARCH = False  # live web results change over time
+        print(f"Offline: local Wikipedia snapshot {local.snapshot}, {local.pages:,} pages")
     if args.size is not None and not 3 <= args.size <= 3000:
         parser.error("--size must be between 3 and 3000")
     sizes = {name: args.size or DEFAULT_SIZES[name] for name in DATASETS}
