@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import threading
+import time
 from functools import lru_cache
 
 import httpx
@@ -11,6 +12,9 @@ TEXT_MODEL = os.getenv("TEXT_MODEL", "hamzab/roberta-fake-news-classification")
 FAKE_LABEL = os.getenv("FAKE_LABEL", "FAKE")
 NLI_MODEL = "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
 FACTCHECK_KEY = os.getenv("FACTCHECK_KEY")
+# Wikimedia throttles anonymous API clients; a contact (URL or email) in the
+# User-Agent, as their policy asks, makes 429 responses much rarer.
+WIKIPEDIA_CONTACT = os.getenv("WIKIPEDIA_CONTACT", "")
 MAX_CLAIMS = 5
 SOURCE_TIMEOUT = 5
 MIN_STYLE_WORDS = 60
@@ -67,6 +71,25 @@ _PROPER_NAME = re.compile(
     r"\b[A-Z][a-z]+(?:\s+(?:(?:of|the|and|de|van)\s+)?[A-Z][a-z]+)+\b"
 )
 _SINGLE_ENTITY = re.compile(r"\b[A-Z][a-z]{2,}\b")
+# Acronyms such as DNA, RNA, NASA, WHO (optionally pluralised: "GPUs").
+_ACRONYM = re.compile(r"\b[A-Z]{2,}(?:s\b|\b)")
+# Subject written before a comma or "or": "DNA, or deoxyribonucleic acid, is ...".
+_LEADING_SUBJECT = re.compile(
+    r"^\s*(?:the\s+)?(?P<subject>[A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){0,4})\s*(?:,|\s+or\s)",
+)
+# "DNA, or deoxyribonucleic acid, is ..." -> alias clause removed before splitting.
+_SUBJECT_ALIAS = re.compile(
+    r"^(?P<subject>\s*(?:the\s+)?[A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){0,4})"
+    r"\s*,?\s+or\s+(?P<alias>[^,()]{2,80}?)\s*,\s*",
+)
+_DISAMBIGUATION = re.compile(r"\(disambiguation\)\s*$", re.I)
+_LEADING_PRONOUN = re.compile(r"^(?P<pronoun>It|Its)\b(?P<rest>.*)$", re.S)
+
+# NLI thresholds for claim-level aggregation (max-evidence logic).
+STRONG_STANCE = 0.6
+BLOCKING_STANCE = 0.5
+MAX_EVIDENCE_PAGES = 3
+MAX_PREMISE_SENTENCES = 3
 _HONORIFIC_PREFIX = re.compile(r"\b(?:Shri|Sri)\s+(?!Lanka\b)(?=[A-Z])", re.I)
 _HONORIFIC_SUFFIX = re.compile(r"\s+Ji\b", re.I)
 _SINGULAR_NAME_VERB = re.compile(
@@ -187,8 +210,13 @@ def _format_style_input(text):
 def extract_claims(text):
     """Return up to five factual-looking statements, excluding opinions and questions."""
     claims = []
+    topic = ""
     for segment in _segments(text):
-        for claim in _split_atomic_claims(segment.strip()):
+        sentence = segment.strip()
+        if topic:
+            sentence = _resolve_leading_pronoun(sentence, topic)
+        topic = _build_entity_only_query(sentence) or topic
+        for claim in _split_atomic_claims(sentence):
             if not claim or claim.endswith("?") or _OPINION.search(claim):
                 continue
             words = claim.split()
@@ -205,8 +233,28 @@ def extract_claims(text):
     return claims
 
 
+def _leading_subject(sentence):
+    """Return the subject written before a comma or "or" (e.g. "DNA, or ..."), if any."""
+    match = _LEADING_SUBJECT.match(sentence)
+    if not match:
+        return ""
+    subject = match.group("subject").strip()
+    if subject.casefold() in _COMMON_SENTENCE_STARTS:
+        return ""
+    return subject
+
+
 def _entity_mentions(claim):
     mentions = []
+    leading = _leading_subject(claim)
+    if leading:
+        mentions.append(leading)
+    for match in _ACRONYM.finditer(claim):
+        acronym = match.group()
+        if acronym.casefold() in _NON_ENTITY_WORDS:
+            continue
+        if acronym.casefold() not in {item.casefold() for item in mentions}:
+            mentions.append(acronym)
     for pattern in (_ROLE_ENTITY, _PROPER_NAME):
         for match in pattern.finditer(claim):
             mention = match.group().strip()
@@ -277,8 +325,21 @@ def _complete_claim_clause(clause, source):
     return clause
 
 
+def _resolve_leading_pronoun(sentence, topic):
+    """Replace a sentence-initial "It"/"Its" with the paragraph's current subject."""
+    match = _LEADING_PRONOUN.match(sentence)
+    if not match:
+        return sentence
+    replacement = topic if match.group("pronoun") == "It" else f"{topic}'s"
+    return f"{replacement}{match.group('rest')}"
+
+
 def _split_atomic_claims(sentence):
     subject = _build_entity_only_query(sentence)
+    alias = _SUBJECT_ALIAS.match(sentence)
+    if alias:
+        # Keep "DNA is a molecule ..." instead of the fragment "DNA, or deoxyribonucleic acid".
+        sentence = f"{alias.group('subject').strip()} {sentence[alias.end():]}"
     parentheticals = re.findall(r"\(([^()]*)\)", sentence)
     main_sentence = re.sub(r"\([^()]*\)", " ", sentence)
     atomic = []
@@ -311,21 +372,15 @@ def _split_atomic_claims(sentence):
 
 @lru_cache(maxsize=256)
 def _cached_wikipedia_search(name):
-    response = httpx.get(
-        "https://en.wikipedia.org/w/api.php",
-        params={
-            "action": "query",
-            "list": "search",
-            "srsearch": name[:120],
-            "srnamespace": 0,
-            "srlimit": 3,
-            "format": "json",
-        },
-        headers={"User-Agent": "FactChecker.ai/1.0 (entity resolution)"},
-        timeout=SOURCE_TIMEOUT,
-    )
-    response.raise_for_status()
-    results = response.json().get("query", {}).get("search", [])
+    data = _wikipedia_get({
+        "action": "query",
+        "list": "search",
+        "srsearch": name[:120],
+        "srnamespace": 0,
+        "srlimit": 3,
+        "format": "json",
+    }, "entity resolution")
+    results = data.get("query", {}).get("search", [])
     return tuple(
         (
             item.get("title", ""),
@@ -403,48 +458,87 @@ def _cached_fact_checks(claim):
     return tuple(results)
 
 
-@lru_cache(maxsize=256)
-def _cached_wikipedia_page_extracts(page_ids):
-    if not page_ids:
-        return ()
-    response = httpx.get(
-        "https://en.wikipedia.org/w/api.php",
-        params={
-            "action": "query",
-            "pageids": "|".join(page_ids),
-            "prop": "extracts",
-            "inprop": "url",
-            "explaintext": 1,
-            "exsectionformat": "plain",
-            "exchars": 16000,
-            "format": "json",
-        },
-        headers={"User-Agent": "FactChecker.ai/1.0 (evidence retrieval)"},
-        timeout=SOURCE_TIMEOUT,
-    )
-    response.raise_for_status()
-    pages = response.json().get("query", {}).get("pages", {}).values()
-    return tuple(
-        (
-            str(page.get("pageid", "")),
-            page.get("title", "Wikipedia"),
-            page.get("fullurl") or f"https://en.wikipedia.org/?curid={page['pageid']}",
-            re.sub(r"\s+", " ", page.get("extract", "")).strip(),
+def _wikipedia_get(params, purpose):
+    """GET the Wikipedia API, retrying once (briefly) when rate-limited."""
+    for attempt in range(2):
+        response = httpx.get(
+            "https://en.wikipedia.org/w/api.php",
+            params=params,
+            headers={"User-Agent": (
+                f"FactChecker.ai/1.0 ({WIKIPEDIA_CONTACT}; {purpose})"
+                if WIKIPEDIA_CONTACT else f"FactChecker.ai/1.0 ({purpose})"
+            )},
+            timeout=SOURCE_TIMEOUT,
         )
-        for page in pages
-        if page.get("extract")
-    )
+        if getattr(response, "status_code", 200) != 429 or attempt:
+            break
+        try:
+            delay = min(float(response.headers.get("Retry-After", 1)), 2.0)
+        except ValueError:
+            delay = 1.0
+        time.sleep(delay)
+    response.raise_for_status()
+    return response.json()
+
+
+@lru_cache(maxsize=512)
+def _cached_wikipedia_page_extract(page_id):
+    """Full plain-text extract of one page.
+
+    TextExtracts returns only one full (non-intro) extract per request, so pages are
+    fetched one at a time and cached individually.
+    """
+    data = _wikipedia_get({
+        "action": "query",
+        "pageids": page_id,
+        "prop": "extracts|info",
+        "inprop": "url",
+        "explaintext": 1,
+        "exsectionformat": "plain",
+        # Whole article: a 16,000-char cap cut DNA before "History" (1953, Watson and Crick).
+        "format": "json",
+    }, "evidence retrieval")
+    for page in data.get("query", {}).get("pages", {}).values():
+        if page.get("extract"):
+            text = re.sub(r"[ \t]+", " ", page["extract"])
+            return (
+                str(page.get("pageid", page_id)),
+                page.get("title", "Wikipedia"),
+                page.get("fullurl") or f"https://en.wikipedia.org/?curid={page.get('pageid', page_id)}",
+                re.sub(r"\n\s*", "\n", text).strip(),
+            )
+    return None
+
+
+def _cached_wikipedia_page_extracts(page_ids):
+    """Extracts for several pages; one failed page does not discard the others."""
+    extracts = []
+    first_error = None
+    for page_id in page_ids:
+        try:
+            extract = _cached_wikipedia_page_extract(page_id)
+        except (httpx.HTTPError, ValueError, KeyError) as error:
+            logger.warning("Wikipedia extract failed for page %s (%s)", page_id, type(error).__name__)
+            first_error = first_error or error
+            continue
+        if extract:
+            extracts.append(extract)
+    if not extracts and first_error:
+        raise first_error
+    return tuple(extracts)
 
 
 def _split_evidence_sentences(text):
-    return [
-        sentence
-        for sentence in (
-            re.sub(r"\s+", " ", item).strip()
-            for item in re.split(r"(?<=[.!?])\s+|\n+", text)
-        )
-        if len(sentence) >= 20
-    ]
+    """Split an extract into whole sentences; drop a trailing sentence that was cut off."""
+    sentences = []
+    for item in re.split(r"(?<=[.!?])\s+|\n+", text):
+        sentence = re.sub(r"\s+", " ", item).strip()
+        if len(sentence) < 20 or len(sentence) > 600 or "may refer to" in sentence:
+            continue
+        if sentence.endswith(("...", "…")) or not re.search(r"[.!?][\"')\]]*$", sentence):
+            continue
+        sentences.append(sentence)
+    return sentences
 
 
 def _keyword_overlap_score(claim, passage, title):
@@ -453,39 +547,108 @@ def _keyword_overlap_score(claim, passage, title):
     overlap = claim_terms & passage_terms
     if not overlap:
         return 0.0
-    return len(overlap) / (len(claim_terms) * len(passage_terms)) ** 0.5
+    score = len(overlap) / (len(claim_terms) * len(passage_terms)) ** 0.5
+    # Numbers and years are the most specific part of a claim ("... in 1953"):
+    # prefer sentences that contain them.
+    numbers = {term for term in claim_terms if term[0].isdigit()}
+    if numbers:
+        score *= 1 + 0.5 * len(numbers & passage_terms) / len(numbers)
+    return score
 
 
-def _wikipedia_passages_for_query(claim, query):
-    search_results = _cached_wikipedia_search(query)
-    if not search_results:
+def _search_result_parts(result):
+    title = result[0]
+    url = result[1] if len(result) > 1 else ""
+    page_id = result[2] if len(result) > 2 else ""
+    return title, url, page_id
+
+
+def _title_matches_subject(title, subject):
+    base = re.sub(r"\s*\([^)]*\)$", "", title).strip().casefold()
+    return bool(subject) and base == subject.strip().casefold()
+
+
+def _claim_entity_terms(claim):
+    return {
+        term.casefold()
+        for entity in _entity_mentions(claim)
+        for term in _query_terms(_clean_entity(entity))
+    }
+
+
+def _title_shares_entity(title, entity_terms):
+    if not entity_terms:
+        return True  # nothing to filter on
+    return bool({term.casefold() for term in _query_terms(title)} & entity_terms)
+
+
+def _best_page_passage(claim, title, extract):
+    """Return (score, premise) built from the page's 1-3 best-matching whole sentences."""
+    scored = [
+        (_keyword_overlap_score(claim, sentence, title), position, sentence)
+        for position, sentence in enumerate(_split_evidence_sentences(extract))
+    ]
+    scored = [item for item in scored if item[0] > 0]
+    if not scored:
+        return 0.0, ""
+    best = sorted(scored, key=lambda item: (-item[0], item[1]))[:MAX_PREMISE_SENTENCES]
+    premise = " ".join(sentence for _, _, sentence in sorted(best, key=lambda item: item[1]))
+    return best[0][0], premise
+
+
+def _wikipedia_pages(claim, subject, *queries):
+    """Search results for the queries, subject page first, unrelated titles dropped."""
+    entity_terms = _claim_entity_terms(claim)
+    pages = []
+    seen = set()
+    subject_page = None
+    searched = set()
+    for query in queries:
+        if not query or query.casefold() in searched:
+            continue
+        searched.add(query.casefold())
+        for result in _cached_wikipedia_search(query):
+            title, url, page_id = _search_result_parts(result)
+            if not page_id or page_id in seen or _DISAMBIGUATION.search(title):
+                continue
+            if _title_matches_subject(title, subject):
+                subject_page = (title, url, page_id)
+                seen.add(page_id)
+            elif _title_shares_entity(title, entity_terms):
+                pages.append((title, url, page_id))
+                seen.add(page_id)
+    # Only the subject page plus the best other results are fetched (rate limits).
+    return (([subject_page] if subject_page else []) + pages)[:MAX_EVIDENCE_PAGES]
+
+
+def _wikipedia_passages(claim, pages):
+    if not pages:
         return ()
-    page_ids = tuple(result[2] for result in search_results if len(result) > 2)
-    extracts = _cached_wikipedia_page_extracts(page_ids)
+    extracts = _cached_wikipedia_page_extracts(tuple(page_id for _, _, page_id in pages))
     extracts_by_id = {page_id: (title, url, text) for page_id, title, url, text in extracts}
+    subject_id = pages[0][2]
     ranked = []
-    sequence = 0
-    for title, search_url, page_id in search_results:
-        page_title, page_url, extract = extracts_by_id.get(
-            page_id, (title, search_url, "")
-        )
-        for sentence in _split_evidence_sentences(extract):
-            score = _keyword_overlap_score(claim, sentence, page_title)
-            if score:
-                ranked.append((score, sequence, page_title, page_url, sentence))
-            sequence += 1
+    for order, (title, search_url, page_id) in enumerate(pages):
+        page_title, page_url, extract = extracts_by_id.get(page_id, (title, search_url, ""))
+        score, premise = _best_page_passage(claim, page_title, extract)
+        if premise:
+            ranked.append((score, order, page_id, page_title, page_url, premise))
     ranked.sort(key=lambda item: (-item[0], item[1]))
-    return tuple((title, url, sentence) for _, _, title, url, sentence in ranked[:3])
+    # The page titled after the subject (pages[0] when found) always comes first.
+    subject_entry = [item for item in ranked if item[2] == subject_id and item[1] == 0]
+    others = [item for item in ranked if item not in subject_entry]
+    kept = (subject_entry + others)[:MAX_EVIDENCE_PAGES]
+    return tuple((title, url, premise) for _, _, _, title, url, premise in kept)
 
 
 @lru_cache(maxsize=256)
 def _cached_wikipedia(claim):
+    """Wikipedia evidence for a claim: (page title, url, 1-3 sentence premise) per page."""
     query = _build_retrieval_query(claim)
-    evidence = _wikipedia_passages_for_query(claim, query) if query else ()
-    entity_query = _build_entity_only_query(claim)
-    if not evidence and entity_query and entity_query.casefold() != query.casefold():
-        evidence = _wikipedia_passages_for_query(claim, entity_query)
-    return evidence
+    subject = _build_entity_only_query(claim)
+    # The subject search (e.g. "DNA") guarantees the page titled after the subject is included.
+    pages = _wikipedia_pages(claim, subject, query, subject)
+    return _wikipedia_passages(claim, pages)
 
 
 @lru_cache(maxsize=256)
@@ -636,7 +799,15 @@ def _nli_label(label, classifier):
     return "NOT ENOUGH INFO"
 
 
-def _classify_stance(premise, hypothesis):
+_SCORE_KEYS = {
+    "SUPPORTS": "entailment",
+    "REFUTES": "contradiction",
+    "NOT ENOUGH INFO": "neutral",
+}
+
+
+def _nli_scores(premise, hypothesis):
+    """Return entailment/neutral/contradiction probabilities for premise -> hypothesis."""
     classifier = _nli_classifier()
     with _model_lock:
         outputs = classifier(
@@ -646,8 +817,48 @@ def _classify_stance(premise, hypothesis):
         )
     if isinstance(outputs, dict):
         outputs = [outputs]
-    best = max(outputs, key=lambda output: output["score"])
-    return _nli_label(best["label"], classifier), float(best["score"])
+    if outputs and isinstance(outputs[0], list):
+        outputs = outputs[0]
+    scores = {"entailment": 0.0, "neutral": 0.0, "contradiction": 0.0}
+    for output in outputs:
+        key = _SCORE_KEYS[_nli_label(output["label"], classifier)]
+        scores[key] = max(scores[key], float(output["score"]))
+    return scores
+
+
+def _classify_stance(premise, hypothesis):
+    scores = _nli_scores(premise, hypothesis)
+    key = max(scores, key=scores.get)
+    label = {value: name for name, value in _SCORE_KEYS.items()}[key]
+    return label, scores[key]
+
+
+def _passage_stance(scores):
+    if scores["entailment"] >= STRONG_STANCE:
+        return "SUPPORTS"
+    if scores["contradiction"] >= STRONG_STANCE:
+        return "REFUTES"
+    return "NOT ENOUGH INFO"
+
+
+def _aggregate_stance(evidence_scores):
+    """Max-evidence aggregation: neutral passages never outvote a supporting or refuting one.
+
+    SUPPORTS if some passage has entailment >= 0.6 and none has contradiction >= 0.5;
+    REFUTES mirrors that; CONFLICTING if both directions are strong; otherwise
+    NOT ENOUGH INFO.
+    """
+    if not evidence_scores:
+        return "NOT ENOUGH INFO", 0.0
+    entailment = max(scores["entailment"] for scores in evidence_scores)
+    contradiction = max(scores["contradiction"] for scores in evidence_scores)
+    if entailment >= STRONG_STANCE and contradiction < BLOCKING_STANCE:
+        return "SUPPORTS", entailment
+    if contradiction >= STRONG_STANCE and entailment < BLOCKING_STANCE:
+        return "REFUTES", contradiction
+    if entailment >= STRONG_STANCE or contradiction >= STRONG_STANCE:
+        return "CONFLICTING", max(entailment, contradiction)
+    return "NOT ENOUGH INFO", max(scores["neutral"] for scores in evidence_scores)
 
 
 def _evidence_status(label, evidence, source_error):
@@ -657,7 +868,16 @@ def _evidence_status(label, evidence, source_error):
         return "supporting", None
     if label == "REFUTES":
         return "contradicting", None
+    if label == "CONFLICTING":
+        return "conflicting", None
     return "neutral", None
+
+
+def _public_evidence(evidence):
+    return [
+        {key: value for key, value in item.items() if not key.startswith("_")}
+        for item in evidence
+    ]
 
 
 def _verify_claim(claim):
@@ -679,14 +899,15 @@ def _verify_claim(claim):
 
     evidence = []
     for item in retrieved:
-        premise = item["snippet"]
-        stance, confidence = _classify_stance(premise, normalized_claim)
+        # The premise is exactly the snippet shown in the UI.
+        scores = _nli_scores(item["snippet"], normalized_claim)
         evidence.append({
             "source": item["source"],
             "url": item["url"],
             "snippet": item["snippet"],
-            "stance": stance,
-            "_confidence": confidence,
+            "stance": _passage_stance(scores),
+            "scores": {key: round(value, 4) for key, value in scores.items()},
+            "_scores": scores,
         })
 
     if reason:
@@ -700,10 +921,7 @@ def _verify_claim(claim):
             "confidence": 0.0,
             "reason": reason,
             "evidence_status": evidence_status,
-            "evidence": [
-                {key: value for key, value in item.items() if not key.startswith("_")}
-                for item in evidence
-            ],
+            "evidence": _public_evidence(evidence),
             **({"evidence_reason": evidence_reason} if evidence_reason else {}),
         }
 
@@ -721,33 +939,66 @@ def _verify_claim(claim):
             "evidence": [],
         }
 
-    strongest = max(evidence, key=lambda item: item["_confidence"])
-    label = strongest["stance"]
-    confidence = strongest["_confidence"]
+    label, confidence = _aggregate_stance([item["_scores"] for item in evidence])
     evidence_status, _ = _evidence_status(label, evidence, source_error)
+    # Strongest passages first so the deciding evidence is visible at the top.
+    order = {"SUPPORTS": "entailment", "REFUTES": "contradiction"}.get(label)
+    if order:
+        evidence.sort(key=lambda item: -item["_scores"][order])
+    elif label == "CONFLICTING":
+        evidence.sort(key=lambda item: -max(
+            item["_scores"]["entailment"], item["_scores"]["contradiction"]
+        ))
     return {
         "claim": claim,
         "normalized_claim": normalized_claim,
         "label": label,
         "confidence": round(confidence, 4),
         "evidence_status": evidence_status,
-        "evidence": [
-            {key: value for key, value in item.items() if not key.startswith("_")}
-            for item in evidence
-        ],
+        "evidence": _public_evidence(evidence),
+    }
+
+
+def _claim_counts(claims):
+    labels = [item["label"] for item in claims]
+    return {
+        "total": len(labels),
+        "supported": labels.count("SUPPORTS"),
+        "refuted": labels.count("REFUTES"),
+        "conflicting": labels.count("CONFLICTING"),
+        "not_enough_info": len(labels)
+        - labels.count("SUPPORTS")
+        - labels.count("REFUTES")
+        - labels.count("CONFLICTING"),
     }
 
 
 def _overall_verdict(claims):
-    supports = sum(item["label"] == "SUPPORTS" for item in claims)
-    refutes = sum(item["label"] == "REFUTES" for item in claims)
-    if claims and supports > len(claims) / 2:
+    counts = _claim_counts(claims)
+    total, supports, refutes = counts["total"], counts["supported"], counts["refuted"]
+    if total and supports >= 0.6 * total and not refutes:
         return "Mostly supported"
-    if claims and refutes > len(claims) / 2:
+    if total and refutes >= 0.6 * total and not supports:
         return "Mostly refuted"
     if supports and refutes:
         return "Mixed"
     return "Not enough evidence"
+
+
+def _verdict_summary(claims):
+    counts = _claim_counts(claims)
+    total = counts["total"]
+    if not total:
+        return "No factual claims found"
+    noun = "claim" if total == 1 else "claims"
+    parts = [f"{counts['supported']} of {total} {noun} supported"]
+    if counts["refuted"]:
+        parts.append(f"{counts['refuted']} refuted")
+    if counts["conflicting"]:
+        parts.append(f"{counts['conflicting']} conflicting")
+    if counts["not_enough_info"]:
+        parts.append(f"{counts['not_enough_info']} without enough evidence")
+    return ", ".join(parts)
 
 
 def _legacy_fact_checks(claims):
@@ -811,6 +1062,8 @@ def analyze(text: str) -> dict:
         "debunked": debunked,
         "claims": claims,
         "overall_verdict": _overall_verdict(claims),
+        "verdict_summary": _verdict_summary(claims),
+        "claim_counts": _claim_counts(claims),
     }
     if style_risk is not None:
         result["style_risk"] = round(style_risk, 4)

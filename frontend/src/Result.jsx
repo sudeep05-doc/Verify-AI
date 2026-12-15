@@ -3,7 +3,17 @@ import { pct, tone } from './api'
 const labelTone = label => {
   if (label === 'SUPPORTS') return 'bg-green-100 text-green-800'
   if (label === 'REFUTES') return 'bg-red-100 text-red-800'
+  if (label === 'CONFLICTING') return 'bg-orange-100 text-orange-800'
   return 'bg-yellow-100 text-yellow-800'
+}
+
+// "4 of 5 claims supported" from claim_counts, or from the labels for older stored results.
+const verdictSummary = r => {
+  if (r.verdict_summary) return r.verdict_summary
+  const claims = r.claims || []
+  if (!claims.length) return null
+  const supported = claims.filter(c => c.label === 'SUPPORTS').length
+  return `${supported} of ${claims.length} claim${claims.length === 1 ? '' : 's'} supported`
 }
 
 export default function Result({ r }) {
@@ -16,6 +26,7 @@ export default function Result({ r }) {
       {r.overall_verdict ? (
         <>
           <h2 className="font-serif text-3xl font-bold">{r.overall_verdict}</h2>
+          {verdictSummary(r) && <p className="mt-1 font-semibold">{verdictSummary(r)}</p>}
           <p className="mt-1 text-sm text-mut">Evidence-based verdict across the extracted claims.</p>
           <div className="mt-5 space-y-3">
             {r.claims.map((claim, i) => (
@@ -35,6 +46,10 @@ export default function Result({ r }) {
                     {claim.label === 'UNCONFIRMED'
                       ? 'No credible event reports found; retrieved passages are shown below.'
                       : 'Evidence was found, but it was neutral.'}
+                  </p>
+                ) : claim.label === 'CONFLICTING' ? (
+                  <p className="mt-1 text-xs text-mut">
+                    Sources disagree: some passages support this claim and others contradict it.
                   </p>
                 ) : (
                   <p className="mt-1 text-xs text-mut">Confidence {pct(claim.confidence)}</p>

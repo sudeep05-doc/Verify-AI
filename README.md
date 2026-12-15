@@ -14,21 +14,33 @@ The first verification downloads the style and NLI models from Hugging Face and 
 ## Environment variables (backend)
 `DATABASE_URL` (Neon/Supabase Postgres URL for production), `FACTCHECK_KEY` (free Google Fact Check Tools key),
 `TEXT_MODEL`, `FAKE_LABEL` (check the model card for which label means fake), `COOKIE_SECURE=1` (HTTPS only).
+`WIKIPEDIA_CONTACT` (optional URL or email added to the Wikipedia User-Agent, as Wikimedia asks; reduces HTTP 429 throttling).
 Wikipedia search/extract and recent-news search through the GDELT DOC API work without a key. The GDELT lookup
 searches the prior week; each source request has a 5-second timeout and results are cached in memory (LRU).
 Authenticated verification requests are limited to 6 per user per minute.
 
 ## Verification output
-The API splits compound input into up to five atomic factual-looking claims. For each claim it builds a compact
-entity/key-term Wikipedia query (not a whole-sentence query), fetches page introductions and section extracts,
-splits them into sentences, and ranks the best three passages by keyword overlap. If that search finds no usable
-passage, it retries with the entity-only query. Google Fact Check reviews are also retrieved when configured.
-Each evidence passage is classified against its claim with
-`MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli`. For extraordinary death/disaster claims, recent entity coverage
-without event reporting yields `UNCONFIRMED` rather than a true/false-style stance. Claim stances are `SUPPORTS`,
-`REFUTES`, `NOT ENOUGH INFO`, or `UNCONFIRMED`; claims without evidence are always `NOT ENOUGH INFO`. The overall
-verdict is `Mostly supported`, `Mixed`,
-`Mostly refuted`, or `Not enough evidence`.
+The API splits compound input into up to five atomic factual-looking claims. A sentence-initial "It"/"Its" is
+replaced by the paragraph's subject, and "X, or Y, is ..." keeps "X is ..." as the claim. Entity extraction keeps
+acronyms (DNA, RNA, NASA, WHO) and the subject written before a comma or "or". For each claim the API searches
+Wikipedia with a compact entity/key-term query and with the subject alone; the page whose title matches the subject
+is always included and listed first, disambiguation pages and result pages whose title shares no entity with the
+claim are dropped, and at most three pages are used. Each page's premise is its 1-3 best-matching whole sentences
+(by keyword overlap, kept in page order, never a truncated sentence); that same text is the snippet shown in the UI.
+Google Fact Check reviews and GDELT headlines are also retrieved when available.
+
+Each evidence passage is scored against its claim with `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli`
+(entailment / neutral / contradiction, exposed as `scores`). Claims are aggregated with max-evidence logic, so
+neutral passages never outvote a supporting or refuting one:
+- `SUPPORTS`: some passage has entailment >= 0.6 and no passage has contradiction >= 0.5;
+- `REFUTES`: some passage has contradiction >= 0.6 and no passage has entailment >= 0.5;
+- `CONFLICTING`: a strong passage exists but the other direction is also >= 0.5;
+- `NOT ENOUGH INFO`: no passage reaches 0.6 either way (and always when there is no evidence).
+
+For extraordinary death/disaster claims, recent entity coverage without event reporting yields `UNCONFIRMED`.
+The overall verdict is `Mostly supported` when at least 60% of claims are `SUPPORTS` and none is `REFUTES`,
+`Mostly refuted` for the mirror case, `Mixed` when both appear, and `Not enough evidence` otherwise.
+`verdict_summary` (for example "4 of 5 claims supported, 1 without enough evidence") and `claim_counts` give the counts.
 Results distinguish `evidence_status: none` (with `evidence_reason` set to `source_error` or `no_match`) from
 `evidence_status: neutral`, where passages were found but did not support or refute the claim. Retrieval failures
 are logged; neutral passages remain visible for inspection.
