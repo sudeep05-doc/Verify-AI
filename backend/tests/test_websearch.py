@@ -108,3 +108,67 @@ def test_web_step_skipped_when_subject_article_decides(monkeypatch):
     monkeypatch.setattr(detector.websearch, "evidence", lambda *a: pytest.fail("web searched"))
     evidence = [{"_scores": scores(0.95, 0.01), "_primary": True}]
     assert detector._with_web_evidence("Mars has two moons.", evidence) == (evidence, False)
+
+
+def test_site_key_groups_an_organisations_domains():
+    assert websearch.site_key("www.bbc.co.uk") == websearch.site_key("bbc.com") == "bbc"
+    assert websearch.same_site("altnews.in", "www.altnews.in")
+    assert not websearch.same_site("thehindu.com", "hindustantimes.com")
+    assert not websearch.same_site("", "bbc.com")
+
+
+def test_news_never_uses_the_checked_articles_own_site():
+    assert websearch.news_headlines("Keir Starmer Modi", exclude="bbc.co.uk") == []
+
+
+def test_claim_evidence_drops_the_articles_own_site(monkeypatch):
+    monkeypatch.setattr(detector, "_retrieve_evidence", lambda claim: [
+        {"source": "GDELT: altnews.in", "url": "https://altnews.in/same", "snippet": "Same story."},
+        {"source": "Wikipedia: Narendra Modi", "url": "https://en.wikipedia.org/wiki/Narendra_Modi",
+         "snippet": "Modi is Prime Minister."},
+    ])
+    monkeypatch.setattr(detector, "_reportedness_check", lambda *a: (None, []))
+    monkeypatch.setattr(detector, "_nli_scores", lambda premise, hypothesis: scores(0.9, 0.01))
+    result = detector._verify_with_topic("Modi visited Canada in December.", "", "www.altnews.in")
+    assert [item["source"] for item in result["evidence"]] == ["Wikipedia: Narendra Modi"]
+
+
+def test_cross_check_counts_other_outlets_reporting_the_same_story(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(websearch, "_google_news", lambda query, bucket: (
+        ("Europe votes to develop its own astronaut programme", "u1", "reuters.com", "Reuters", ""),
+        ("ESA explores independence from Nasa and SpaceX", "u2", "bbc.co.uk", "BBC", ""),
+        ("Cricket: India win the series", "u3", "thehindu.com", "The Hindu", ""),
+        ("Europe votes against developing independent astronaut programme", "u4", "dw.com", "DW", ""),
+        ("Europe astronaut programme vote", "u5", "random-blog.example", "Blog", ""),
+    ))
+    monkeypatch.setattr(detector, "_nli_scores", lambda premise, hypothesis: (
+        scores(0.02, 0.9) if "against" in premise else scores(0.8, 0.02)))
+    result = detector.cross_check("Europe votes to develop independent astronaut programme", "bbc.com")
+    assert result["searched"] is True
+    assert [o["name"] for o in result["reporting"]] == ["Reuters"]   # not BBC (own site), not cricket, not blog
+    assert [o["name"] for o in result["disputing"]] == ["DW"]
+
+
+def test_cross_check_ignores_page_titles_that_are_not_stories(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(websearch, "_google_news", lambda *a: pytest.fail("searched for 'Home'"))
+    assert detector.cross_check("Home", "theonion.com")["searched"] is False
+
+
+def test_unrelated_headlines_are_not_evidence_and_loose_ones_cannot_refute(monkeypatch):
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    claim = "ESA explores independence from Nasa and SpaceX."
+    headlines = [
+        {"source": "News: CBS News", "url": "a", "snippet": "NASA seeking help to develop a lower-cost Mars mission"},
+        {"source": "News: Reuters", "url": "b", "snippet": "ESA budget row as Nasa deal is rejected"},
+        {"source": "News: DW", "url": "c", "snippet": "ESA explores independence from Nasa and SpaceX, ministers say"},
+    ]
+    monkeypatch.setattr(detector.websearch, "evidence", lambda *a: (list(headlines), False))
+    monkeypatch.setattr(detector, "_nli_scores", lambda premise, hypothesis: (
+        scores(0.9, 0.01) if "ministers" in premise else scores(0.01, 0.95)))
+    evidence, _ = detector._with_web_evidence(claim, [])
+    stances = {item["source"]: item["stance"] for item in evidence}
+    assert "News: CBS News" not in stances                 # different story: dropped
+    assert stances["News: Reuters"] == "NOT ENOUGH INFO"   # related, too loose to refute
+    assert stances["News: DW"] == "SUPPORTS"
