@@ -514,7 +514,10 @@ def _cached_wikipedia_search(name):
     local = wikilocal.get()
     if local:
         results = local.search(name[:120], limit=3)
-        if results or not WIKIPEDIA_ONLINE:
+        # The copy lacks some big articles (India, Jupiter, DNA ...): a short, name-like query
+        # without an article of that exact title is looked up online instead.
+        missing_subject = len(name.split()) <= 4 and not local.has_title(name)
+        if not WIKIPEDIA_ONLINE or (results and not missing_subject):
             return results
     if not WIKIPEDIA_ONLINE:
         return ()

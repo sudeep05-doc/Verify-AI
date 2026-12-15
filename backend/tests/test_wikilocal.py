@@ -101,3 +101,32 @@ def test_online_fallback_and_offline_mode(local, monkeypatch):
     assert detector._cached_wikipedia_page_extract("38930") is None
     detector._cached_wikipedia_search.cache_clear()
     detector._cached_wikipedia_page_extract.cache_clear()
+
+
+def test_has_title(local):
+    assert local.has_title("albert einstein") and local.has_title("DNA")
+    assert not local.has_title("Jupiter")
+
+
+def test_very_common_words_are_left_out_of_searches(local, monkeypatch):
+    # Tiny thresholds stand in for the full copy's: words in 2+ of the 3 test pages count as common
+    # and are dropped, so the search still finds the page with all the rare words.
+    monkeypatch.setattr(wikilocal, "COMMON_TERM", 2)
+    monkeypatch.setattr(wikilocal, "RARE_TERM", 2)
+    local._local.__dict__.pop("doc_counts", None)
+    assert local.search("Einstein theory relativity physicist")[0][0] == "Albert Einstein"
+
+
+def test_missing_big_article_is_looked_up_online(local, monkeypatch):
+    # The free dump lacks some big articles (Jupiter, India, DNA ...): the subject is fetched online.
+    monkeypatch.setattr(wikilocal, "get", lambda: local)
+    online = {"query": {"search": [{"title": "Jupiter", "pageid": 38930}]}}
+    monkeypatch.setattr(detector, "_wikipedia_get", lambda *a, **k: online)
+    detector._cached_wikipedia_search.cache_clear()
+    assert local.search("Jupiter") == () or local.search("Jupiter")[0][0] != "Jupiter"
+    assert detector._cached_wikipedia_search("Jupiter")[0][0] == "Jupiter"
+    # A subject the copy has stays local.
+    monkeypatch.setattr(detector, "_wikipedia_get", lambda *a, **k: pytest.fail("went online"))
+    detector._cached_wikipedia_search.cache_clear()
+    assert detector._cached_wikipedia_search("Mars")[0][0] == "Mars"
+    detector._cached_wikipedia_search.cache_clear()
