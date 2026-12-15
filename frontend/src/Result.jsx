@@ -181,7 +181,6 @@ function ClaimCard({ claim, index }) {
               </div>
             )}
             {claim.reason && <p>{claim.reason}</p>}
-            {claim.normalized_claim && claim.normalized_claim !== claim.claim && <p>Lookup query: {claim.normalized_claim}</p>}
           </div>
           <button onClick={() => setOpen(!open)} aria-expanded={open}
             className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-slate-50 px-3 py-1.5 text-sm font-semibold text-slate-700 ring-1 ring-line transition hover:text-brand">
@@ -303,7 +302,7 @@ export default function Result({ r }) {
       )}
       <p className="flex items-center gap-2 text-sm text-mut">
         <Icon name="alert" className="h-4 w-4 shrink-0" />
-        This is an automated estimate, not proof. Verify important claims with trusted sources.
+        Verify AI checks claims automatically and can make mistakes. For important decisions, open the sources above.
       </p>
     </section>
   )

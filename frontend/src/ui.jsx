@@ -125,7 +125,7 @@ export function Footer() {
       </div>
       <div className="relative border-t border-white/10">
         <p className="mx-auto max-w-6xl px-6 py-5 text-xs text-slate-500">
-          © {new Date().getFullYear()} Verify AI · Automated estimates, not proof. Verify important claims with trusted sources.
+          © {new Date().getFullYear()} Verify AI · Automatic checks can make mistakes. Always look at the sources for important decisions.
         </p>
       </div>
     </footer>
