@@ -1,4 +1,4 @@
-"""FactChecker.ai API: accounts, text verification, history, stats."""
+"""Verify AI API: accounts, text verification, history, stats."""
 import hashlib, logging, os, re, secrets, threading, time
 from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -18,7 +18,7 @@ SESSION_SECONDS = 14 * 86400
 SECURE_COOKIE = os.getenv("COOKIE_SECURE") == "1"
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
-app = FastAPI(title="FactChecker.ai")
+app = FastAPI(title="Verify AI")
 
 
 @app.on_event("startup")

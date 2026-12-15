@@ -11,9 +11,11 @@ from evaluate import score_predictions
 
 
 @pytest.fixture(autouse=True)
-def _reset_gdelt_cooldown(monkeypatch):
+def _reset_gdelt_cooldown(monkeypatch, request):
     detector._gdelt_down_until = 0.0
-    monkeypatch.setattr(detector, "_wikipedia_cache", None)  # no disk cache in tests
+    if "real_model" not in request.node.name:
+        # Mocked tests never touch the disk cache; live tests may use it (fewer HTTP 429s).
+        monkeypatch.setattr(detector, "_wikipedia_cache", None)
     yield
     detector._gdelt_down_until = 0.0
 

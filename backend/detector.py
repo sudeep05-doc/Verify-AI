@@ -10,6 +10,8 @@ import time
 from functools import lru_cache
 
 import httpx
+
+import quantities
 from pathlib import Path
 
 TEXT_MODEL = os.getenv("TEXT_MODEL", "hamzab/roberta-fake-news-classification")
@@ -616,8 +618,8 @@ def _wikipedia_fetch(params, purpose):
                 "https://en.wikipedia.org/w/api.php",
                 params=params,
                 headers={"User-Agent": (
-                    f"FactChecker.ai/1.0 ({WIKIPEDIA_CONTACT}; {purpose})"
-                    if WIKIPEDIA_CONTACT else f"FactChecker.ai/1.0 ({purpose})"
+                    f"VerifyAI/1.0 ({WIKIPEDIA_CONTACT}; {purpose})"
+                    if WIKIPEDIA_CONTACT else f"VerifyAI/1.0 ({purpose})"
                 )},
                 timeout=SOURCE_TIMEOUT,
             )
@@ -735,8 +737,16 @@ def _title_shares_entity(title, entity_terms):
 
 def _best_page_passage(claim, title, extract):
     """Return (score, premise) built from the page's 1-3 best-matching whole sentences."""
+    has_amounts = bool(quantities.find_quantities(claim))
     scored = [
-        (_keyword_overlap_score(claim, sentence, title), position, sentence)
+        (
+            _keyword_overlap_score(claim, sentence, title)
+            # A sentence giving the same kind of amount about the same thing (a rate,
+            # a time span) is shown and checked even if it shares few other words.
+            + (1.0 if has_amounts and quantities.compare(claim, sentence, title) else 0.0),
+            position,
+            sentence,
+        )
         for position, sentence in enumerate(_split_evidence_sentences(extract))
     ]
     scored = [item for item in scored if item[0] > 0]
@@ -843,7 +853,7 @@ def _cached_gdelt_news(query):
             "timespan": "1week",
             "sort": "datedesc",
         },
-        headers={"User-Agent": "FactChecker.ai/1.0 (news retrieval)"},
+        headers={"User-Agent": "VerifyAI/1.0 (news retrieval)"},
         timeout=GDELT_TIMEOUT,
     )
     response.raise_for_status()
@@ -962,6 +972,7 @@ def _retrieve_evidence(claim):
                 "source": f"Wikipedia: {title}",
                 "url": url,
                 "snippet": snippet,
+                "_title": title,
                 "_claim": "",
                 "_rating": "",
                 # The article titled after the claim's subject is the primary source.
@@ -1072,6 +1083,39 @@ def _direction_checked_scores(premise, claim, scores):
     return scores
 
 
+def _amount_comparisons(claim, item):
+    title = item.get("_title", "")
+    return [
+        comparison
+        for sentence in _split_evidence_sentences(item["snippet"]) or [item["snippet"]]
+        for comparison in quantities.compare(claim, sentence, title)
+    ]
+
+
+def _amount_checked_scores(scores, comparisons, any_agreement):
+    """Count a passage as contradicting when its amounts are 10x or more off the claim's.
+
+    Skipped when any source passage agrees with the claim's amount: the claim may then
+    simply be about a different measurement than the mismatching sentence.
+    """
+    mismatches = [item for item in comparisons if not item.agrees]
+    if not mismatches or any_agreement:
+        return scores
+    worst = max(mismatches, key=lambda item: item.factor)
+    contradiction = max(scores["contradiction"], quantities.mismatch_confidence(worst.factor))
+    entailment = min(scores["entailment"], 1 - contradiction)
+    return {
+        "entailment": entailment,
+        "neutral": max(0.0, 1 - contradiction - entailment),
+        "contradiction": contradiction,
+        "_amount": (worst.source_text, worst.claim_text),
+        "_note": (
+            f"Amount mismatch: the source gives \u201c{worst.source_text}\u201d, "
+            f"the claim says \u201c{worst.claim_text}\u201d."
+        ),
+    }
+
+
 def _passage_stance(scores):
     if scores["entailment"] >= STRONG_STANCE:
         return "SUPPORTS"
@@ -1138,7 +1182,7 @@ def _public_evidence(evidence):
     ]
 
 
-def _verify_claim(claim):
+def _check_claim(claim):
     normalized_claim = normalize_claim(claim)
     retrieval_result = _retrieve_evidence(normalized_claim)
     source_error = getattr(retrieval_result, "source_error", False)
@@ -1155,11 +1199,18 @@ def _verify_claim(claim):
             })
             known_urls.add(url)
 
+    comparisons = [_amount_comparisons(normalized_claim, item) for item in retrieved]
+    any_agreement = any(item.agrees for found in comparisons for item in found)
     evidence = []
-    for item in retrieved:
+    for item, compared in zip(retrieved, comparisons):
         # The premise is exactly the snippet shown in the UI.
         scores = _nli_scores(item["snippet"], normalized_claim)
         scores = _direction_checked_scores(item["snippet"], normalized_claim, scores)
+        scores = _amount_checked_scores(scores, compared, any_agreement)
+        note = (
+            "The source states the reverse direction of this claim."
+            if scores.get("_direction_reversed") else scores.get("_note")
+        )
         evidence.append({
             "source": item["source"],
             "url": item["url"],
@@ -1168,10 +1219,10 @@ def _verify_claim(claim):
             "scores": {
                 key: round(value, 4) for key, value in scores.items() if not key.startswith("_")
             },
-            **({"note": "The source states the reverse direction of this claim."}
-               if scores.get("_direction_reversed") else {}),
+            **({"note": note} if note else {}),
             "_scores": scores,
             "_primary": item.get("_primary", False),
+            "_title": item.get("_title", ""),
         })
 
     if reason:
@@ -1179,6 +1230,8 @@ def _verify_claim(claim):
             "NOT ENOUGH INFO", evidence, source_error
         )
         return {
+            "_evidence": evidence,
+            "_source_error": source_error,
             "claim": claim,
             "normalized_claim": normalized_claim,
             "label": "UNCONFIRMED",
@@ -1194,6 +1247,8 @@ def _verify_claim(claim):
             "NOT ENOUGH INFO", evidence, source_error
         )
         return {
+            "_evidence": evidence,
+            "_source_error": source_error,
             "claim": claim,
             "normalized_claim": normalized_claim,
             "label": "NOT ENOUGH INFO",
@@ -1215,6 +1270,8 @@ def _verify_claim(claim):
             item["_scores"]["entailment"], item["_scores"]["contradiction"]
         ))
     return {
+        "_evidence": evidence,
+        "_source_error": source_error,
         "claim": claim,
         "normalized_claim": normalized_claim,
         "label": label,
@@ -1222,6 +1279,112 @@ def _verify_claim(claim):
         "evidence_status": evidence_status,
         "evidence": _public_evidence(evidence),
     }
+
+
+def _quote(text, limit=260):
+    """Shorten text at a word boundary for display."""
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "\u2026"
+
+
+def _source_name(source):
+    """"Wikipedia: Plate tectonics" -> "Wikipedia (Plate tectonics)"."""
+    name, _, detail = source.partition(": ")
+    return f"{name} ({detail})" if detail else source
+
+
+def _key_sentence(claim, item, amount_text=None):
+    """The one sentence of a passage that matters most for this claim."""
+    sentences = _split_evidence_sentences(item["snippet"]) or [item["snippet"]]
+    if amount_text:
+        for sentence in sentences:
+            if amount_text in sentence:
+                return sentence
+    return max(sentences, key=lambda sentence: _keyword_overlap_score(claim, sentence, item.get("_title", "")))
+
+
+def _explain(claim, label, evidence, source_error, reason=None):
+    """A short plain-English reason for one claim's verdict, with the source sentence."""
+    stance = {"SUPPORTS": "SUPPORTS", "REFUTES": "REFUTES"}.get(label)
+    matching = [item for item in evidence if item["stance"] == stance] if stance else []
+    # Quote the subject's own article when it agrees with the verdict; it is the clearest source.
+    deciding = next((item for item in matching if item.get("_primary")), matching[0] if matching else None)
+    if deciding is None:
+        if label == "CONFLICTING":
+            why = "Trusted sources disagree about this, so treat it with caution."
+        elif label == "UNCONFIRMED":
+            why = reason or "We found no credible reports that this happened."
+        elif not evidence and source_error:
+            why = "We couldn't reach our sources for this statement. Please try again in a minute."
+        else:
+            why = "We couldn't find a trusted source that confirms or denies this."
+        return {"result": "unclear", "why": why}
+    scores = deciding["_scores"]
+    source = _source_name(deciding["source"])
+    amount = scores.get("_amount")
+    quote = _key_sentence(claim, deciding, amount[0] if amount else None)
+    if label == "SUPPORTS":
+        why = f"{source} confirms this."
+    elif amount:
+        why = f"Wrong amount: {source} says \u201c{amount[0]}\u201d, not \u201c{amount[1]}\u201d."
+    elif scores.get("_direction_reversed"):
+        why = f"It is the other way round. {source} says the opposite."
+    else:
+        why = f"{source} says something different."
+    return {
+        "result": "true" if label == "SUPPORTS" else "false",
+        "why": why,
+        "quote": _quote(quote),
+        "source": source,
+        "url": deciding["url"],
+    }
+
+
+def _verify_claim(claim):
+    result = _check_claim(claim)
+    evidence = result.pop("_evidence")
+    source_error = result.pop("_source_error")
+    result["explanation"] = _explain(
+        result.get("normalized_claim") or claim, result["label"], evidence, source_error,
+        result.get("reason"),
+    )
+    return result
+
+
+_PLAIN_ANSWERS = {
+    "Mostly supported": ("real", "Likely REAL", "The main facts in this text match trusted sources."),
+    "Mostly refuted": ("fake", "Likely FAKE", "Trusted sources contradict what this text says."),
+    "Mixed": ("mixed", "Partly FALSE", "Some of this is true, but some of it is wrong."),
+    "Not enough evidence": (
+        "unclear", "Can't tell",
+        "We couldn't find enough evidence to say whether this is real or fake.",
+    ),
+}
+
+
+def _plain_count(number, word):
+    return f"{number} {word}" if number else ""
+
+
+def _plain_answer(claims, overall):
+    """The simple answer shown first: real / fake / partly false / can't tell, and why."""
+    tone, answer, summary = _PLAIN_ANSWERS[overall]
+    counts = _claim_counts(claims)
+    unclear = counts["total"] - counts["supported"] - counts["refuted"]
+    parts = [
+        _plain_count(counts["supported"], "true"),
+        _plain_count(counts["refuted"], "false"),
+        _plain_count(unclear, "unclear"),
+    ]
+    parts = [part for part in parts if part]
+    statements = "statement" if counts["total"] == 1 else "statements"
+    breakdown = (
+        f"We checked {counts['total']} {statements}: " + ", ".join(parts) + "."
+        if counts["total"] else "We could not find any checkable statements in this text."
+    )
+    return {"tone": tone, "answer": answer, "summary": summary, "breakdown": breakdown}
 
 
 def _claim_counts(claims):
@@ -1357,6 +1520,7 @@ def analyze(text: str) -> dict:
         "debunked": debunked,
         "claims": claims,
         "overall_verdict": _overall_verdict(claims),
+        "plain": _plain_answer(claims, _overall_verdict(claims)),
         "verdict_summary": _verdict_summary(claims),
         "claim_counts": _claim_counts(claims),
     }

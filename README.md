@@ -1,4 +1,4 @@
-# FactChecker.ai (evidence-based text verification)
+# Verify AI (evidence-based text verification)
 
 React + Vite + Tailwind frontend, FastAPI + SQLAlchemy backend, and Hugging Face text models.
 Pages: Landing, Sign up, Log in, Dashboard, Verify, History, Profile (+ 404).
@@ -49,6 +49,11 @@ neutral passages never outvote a supporting or refuting one:
 
 Reversed statements ("convert chemical energy into light energy") are caught by also scoring the swapped claim
 against each premise sentence; if only the swapped version is supported, the passage counts as contradicting.
+Wrong amounts are caught by comparing numbers and units (`backend/quantities.py`): rates ("several meters per
+year" vs "zero to 10 cm annually"), time spans ("over a few decades" vs "over many millions of years"), ages
+("X years ago") and lengths are converted to one unit and compared with source sentences about the same thing.
+A gap of 10x or more counts as contradicting (shown as an "Amount mismatch" note); if any source agrees with the
+claim's amount (within 3x), no amount refutation is made.
 A sentence-initial "It"/"This process" is replaced by the paragraph's topic, the topic's own article is used as
 the primary source, and when sources conflict a decisive primary article settles the claim.
 

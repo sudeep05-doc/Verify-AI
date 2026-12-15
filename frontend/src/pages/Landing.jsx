@@ -49,7 +49,7 @@ function HeroDemo() {
       <div className="glass rounded-3xl p-4 sm:p-5">
         <div className="mb-4 flex items-center gap-2">
           <span className="h-3 w-3 rounded-full bg-rose-400" /><span className="h-3 w-3 rounded-full bg-amber-400" /><span className="h-3 w-3 rounded-full bg-emerald-400" />
-          <span className="ml-3 truncate rounded-lg bg-white/80 px-3 py-1 text-xs text-mut">factchecker.ai/verify</span>
+          <span className="ml-3 truncate rounded-lg bg-white/80 px-3 py-1 text-xs text-mut">verify-ai/verify</span>
           <span className="ml-auto text-[11px] font-medium text-mut">Example</span>
         </div>
         <div className="space-y-2.5">
@@ -114,7 +114,7 @@ export default function Landing() {
             against real evidence
           </h1>
           <p className="mt-5 max-w-xl text-lg leading-8 text-mut">
-            Paste text and FactChecker.ai splits it into claims, finds passages on <b className="text-ink">Wikipedia</b> and in the <b className="text-ink">news</b>,
+            Paste text and Verify AI splits it into claims, finds passages on <b className="text-ink">Wikipedia</b> and in the <b className="text-ink">news</b>,
             and tells you which claims are <span className="font-semibold text-emerald-600">supported</span>, <span className="font-semibold text-rose-600">refuted</span> or unproven.
           </p>
           <div className="mt-6 inline-flex max-w-full items-center gap-2 rounded-xl bg-white/70 px-4 py-2.5 text-sm ring-1 ring-white">
@@ -189,7 +189,7 @@ export default function Landing() {
       {/* Features */}
       <section id="features" className="mx-auto max-w-6xl scroll-mt-28 px-6 pt-24">
         <Reveal className="text-center">
-          <Pill>Why FactChecker.ai</Pill>
+          <Pill>Why Verify AI</Pill>
           <h2 className="mt-4 font-display text-3xl font-extrabold sm:text-4xl">Verdicts you can <span className="text-gradient">trace</span></h2>
           <p className="mx-auto mt-2 max-w-xl text-mut">No black box: every label comes with the evidence and the score that produced it.</p>
         </Reveal>
