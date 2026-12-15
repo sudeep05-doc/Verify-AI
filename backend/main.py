@@ -152,14 +152,96 @@ def analyze_link(url: str):
     title = page.title.strip()
     if title and title[-1] not in ".!?":
         title += "."
-    result = detector.analyze(f"{title}\n\n{page.text}" if title else page.text)
+    # The article's own website never counts as evidence for it.
+    result = detector.analyze(f"{title}\n\n{page.text}" if title else page.text, exclude_site=page.domain)
     headline = detector.headline_check(page.title, page.text)
+    is_satire = any(signal["kind"] == "satire" for signal in page.signals)
+    lead = detector._segments(page.text)[0] if page.text else ""
+    cross = {"searched": False, "reporting": [], "disputing": []} if is_satire else (
+        detector.cross_check(page.title, page.domain, lead)
+    )
     source = page.to_dict()
     source["headline"] = headline
-    if signal := _headline_signal(headline):
-        source["signals"] = [signal, *source["signals"]]
+    source["cross_check"] = cross
+    signals = [signal for signal in (_headline_signal(headline), _cross_check_signal(cross, page)) if signal]
+    source["signals"] = [*signals, *source["signals"]]
     result["source"] = source
+    _link_answer(result, page, headline, cross)
     return page, result
+
+
+def _outlet_names(outlets, limit=3):
+    names = [outlet["name"] for outlet in outlets[:limit]]
+    more = len(outlets) - len(names)
+    text = ", ".join(names[:-1]) + (f" and {names[-1]}" if len(names) > 1 else names[0] if names else "")
+    return text + (f" and {more} more" if more > 0 else "")
+
+
+def _cross_check_signal(cross, page):
+    """What other trusted outlets say about the same story."""
+    if not cross.get("searched"):
+        return None
+    reporting, disputing = cross["reporting"], cross["disputing"]
+    fact_check = any(signal["kind"] == "fact_checker" for signal in (page.signals if page else []))
+    if disputing and not reporting and not fact_check:
+        return {"kind": "cross_check", "tone": "bad",
+                "text": f"Other trusted outlets report this differently: {_outlet_names(disputing)}."}
+    if reporting:
+        count = len(reporting)
+        return {"kind": "cross_check", "tone": "good",
+                "text": f"Also reported by {count} other trusted news outlet{'s' if count > 1 else ''}: "
+                        f"{_outlet_names(reporting)}."}
+    if fact_check:
+        return None  # a fact-check debunks a rumour; other outlets rarely repeat its wording
+    return {"kind": "cross_check", "tone": "warn",
+            "text": "We couldn't find this story on any other trusted news outlet yet. "
+                    "Wait for other outlets to confirm it before sharing."}
+
+
+_FACT_CHECK_FALSE = re.compile(
+    r"\b(?:false(?:ly)?|fake|misleading|doctored|morphed|edited|manipulated|fabricated|hoax|"
+    r"debunk\w*|not true|no,|old (?:video|image|photo|clip)|unrelated|misattributed|satire)\b", re.I)
+_FACT_CHECK_TRUE = re.compile(r"\b(?:true|correct|genuine|accurate|real|yes,)\b", re.I)
+
+
+def _link_answer(result, page, headline, cross):
+    """Satire sites, fact-check articles and stories confirmed by other outlets get their own answer."""
+    kinds = {signal["kind"] for signal in page.signals}
+    plain = result.get("plain")
+    if plain is None or "overall_verdict" not in result:
+        return
+    site = page.site or page.domain
+    if "satire" in kinds:
+        result["overall_verdict"] = "Mostly refuted"
+        plain.update(tone="fake", answer="SATIRE: not real news",
+                     summary=f"{site} is a comedy website. Its stories are made up as jokes, so don't share them as news.")
+        return
+    if "fact_checker" in kinds:
+        title = page.title or ""
+        if _FACT_CHECK_FALSE.search(title):
+            finding = "the viral claim it examines is false or misleading"
+        elif _FACT_CHECK_TRUE.search(title):
+            finding = "the claim it examines is true"
+        else:
+            finding = "read its verdict in the article"
+        result["overall_verdict"] = "Mostly supported"
+        plain.update(tone="real", answer="Trusted FACT-CHECK",
+                     summary=f"This is a fact-check by {site}, an independent fact-checking website. "
+                             f"Its finding: {finding}.")
+        return
+    reporting = cross.get("reporting", [])
+    if (
+        result["overall_verdict"] == "Not enough evidence"
+        and len(reporting) >= 2
+        and headline.get("result") != "contradicts"
+        and not cross.get("disputing")
+    ):
+        result["overall_verdict"] = "Mostly supported"
+        plain.update(tone="real", answer="Likely REAL",
+                     summary=f"{len(reporting)} other trusted news outlets report the same story "
+                             f"({_outlet_names(reporting)}).")
+    elif result["overall_verdict"] == "Not enough evidence" and cross.get("searched") and not reporting:
+        plain["summary"] = "No other trusted news outlet has reported this story yet, so we can't confirm it."
 
 
 @app.post("/api/signup")

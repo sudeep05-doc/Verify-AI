@@ -15,6 +15,7 @@ Only sources on TRUSTED_DOMAINS are used as evidence.
 import logging
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
@@ -61,6 +62,23 @@ _TRUSTED_SUFFIXES = (".gov", ".gov.uk", ".gov.in", ".nic.in", ".edu", ".ac.uk", 
 def domain_of(url):
     host = (urlsplit(url).hostname or "").lower()
     return host[4:] if host.startswith("www.") else host
+
+
+_SECOND_LEVEL = {"co", "com", "org", "net", "gov", "ac", "edu", "nic", "news"}
+
+
+def site_key(domain):
+    """The organisation behind a domain: bbc.co.uk and bbc.com -> "bbc"."""
+    labels = [label for label in domain.lower().split(".") if label]
+    if labels and labels[0] == "www":
+        labels = labels[1:]
+    if len(labels) >= 3 and labels[-2] in _SECOND_LEVEL and len(labels[-1]) == 2:
+        return labels[-3]
+    return labels[-2] if len(labels) >= 2 else (labels[0] if labels else "")
+
+
+def same_site(domain, other):
+    return bool(domain and other) and site_key(domain) == site_key(other)
 
 
 def is_trusted(domain):
@@ -121,8 +139,23 @@ WIKIDATA_FACTS = [
 _UNITS = {"Q11573": "metres", "Q828224": "kilometres", "Q712226": "square kilometres", "Q174728": "centimetres"}
 
 
+# Wikidata shares Wikimedia's rate limits: a few requests at a time, and a pause after HTTP 429.
+_wikidata_slots = threading.BoundedSemaphore(2)
+_wikidata_down_until = 0.0
+WIKIDATA_COOLDOWN = 120
+
+
 def _wikidata(params):
-    return _get(WIKIDATA_API, params={**params, "format": "json"}).json()
+    global _wikidata_down_until
+    if time.time() < _wikidata_down_until:
+        raise httpx.HTTPError("Wikidata is rate-limiting us; skipped for now")
+    with _wikidata_slots:
+        try:
+            return _get(WIKIDATA_API, params={**params, "format": "json"}).json()
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 429:
+                _wikidata_down_until = time.time() + WIKIDATA_COOLDOWN
+            raise
 
 
 @lru_cache(maxsize=256)
@@ -277,12 +310,17 @@ def _google_news(query, _bucket):
     return tuple(items)
 
 
-def news_headlines(query, limit=MAX_NEWS):
-    """Recent headlines about the query from trusted outlets (newest results first)."""
+def news_headlines(query, limit=MAX_NEWS, exclude=""):
+    """Recent headlines about the query from trusted outlets (newest results first).
+
+    `exclude` is the domain of an article being checked: it never counts as evidence for itself.
+    """
     evidence = []
+    seen = set()
     for title, link, domain, name, published in _google_news(query, _time_bucket()):
-        if not title or not is_trusted(domain):
+        if not title or not is_trusted(domain) or same_site(domain, exclude) or site_key(domain) in seen:
             continue
+        seen.add(site_key(domain))
         try:
             day = parsedate_to_datetime(published).date().isoformat() if published else ""
         except (TypeError, ValueError):
@@ -293,6 +331,7 @@ def news_headlines(query, limit=MAX_NEWS):
             "snippet": title,
             "_title": "",
             "_published": day,
+            "_domain": domain,
         })
         if len(evidence) >= limit:
             break
@@ -323,11 +362,14 @@ def _read_page(url):
     return page
 
 
-def web_pages(claim, query, best_passage, limit=MAX_WEB_PAGES):
+def web_pages(claim, query, best_passage, limit=MAX_WEB_PAGES, exclude=""):
     """Trusted web pages for the query; the best 1-3 sentences of each (or the search snippet)."""
     if not BRAVE_API_KEY:
         return []
-    results = [r for r in _brave(query, _time_bucket()) if is_trusted(domain_of(r[1]))][:limit]
+    results = [
+        r for r in _brave(query, _time_bucket())
+        if is_trusted(domain_of(r[1])) and not same_site(domain_of(r[1]), exclude)
+    ][:limit]
     if not results:
         return []
     with ThreadPoolExecutor(max_workers=limit) as pool:
@@ -348,7 +390,7 @@ def web_pages(claim, query, best_passage, limit=MAX_WEB_PAGES):
 
 # ---------------------------------------------------------------- all together
 
-def evidence(claim, query, subjects, best_passage):
+def evidence(claim, query, subjects, best_passage, exclude=""):
     """Wikidata facts for the claim's subjects, news headlines and (with a key) web pages.
 
     Each source fails on its own; a failure is logged and the others are still used.
@@ -356,8 +398,8 @@ def evidence(claim, query, subjects, best_passage):
     """
     items, failed = [], False
     tasks = [("wikidata", wikidata_facts, (subject,)) for subject in subjects[:2] if subject]
-    tasks.append(("news", news_headlines, (query,)))
-    tasks.append(("web", web_pages, (claim, query, best_passage)))
+    tasks.append(("news", news_headlines, (query, MAX_NEWS, exclude)))
+    tasks.append(("web", web_pages, (claim, query, best_passage, MAX_WEB_PAGES, exclude)))
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futures = [(name, pool.submit(function, *args)) for name, function, args in tasks]
         for name, future in futures:

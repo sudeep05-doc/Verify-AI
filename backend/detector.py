@@ -146,6 +146,24 @@ _DIRECTIONAL = re.compile(
 )
 # Paragraph topic for the claim being verified (set by analyze()).
 _TOPIC = contextvars.ContextVar("claim_topic", default="")
+# Domain of an article being checked from a link: it must never count as evidence for itself.
+_EXCLUDE_SITE = contextvars.ContextVar("exclude_site", default="")
+
+
+def _evidence_domain(item):
+    if item.get("_domain"):
+        return item["_domain"]
+    name, _, detail = item.get("source", "").partition(": ")
+    if name == "GDELT" and detail:
+        return detail
+    return websearch.domain_of(item.get("url", ""))
+
+
+def _without_own_site(items):
+    excluded = _EXCLUDE_SITE.get()
+    if not excluded:
+        return items
+    return [item for item in items if not websearch.same_site(_evidence_domain(item), excluded)]
 
 # NLI thresholds for claim-level aggregation (max-evidence logic).
 # Switches for the ablation study in evaluate.py. Everything is on in production.
@@ -1333,11 +1351,43 @@ def _with_web_evidence(claim, evidence):
     if label in ("SUPPORTS", "REFUTES") and not time_sensitive and _decided_by_subject_article(evidence):
         return evidence, False
     try:
-        extra, failed = websearch.evidence(claim, claim, _web_subjects(claim), _best_page_passage)
+        extra, failed = websearch.evidence(
+            claim, claim, _web_subjects(claim), _best_page_passage, _EXCLUDE_SITE.get()
+        )
+        extra = [item for item in _without_own_site(extra) if _headline_overlap(claim, item) is not False]
     except Exception:  # noqa: BLE001 - the web step is optional
         logger.exception("Web evidence failed")
         return evidence, True
-    return evidence + _score_passages(claim, extra), failed
+    return evidence + [_limit_headline_refutation(claim, item) for item in _score_passages(claim, extra)], failed
+
+
+HEADLINE_RELEVANT = 0.34   # share of the claim's key words a news headline must mention
+HEADLINE_REFUTES = 0.5     # a headline may only contradict a claim it closely matches
+
+
+def _headline_overlap(claim, item):
+    """For short news headlines: the share of the claim's key words they mention.
+
+    Returns None for other evidence and False for headlines about a different story.
+    """
+    if not item.get("source", "").startswith(("News:", "GDELT:")):
+        return None
+    ours = _content_words(claim)
+    if not ours:
+        return None
+    shared = ours & _content_words(item.get("snippet", ""))
+    overlap = len(shared) / len(ours)
+    return overlap if len(shared) >= 2 and overlap >= HEADLINE_RELEVANT else False
+
+
+def _limit_headline_refutation(claim, item):
+    """A headline about a related but different story must not mark a claim false."""
+    overlap = _headline_overlap(claim, item)
+    if overlap is None or item["stance"] != "REFUTES" or (overlap and overlap >= HEADLINE_REFUTES):
+        return item
+    scores = {**item["_scores"], "contradiction": min(item["_scores"]["contradiction"], STRONG_STANCE - 0.01)}
+    return {**item, "_scores": scores, "stance": _passage_stance(scores),
+            "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")}}
 
 
 def _fresh_override(claim, label, confidence, evidence):
@@ -1390,6 +1440,7 @@ def _check_claim(claim):
             })
             known_urls.add(url)
 
+    retrieved = _without_own_site(retrieved)
     evidence = _score_passages(normalized_claim, retrieved)
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)
@@ -1665,12 +1716,71 @@ def headline_check(headline, body):
     }
 
 
-def _verify_with_topic(claim, topic):
+def _verify_with_topic(claim, topic, exclude_site=""):
     token = _TOPIC.set(topic)
+    site_token = _EXCLUDE_SITE.set(exclude_site)
     try:
         return _verify_claim(claim)
     finally:
+        _EXCLUDE_SITE.reset(site_token)
         _TOPIC.reset(token)
+
+
+CROSS_CHECK_LIMIT = 12   # other outlets' headlines compared with the article's
+SAME_STORY = 0.5         # entailment from another outlet's headline to ours
+
+
+def _content_words(text):
+    return {word for word in re.findall(r"[a-z0-9]+", text.casefold()) if len(word) > 2} - _QUERY_STOPWORDS
+
+
+def cross_check(headline, own_domain, lead=""):
+    """Do other trusted news outlets report the same story as this article's headline?
+
+    Returns {"searched", "reporting": [...], "disputing": [...]} where each outlet is
+    {name, title, url, published}. The article's own site is never counted.
+    """
+    result = {"searched": False, "reporting": [], "disputing": []}
+    # The story is described by its headline and its first sentence (often the real summary).
+    statements = [
+        text.strip() for text in (headline or "", lead or "")
+        if len(_content_words(text or "")) >= 3   # "Home", "Live updates" ... are not stories
+    ]
+    if not statements or not WEB_SEARCH:
+        return result
+    items, seen = [], set()
+    for query in [statements[0], *(_build_retrieval_query(text) or text[:150] for text in statements[1:])]:
+        try:
+            found = websearch.news_headlines(query, limit=CROSS_CHECK_LIMIT, exclude=own_domain)
+        except (httpx.HTTPError, ValueError, KeyError) as error:
+            logger.warning("Cross-check news search failed (%s)", type(error).__name__)
+            continue
+        result["searched"] = True
+        for item in found:
+            if websearch.site_key(item["_domain"]) not in seen:
+                seen.add(websearch.site_key(item["_domain"]))
+                items.append(item)
+    for item in items[:CROSS_CHECK_LIMIT]:
+        theirs = _content_words(item["snippet"])
+        # Pick the statement this headline is closest to; skip different stories.
+        overlap, statement = max(
+            (len(_content_words(text) & theirs) / len(_content_words(text)), text) for text in statements
+        )
+        if overlap < 0.25:
+            continue
+        scores = _nli_scores(item["snippet"], statement)
+        outlet = {
+            "name": item["source"].partition(": ")[2] or item["_domain"],
+            "title": item["snippet"],
+            "url": item["url"],
+            "published": item.get("_published", ""),
+        }
+        if (scores["contradiction"] >= 0.6 and scores["contradiction"] > scores["entailment"]
+                and overlap >= HEADLINE_REFUTES):  # only a close match can dispute the story
+            result["disputing"].append(outlet)
+        elif scores["entailment"] >= SAME_STORY or overlap >= 0.6:
+            result["reporting"].append(outlet)
+    return result
 
 
 def warm_up():
@@ -1682,14 +1792,16 @@ def warm_up():
         logger.exception("Model warm-up failed")
 
 
-def analyze(text: str) -> dict:
+def analyze(text: str, exclude_site: str = "") -> dict:
     segments = _segments(text)
     indices = [i for i, segment in enumerate(segments) if len(segment.strip()) >= 25][:15]
     pairs = _claims_with_topics(text)
     # Claims are checked in parallel (network-bound) while the style model runs.
     with ThreadPoolExecutor(max_workers=CLAIM_WORKERS + 1) as pool:
         style_future = pool.submit(_style_scores, text, segments, indices)
-        claim_futures = [pool.submit(_verify_with_topic, claim, topic) for claim, topic in pairs]
+        claim_futures = [
+            pool.submit(_verify_with_topic, claim, topic, exclude_site) for claim, topic in pairs
+        ]
         claims = [future.result() for future in claim_futures]
         style_risk, scores = style_future.result()
     fact_checks = _legacy_fact_checks([item["claim"] for item in claims])

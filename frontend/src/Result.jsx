@@ -241,6 +241,19 @@ function SourceCard({ s }) {
           })}
         </ul>
       )}
+      {s.cross_check?.reporting?.length > 0 && (
+        <div className="mt-4">
+          <p className="text-xs font-semibold tracking-wide text-mut uppercase">Other trusted outlets reporting this</p>
+          <ul className="mt-2 space-y-1.5">
+            {s.cross_check.reporting.slice(0, 5).map((o, i) => (
+              <li key={i} className="text-sm">
+                <a href={o.url} target="_blank" rel="noopener noreferrer nofollow" className="font-semibold text-brand underline">{o.name}</a>
+                <span className="text-mut">: {o.title}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {s.headline?.result === 'contradicts' && s.headline.quote && (
         <p className="mt-3 border-l-2 border-line pl-3 text-sm text-mut">The article itself says: &ldquo;{s.headline.quote}&rdquo;</p>
       )}
