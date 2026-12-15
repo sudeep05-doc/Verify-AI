@@ -1,5 +1,5 @@
 """FactChecker.ai API: accounts, text verification, history, stats."""
-import hashlib, logging, os, re, secrets, time
+import hashlib, logging, os, re, secrets, threading, time
 from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
@@ -19,6 +19,13 @@ SECURE_COOKIE = os.getenv("COOKIE_SECURE") == "1"
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
 app = FastAPI(title="FactChecker.ai")
+
+
+@app.on_event("startup")
+def warm_models():
+    # Load the NLI and style models in the background so the first check is not slow.
+    if os.getenv("FACTCHECK_WARMUP", "1") != "0":
+        threading.Thread(target=detector.warm_up, daemon=True).start()
 
 
 class SignupIn(BaseModel):

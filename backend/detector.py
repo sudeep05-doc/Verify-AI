@@ -1,13 +1,16 @@
 """Claim verification using free public evidence sources and a writing-style model."""
 import contextvars
+import json
 import logging
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from functools import lru_cache
 
 import httpx
+from pathlib import Path
 
 TEXT_MODEL = os.getenv("TEXT_MODEL", "hamzab/roberta-fake-news-classification")
 FAKE_LABEL = os.getenv("FAKE_LABEL", "FAKE")
@@ -18,12 +21,22 @@ FACTCHECK_KEY = os.getenv("FACTCHECK_KEY")
 WIKIPEDIA_CONTACT = os.getenv("WIKIPEDIA_CONTACT", "")
 MAX_CLAIMS = 5
 SOURCE_TIMEOUT = 5
+# GDELT is often slow or unreachable; fail fast and stop asking for a while.
+GDELT_TIMEOUT = float(os.getenv("GDELT_TIMEOUT", "3"))
+GDELT_COOLDOWN = 300
+# Parallel claim checks; Wikipedia requests are capped separately to avoid HTTP 429.
+CLAIM_WORKERS = 4
+WIKIPEDIA_CONCURRENCY = 3
 MIN_STYLE_WORDS = 60
 
 logger = logging.getLogger(__name__)
 _style_clf = None
 _nli_clf = None
-_model_lock = threading.Lock()
+_model_lock = threading.Lock()  # guards model loading
+_style_lock = threading.Lock()  # one inference at a time per model
+_nli_lock = threading.Lock()
+_wikipedia_slots = threading.BoundedSemaphore(WIKIPEDIA_CONCURRENCY)
+_gdelt_down_until = 0.0
 
 _NUMBER_OR_DATE = re.compile(
     r"\b\d+(?:[.,]\d+)*(?:%|st|nd|rd|th)?\b|"
@@ -91,8 +104,20 @@ _LEADING_PRONOUN = re.compile(
 )
 # Sentence subject before its main verb: "Photosynthesis is ...", "The Eiffel Tower was ...".
 _SENTENCE_SUBJECT = re.compile(
-    r"^(?:the\s+)?(?P<subject>[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){0,3})\s+"
+    r"^(?:the\s+)?(?P<subject>[A-Z][\w'-]+(?:\s+[\w'-]+){0,3}?)\s+"
     r"(?:is|are|was|were|has|have|had|can|will|does|do)\b",
+)
+# Words that open a sentence but are not its topic ("These plates ...", "Where ...").
+_NON_TOPIC_STARTS = {
+    "these", "this", "those", "such", "where", "when", "while", "many", "most", "some",
+    "each", "every", "all", "both", "its", "it", "they", "there", "here", "what", "which",
+}
+# A claim that refers back to the paragraph topic ("These plates ...", "This process ...").
+_ANAPHORIC_START = re.compile(r"^(?:these|this|those|such|they|it|its|their)\b", re.I)
+# ", known as the asthenosphere," and similar appositives stay inside their clause.
+_APPOSITIVE = re.compile(
+    r",\s*((?:also\s+)?(?:known|referred\s+to)\s+as|(?:also\s+)?called|named)\s+([^,]{1,80}),",
+    re.I,
 )
 # "convert(s) A into B", "transform A into B", "turn A into B", "change A to B".
 _DIRECTIONAL = re.compile(
@@ -194,12 +219,12 @@ def _nli_classifier():
 def _fake_probs(texts):
     classifier = _style_classifier()
     model_inputs = [_format_style_input(text) for text in texts]
-    with _model_lock:
+    with _style_lock:
         outputs = classifier(
             model_inputs,
             truncation=True,
             max_length=512,
-            padding="max_length",
+            padding=True,  # pad to the longest input, not always 512 tokens
             batch_size=8,
         )
     return [
@@ -234,7 +259,8 @@ def _sentence_topic(sentence):
     subject = _leading_subject(sentence)
     if not subject:
         match = _SENTENCE_SUBJECT.match(sentence)
-        if match and match.group("subject").casefold() not in _COMMON_SENTENCE_STARTS:
+        first = match.group("subject").split()[0].casefold() if match else ""
+        if match and first not in _COMMON_SENTENCE_STARTS and first not in _NON_TOPIC_STARTS:
             subject = match.group("subject")
     return _clean_entity(subject) if subject else ""
 
@@ -372,6 +398,8 @@ def _split_atomic_claims(sentence):
     if alias:
         # Keep "DNA is a molecule ..." instead of the fragment "DNA, or deoxyribonucleic acid".
         sentence = f"{alias.group('subject').strip()} {sentence[alias.end():]}"
+    # Keep ", known as X," inside its clause instead of splitting at the next comma.
+    sentence = _APPOSITIVE.sub(lambda m: f"\x00 {m.group(1)} {m.group(2)}\x00", sentence)
     parentheticals = re.findall(r"\(([^()]*)\)", sentence)
     main_sentence = re.sub(r"\([^()]*\)", " ", sentence)
     atomic = []
@@ -399,7 +427,7 @@ def _split_atomic_claims(sentence):
             elif _NUMBER_OR_DATE.search(clause) and not _FACTUAL_VERB.search(clause):
                 clause = f"{subject} is {clause}"
         atomic.append(_complete_claim_clause(clause, sentence))
-    return atomic
+    return [claim.replace("\x00", ",") for claim in atomic]
 
 
 @lru_cache(maxsize=256)
@@ -490,25 +518,116 @@ def _cached_fact_checks(claim):
     return tuple(results)
 
 
-def _wikipedia_get(params, purpose):
-    """GET the Wikipedia API, retrying once (briefly) when rate-limited."""
-    for attempt in range(2):
-        response = httpx.get(
-            "https://en.wikipedia.org/w/api.php",
-            params=params,
-            headers={"User-Agent": (
-                f"FactChecker.ai/1.0 ({WIKIPEDIA_CONTACT}; {purpose})"
-                if WIKIPEDIA_CONTACT else f"FactChecker.ai/1.0 ({purpose})"
-            )},
-            timeout=SOURCE_TIMEOUT,
+class _WikipediaCache:
+    """Small SQLite cache of Wikipedia API responses (default 7 days).
+
+    Repeat checks of the same text become instant and give the same answer, and the
+    app sends far fewer requests, which avoids Wikipedia's HTTP 429 throttling.
+    """
+
+    def __init__(self, path, ttl):
+        import sqlite3
+
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.ttl = ttl
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS responses (key TEXT PRIMARY KEY, saved REAL, body TEXT)"
         )
-        if getattr(response, "status_code", 200) != 429 or attempt:
+        self.db.commit()
+
+    def get(self, key):
+        with self.lock:
+            row = self.db.execute("SELECT saved, body FROM responses WHERE key = ?", (key,)).fetchone()
+        if row and time.time() - row[0] < self.ttl:
+            return json.loads(row[1])
+        return None
+
+    def put(self, key, value):
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO responses VALUES (?, ?, ?)",
+                (key, time.time(), json.dumps(value)),
+            )
+            self.db.commit()
+
+
+def _open_wikipedia_cache():
+    path = os.getenv("WIKIPEDIA_CACHE", str(Path(__file__).parent / ".cache" / "wikipedia.sqlite"))
+    if not path or path == "0":
+        return None
+    try:
+        return _WikipediaCache(path, float(os.getenv("WIKIPEDIA_CACHE_TTL", 7 * 86400)))
+    except Exception:  # noqa: BLE001 - the cache is optional
+        logger.exception("Wikipedia cache unavailable")
+        return None
+
+
+_wikipedia_cache = _open_wikipedia_cache()
+_inflight = {}
+_inflight_lock = threading.Lock()
+
+
+def _wikipedia_get(params, purpose):
+    """GET the Wikipedia API with a disk cache and one shared request per key.
+
+    Parallel claims often need the same page at the same moment; only one request is
+    sent and the others wait for its result.
+    """
+    key = json.dumps(params, sort_keys=True)
+    if _wikipedia_cache and (cached := _wikipedia_cache.get(key)) is not None:
+        return cached
+    with _inflight_lock:
+        event = _inflight.get(key)
+        leader = event is None
+        if leader:
+            event = _inflight[key] = threading.Event()
+            event.result = event.error = None
+    if not leader:
+        event.wait(3 * SOURCE_TIMEOUT)
+        if event.error:
+            raise event.error
+        if event.result is not None:
+            return event.result
+    try:
+        data = _wikipedia_fetch(params, purpose)
+        if leader:
+            event.result = data
+            if _wikipedia_cache:
+                _wikipedia_cache.put(key, data)
+        return data
+    except Exception as error:
+        if leader:
+            event.error = error
+        raise
+    finally:
+        if leader:
+            with _inflight_lock:
+                _inflight.pop(key, None)
+            event.set()
+
+
+def _wikipedia_fetch(params, purpose):
+    """GET the Wikipedia API, retrying (briefly) when rate-limited."""
+    for attempt in range(3):
+        with _wikipedia_slots:
+            response = httpx.get(
+                "https://en.wikipedia.org/w/api.php",
+                params=params,
+                headers={"User-Agent": (
+                    f"FactChecker.ai/1.0 ({WIKIPEDIA_CONTACT}; {purpose})"
+                    if WIKIPEDIA_CONTACT else f"FactChecker.ai/1.0 ({purpose})"
+                )},
+                timeout=SOURCE_TIMEOUT,
+            )
+        if getattr(response, "status_code", 200) != 429 or attempt == 2:
             break
         try:
             delay = min(float(response.headers.get("Retry-After", 1)), 2.0)
         except ValueError:
             delay = 1.0
-        time.sleep(delay)
+        time.sleep(delay * (attempt + 1))
     response.raise_for_status()
     return response.json()
 
@@ -683,9 +802,22 @@ def _cached_wikipedia(claim):
 _cached_wikipedia.cache_clear = lambda: _cached_wikipedia_for_topic.cache_clear()
 
 
+def _mentions_topic(claim, topic):
+    """True if the claim names the topic ("photosynthesis", "plates" for "Plate tectonics")
+    or refers back to it ("These boundary interactions ...")."""
+    if not topic:
+        return False
+    if re.search(rf"\b{re.escape(topic)}\b", claim, re.I) or _ANAPHORIC_START.match(claim):
+        return True
+    return any(
+        re.search(rf"\b{re.escape(term)}", claim, re.I)
+        for term in re.findall(r"[A-Za-z]{4,}", topic)
+    )
+
+
 def _wikipedia_subject(claim, topic):
-    # Prefer the paragraph's topic when the claim mentions it ("... photosynthesis releases ...").
-    if topic and re.search(rf"\b{re.escape(topic)}\b", claim, re.I):
+    # Prefer the paragraph's topic when the claim is about it.
+    if _mentions_topic(claim, topic):
         return topic
     return _build_entity_only_query(claim)
 
@@ -712,7 +844,7 @@ def _cached_gdelt_news(query):
             "sort": "datedesc",
         },
         headers={"User-Agent": "FactChecker.ai/1.0 (news retrieval)"},
-        timeout=SOURCE_TIMEOUT,
+        timeout=GDELT_TIMEOUT,
     )
     response.raise_for_status()
     articles = response.json().get("articles") or []
@@ -729,10 +861,22 @@ def _cached_gdelt_news(query):
 
 
 def _gdelt_news(query):
+    """Recent news headlines, or None when GDELT is unavailable.
+
+    After a failure GDELT is skipped for GDELT_COOLDOWN seconds so every claim does
+    not wait for the same timeout again.
+    """
+    global _gdelt_down_until
+    if time.monotonic() < _gdelt_down_until:
+        return None
     try:
         return _cached_gdelt_news(query)
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
-        logger.warning("GDELT news retrieval failed (%s)", type(error).__name__)
+        _gdelt_down_until = time.monotonic() + GDELT_COOLDOWN
+        logger.warning(
+            "GDELT news retrieval failed (%s); skipping GDELT for %ss",
+            type(error).__name__, GDELT_COOLDOWN,
+        )
         return None
 
 
@@ -860,7 +1004,7 @@ _SCORE_KEYS = {
 def _nli_scores(premise, hypothesis):
     """Return entailment/neutral/contradiction probabilities for premise -> hypothesis."""
     classifier = _nli_classifier()
-    with _model_lock:
+    with _nli_lock:
         outputs = classifier(
             {"text": premise, "text_pair": hypothesis},
             truncation=True,
@@ -1144,28 +1288,50 @@ def _legacy_fact_checks(claims):
     return checks
 
 
+def _style_scores(text, segments, indices):
+    """Experimental writing-style risk: (style_risk, {segment index: score})."""
+    scores = {}
+    if len(text.split()) < MIN_STYLE_WORDS:
+        return None, scores
+    if len(indices) > 1:
+        # One batched call for the whole text and each sentence.
+        probs = _fake_probs([text] + [segments[i].strip() for i in indices])
+        full_score, sentence_scores = probs[0], probs[1:]
+        scores = dict(zip(indices, sentence_scores))
+        return 0.6 * full_score + 0.4 * sum(scores.values()) / len(scores), scores
+    full_score = _fake_probs([text])[0]
+    if indices:
+        scores[indices[0]] = full_score
+    return full_score, scores
+
+
+def _verify_with_topic(claim, topic):
+    token = _TOPIC.set(topic)
+    try:
+        return _verify_claim(claim)
+    finally:
+        _TOPIC.reset(token)
+
+
+def warm_up():
+    """Load both models ahead of the first request (called at server start)."""
+    try:
+        _nli_classifier()
+        _style_classifier()
+    except Exception:  # noqa: BLE001 - warm-up is best effort
+        logger.exception("Model warm-up failed")
+
+
 def analyze(text: str) -> dict:
     segments = _segments(text)
     indices = [i for i, segment in enumerate(segments) if len(segment.strip()) >= 25][:15]
-    scores = {}
-    style_risk = None
-    if len(text.split()) >= MIN_STYLE_WORDS:
-        full_score = _fake_probs([text])[0]
-        if len(indices) > 1:
-            scores = dict(zip(indices, _fake_probs([segments[i].strip() for i in indices])))
-            style_risk = 0.6 * full_score + 0.4 * sum(scores.values()) / len(scores)
-        else:
-            style_risk = full_score
-            if indices:
-                scores[indices[0]] = full_score
-
-    claims = []
-    for claim, topic in _claims_with_topics(text):
-        token = _TOPIC.set(topic)
-        try:
-            claims.append(_verify_claim(claim))
-        finally:
-            _TOPIC.reset(token)
+    pairs = _claims_with_topics(text)
+    # Claims are checked in parallel (network-bound) while the style model runs.
+    with ThreadPoolExecutor(max_workers=CLAIM_WORKERS + 1) as pool:
+        style_future = pool.submit(_style_scores, text, segments, indices)
+        claim_futures = [pool.submit(_verify_with_topic, claim, topic) for claim, topic in pairs]
+        claims = [future.result() for future in claim_futures]
+        style_risk, scores = style_future.result()
     fact_checks = _legacy_fact_checks([item["claim"] for item in claims])
     debunked = any(
         re.search(r"false|fake|misleading|incorrect|hoax|pants on fire|unproven|satire|fabricated", item["rating"], re.I)
