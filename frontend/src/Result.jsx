@@ -1,13 +1,8 @@
+import { useState } from 'react'
 import { pct, tone } from './api'
+import { Icon, LabelBadge, styleFor, verdictStyle } from './ui.jsx'
 
-const labelTone = label => {
-  if (label === 'SUPPORTS') return 'bg-green-100 text-green-800'
-  if (label === 'REFUTES') return 'bg-red-100 text-red-800'
-  if (label === 'CONFLICTING') return 'bg-orange-100 text-orange-800'
-  return 'bg-yellow-100 text-yellow-800'
-}
-
-// "4 of 5 claims supported" from claim_counts, or from the labels for older stored results.
+// "4 of 5 claims supported" from the API, or from the labels for older stored results.
 const verdictSummary = r => {
   if (r.verdict_summary) return r.verdict_summary
   const claims = r.claims || []
@@ -16,105 +11,206 @@ const verdictSummary = r => {
   return `${supported} of ${claims.length} claim${claims.length === 1 ? '' : 's'} supported`
 }
 
+const RING = [
+  ['SUPPORTS', '#ffffff'], ['REFUTES', '#f43f5e'], ['CONFLICTING', '#fb923c'],
+  ['UNCONFIRMED', '#8b5cf6'], ['NOT ENOUGH INFO', '#fbbf24'],
+]
+
+function ClaimRing({ claims }) {
+  const total = claims.length || 1
+  const r = 42, c = 2 * Math.PI * r
+  let offset = 0
+  const supported = claims.filter(x => x.label === 'SUPPORTS').length
+  return (
+    <div className="relative h-32 w-32 shrink-0">
+      <svg viewBox="0 0 100 100" className="h-full w-full -rotate-90">
+        <circle cx="50" cy="50" r={r} fill="none" stroke="rgb(255 255 255 / .25)" strokeWidth="10" />
+        {RING.map(([label, color]) => {
+          const n = claims.filter(x => (label === 'NOT ENOUGH INFO' ? !RING.slice(0, 4).some(([l]) => l === x.label) : x.label === label)).length
+          if (!n) return null
+          const len = (n / total) * c
+          const seg = <circle key={label} cx="50" cy="50" r={r} fill="none" stroke={color} strokeWidth="10"
+            strokeDasharray={`${len} ${c - len}`} strokeDashoffset={-offset} className="transition-all duration-700" />
+          offset += len
+          return seg
+        })}
+      </svg>
+      <div className="absolute inset-0 grid place-items-center text-center">
+        <div><div className="font-display text-3xl font-extrabold">{supported}<span className="text-lg text-white/70">/{claims.length}</span></div>
+          <div className="text-[11px] font-medium tracking-wide text-white/80 uppercase">supported</div></div>
+      </div>
+    </div>
+  )
+}
+
+function ScoreBar({ label, value, color }) {
+  return (
+    <div className="flex items-center gap-2 text-[11px] text-mut">
+      <span className="w-20 shrink-0">{label}</span>
+      <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100">
+        <span className={`block h-full rounded-full ${color}`} style={{ width: `${Math.round(value * 100)}%` }} />
+      </span>
+      <span className="w-9 text-right tabular-nums">{Math.round(value * 100)}%</span>
+    </div>
+  )
+}
+
+function Evidence({ item }) {
+  const news = item.source.startsWith('GDELT:')
+  return (
+    <div className="rounded-2xl border border-line bg-white/90 p-4 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className={`grid h-7 w-7 shrink-0 place-items-center rounded-lg ${news ? 'bg-sky-50 text-sky-600' : 'bg-indigo-50 text-brand'}`}>
+            <Icon name={news ? 'news' : 'book'} className="h-4 w-4" />
+          </span>
+          <b className="truncate">{item.source}</b>
+        </div>
+        <LabelBadge label={item.stance} />
+      </div>
+      <p className="mt-2.5 leading-6 whitespace-pre-wrap text-slate-700">{item.snippet}</p>
+      {item.scores && (
+        <div className="mt-3 space-y-1">
+          <ScoreBar label="Entailment" value={item.scores.entailment} color="bg-emerald-500" />
+          <ScoreBar label="Contradiction" value={item.scores.contradiction} color="bg-rose-500" />
+        </div>
+      )}
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        <a className="inline-flex items-center gap-1 font-semibold text-brand hover:underline" href={item.url} target="_blank" rel="noopener noreferrer">
+          Open source <Icon name="link" className="h-3.5 w-3.5" />
+        </a>
+        {news && <span className="text-xs text-mut">via <a className="underline" href="https://www.gdeltproject.org/" target="_blank" rel="noopener noreferrer">GDELT Project</a></span>}
+      </div>
+    </div>
+  )
+}
+
+function ClaimCard({ claim, index }) {
+  const undecided = ['NOT ENOUGH INFO', 'UNCONFIRMED'].includes(claim.label)
+  const [open, setOpen] = useState(undecided)
+  const s = styleFor(claim.label)
+  const note = claim.evidence_status === 'none' ? 'No evidence could be retrieved (source error or no match).'
+    : claim.label === 'UNCONFIRMED' ? 'No credible event reports found; retrieved passages are shown below.'
+    : claim.label === 'NOT ENOUGH INFO' ? 'Evidence was found, but none of it was strong enough to decide.'
+    : claim.label === 'CONFLICTING' ? 'Sources disagree: some passages support this claim and others contradict it.'
+    : null
+  return (
+    <article className="animate-fade-up overflow-hidden rounded-2xl border border-white bg-white/75 shadow-sm backdrop-blur transition hover:shadow-lg"
+      style={{ animationDelay: `${index * 80}ms` }}>
+      <div className="flex">
+        <span className={`w-1.5 shrink-0 ${s.dot}`} />
+        <div className="min-w-0 flex-1 p-4 sm:p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <p className="min-w-0 flex-1 font-medium leading-7">
+              <span className="mr-2 inline-grid h-6 w-6 place-items-center rounded-md bg-slate-100 text-xs font-bold text-mut">{index + 1}</span>
+              {claim.claim}
+            </p>
+            <LabelBadge label={claim.label} />
+          </div>
+          <div className="mt-2 space-y-1 text-xs text-mut">
+            {note ? <p>{note}</p> : (
+              <div className="flex max-w-xs items-center gap-2">
+                <span>Confidence</span>
+                <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100">
+                  <span className={`block h-full rounded-full ${s.dot}`} style={{ width: pct(claim.confidence) }} />
+                </span>
+                <b className="tabular-nums text-ink">{pct(claim.confidence)}</b>
+              </div>
+            )}
+            {claim.reason && <p>{claim.reason}</p>}
+            {claim.normalized_claim && claim.normalized_claim !== claim.claim && <p>Lookup query: {claim.normalized_claim}</p>}
+          </div>
+          <button onClick={() => setOpen(!open)} aria-expanded={open}
+            className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-slate-50 px-3 py-1.5 text-sm font-semibold text-slate-700 ring-1 ring-line transition hover:text-brand">
+            Evidence ({claim.evidence.length}) <Icon name="chevron" className={`h-4 w-4 transition ${open ? 'rotate-180' : ''}`} />
+          </button>
+          <div className={`grid transition-all duration-300 ${open ? 'mt-3 grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'}`}>
+            <div className="overflow-hidden">
+              {claim.evidence.length ? (
+                <div className="space-y-2.5">{claim.evidence.map((item, i) => <Evidence key={`${item.url}-${i}`} item={item} />)}</div>
+              ) : (
+                <p className="rounded-xl bg-slate-50 p-3 text-sm text-mut">
+                  {claim.evidence_status === 'none' ? 'No evidence could be retrieved (source error or no match).' : 'No supporting or contradicting evidence found.'}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </article>
+  )
+}
+
+const FILTERS = [
+  ['All', () => true],
+  ['Supported', c => c.label === 'SUPPORTS'],
+  ['Refuted', c => c.label === 'REFUTES'],
+  ['Undecided', c => !['SUPPORTS', 'REFUTES'].includes(c.label)],
+]
+
 export default function Result({ r }) {
+  const [filter, setFilter] = useState('All')
   const wordCount = (r.text || '').trim().split(/\s+/).filter(Boolean).length
   const risk = wordCount >= 60 ? (r.style_risk ?? r.probability) : null
   const hasStyleRisk = Number.isFinite(risk)
   const pin = hasStyleRisk ? Math.min(98, Math.max(2, risk * 100)) : 0
+  const claims = r.claims || []
+  const v = verdictStyle[r.overall_verdict] || verdictStyle['Not enough evidence']
+  const shown = claims.filter(FILTERS.find(([n]) => n === filter)[1])
+
   return (
-    <section className="mt-7 border-t-2 border-ink pt-5">
-      {r.overall_verdict ? (
+    <section className="mt-8 space-y-5">
+      {r.overall_verdict && (
         <>
-          <h2 className="font-serif text-3xl font-bold">{r.overall_verdict}</h2>
-          {verdictSummary(r) && <p className="mt-1 font-semibold">{verdictSummary(r)}</p>}
-          <p className="mt-1 text-sm text-mut">Evidence-based verdict across the extracted claims.</p>
-          <div className="mt-5 space-y-3">
-            {r.claims.map((claim, i) => (
-              <article key={`${claim.claim}-${i}`} className="rounded border border-line bg-white p-4">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <p className="min-w-0 flex-1 font-medium">{claim.claim}</p>
-                  <span className={`shrink-0 rounded px-2 py-1 text-xs font-bold ${labelTone(claim.label)}`}>
-                    {claim.label}
-                  </span>
-                </div>
-                {claim.evidence_status === 'none' ? (
-                  <p className="mt-1 text-xs text-mut">
-                    No evidence could be retrieved (source error or no match).
-                  </p>
-                ) : ['NOT ENOUGH INFO', 'UNCONFIRMED'].includes(claim.label) ? (
-                  <p className="mt-1 text-xs text-mut">
-                    {claim.label === 'UNCONFIRMED'
-                      ? 'No credible event reports found; retrieved passages are shown below.'
-                      : 'Evidence was found, but it was neutral.'}
-                  </p>
-                ) : claim.label === 'CONFLICTING' ? (
-                  <p className="mt-1 text-xs text-mut">
-                    Sources disagree: some passages support this claim and others contradict it.
-                  </p>
-                ) : (
-                  <p className="mt-1 text-xs text-mut">Confidence {pct(claim.confidence)}</p>
-                )}
-                {claim.reason && <p className="mt-1 text-xs text-mut">{claim.reason}</p>}
-                {claim.normalized_claim && claim.normalized_claim !== claim.claim && (
-                  <p className="mt-1 text-xs text-mut">Lookup query: {claim.normalized_claim}</p>
-                )}
-                <details className="mt-3" open={['NOT ENOUGH INFO', 'UNCONFIRMED'].includes(claim.label)}>
-                  <summary className="cursor-pointer text-sm font-semibold underline">
-                    Evidence ({claim.evidence.length})
-                  </summary>
-                  {claim.evidence.length ? (
-                    <div className="mt-2 space-y-2">
-                      {claim.evidence.map((item, evidenceIndex) => (
-                        <div key={`${item.url}-${evidenceIndex}`} className="rounded bg-paper p-3 text-sm">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div>
-                              <b>{item.source}</b>
-                              {item.source.startsWith('GDELT:') && (
-                                <span className="ml-1 text-mut">
-                                  via <a className="underline" href="https://www.gdeltproject.org/"
-                                    target="_blank" rel="noopener noreferrer">GDELT Project</a>
-                                </span>
-                              )}
-                            </div>
-                            <span className={`rounded px-2 py-0.5 text-xs font-semibold ${labelTone(item.stance)}`}>
-                              {item.stance}
-                            </span>
-                          </div>
-                          <p className="mt-1 whitespace-pre-wrap">{item.snippet}</p>
-                          <a className="mt-1 inline-block font-semibold underline" href={item.url}
-                            target="_blank" rel="noopener noreferrer">Open source</a>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="mt-2 text-sm text-mut">
-                      {claim.evidence_status === 'none'
-                        ? 'No evidence could be retrieved (source error or no match).'
-                        : 'No supporting or contradicting evidence found.'}
-                    </p>
-                  )}
-                </details>
-              </article>
-            ))}
+          <div className={`relative animate-fade-up overflow-hidden rounded-3xl bg-gradient-to-br ${v.cls} p-6 text-white shadow-xl sm:p-8`}>
+            <div className="absolute -top-12 -right-12 h-48 w-48 rounded-full bg-white/10" />
+            <div className="relative flex flex-wrap items-center gap-6">
+              <ClaimRing claims={claims} />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 text-sm font-semibold text-white/85"><Icon name={v.icon} className="h-4 w-4" /> Overall verdict</div>
+                <h2 className="mt-1 font-display text-3xl font-extrabold sm:text-4xl">{r.overall_verdict}</h2>
+                {verdictSummary(r) && <p className="mt-1 font-medium text-white/90">{verdictSummary(r)}</p>}
+                <p className="mt-2 text-sm text-white/75">Evidence-based verdict across the extracted claims.</p>
+              </div>
+            </div>
+          </div>
+
+          {claims.length > 1 && (
+            <div className="flex flex-wrap gap-2" role="tablist" aria-label="Filter claims">
+              {FILTERS.map(([name, fn]) => {
+                const n = claims.filter(fn).length
+                return (
+                  <button key={name} role="tab" aria-selected={filter === name} onClick={() => setFilter(name)}
+                    className={`rounded-full px-3.5 py-1.5 text-sm font-semibold transition ${filter === name ? 'bg-ink text-white shadow' : 'bg-white/80 text-slate-600 ring-1 ring-line hover:text-ink'}`}>
+                    {name} <span className={filter === name ? 'text-white/70' : 'text-mut'}>{n}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          <div className="space-y-3">
+            {shown.map((claim, i) => <ClaimCard key={`${claim.claim}-${filter}-${i}`} claim={claim} index={claims.indexOf(claim)} />)}
+            {shown.length === 0 && <p className="glass rounded-2xl p-6 text-center text-sm text-mut">No claims in this group.</p>}
           </div>
         </>
-      ) : null}
+      )}
 
       {hasStyleRisk && (
-        <details className="mt-4">
-          <summary className="cursor-pointer text-sm font-semibold underline">
+        <details className="glass rounded-2xl p-5">
+          <summary className="cursor-pointer text-sm font-semibold">
             Writing-style classifier details (experimental, not a factual verdict)
           </summary>
-          <p className="mb-4 mt-2 text-sm text-mut">
+          <p className="mt-3 mb-4 text-sm text-mut">
             <span className={`font-semibold ${tone(risk)}`}>{r.verdict}</span>
             {' '}— writing-style risk {pct(risk)}. Experimental, not a factual verdict.
           </p>
-          <div className="relative mb-1 mt-5 h-2.5 rounded-full"
-            style={{ background: 'linear-gradient(90deg,#1f7a4d,#e0b43a 50%,#b8322a)' }}>
+          <div className="relative mt-5 mb-1 h-2.5 rounded-full"
+            style={{ background: 'linear-gradient(90deg,#10b981,#fbbf24 50%,#f43f5e)' }}>
             <i className="absolute -top-1 h-5 w-1 -translate-x-0.5 rounded bg-ink" style={{ left: pin + '%' }} />
           </div>
           <div className="flex justify-between text-sm text-mut"><span>Low</span><span>Medium</span><span>High</span></div>
-          <div className="my-5 whitespace-pre-wrap break-words rounded border border-line bg-white p-5 font-serif text-lg leading-8">
+          <div className="my-5 rounded-2xl border border-line bg-white p-5 text-[15px] leading-8 break-words whitespace-pre-wrap">
             {(r.segments || []).map((s, i) => (
               <span key={i} title={s.s != null ? pct(s.s) + ' writing-style risk' : undefined}
                 className={s.s >= 0.7 ? 'border-b-2 border-bad' : ''}
@@ -123,18 +219,21 @@ export default function Result({ r }) {
           </div>
           {r.fact_checks?.length > 0 && (
             <div className="mt-5">
-              <h3 className="font-serif text-xl">Related published fact-checks</h3>
+              <h3 className="font-display text-lg font-bold">Related published fact-checks</h3>
               {r.fact_checks.map((c, i) => (
                 <div key={i} className="border-t border-line py-2.5"><b>{c.publisher}:</b> {c.rating}
                   <div className="text-sm text-mut">{c.claim}</div>
-                  <a className="font-semibold underline" href={c.url} target="_blank" rel="noopener noreferrer">Read the fact-check</a>
+                  <a className="font-semibold text-brand underline" href={c.url} target="_blank" rel="noopener noreferrer">Read the fact-check</a>
                 </div>
               ))}
             </div>
           )}
         </details>
       )}
-      <p className="mt-4 text-sm text-mut">This is an automated estimate, not proof. Verify important claims with trusted sources.</p>
+      <p className="flex items-center gap-2 text-sm text-mut">
+        <Icon name="alert" className="h-4 w-4 shrink-0" />
+        This is an automated estimate, not proof. Verify important claims with trusted sources.
+      </p>
     </section>
   )
 }
