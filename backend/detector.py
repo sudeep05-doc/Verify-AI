@@ -1294,6 +1294,7 @@ def _amount_checked_scores(scores, comparisons, any_agreement):
             "entailment": entailment, "neutral": 1 - entailment, "contradiction": 0.0,
             "_note": f"Same amount: the source gives \u201c{best.source_text}\u201d, "
                      f"the claim says \u201c{best.claim_text}\u201d.",
+            "_same_amount": best.source_text,
         }
     if not FEATURES["amount_check"] or not mismatches or any_agreement:
         return scores
@@ -1744,14 +1745,35 @@ def _source_name(source):
     return f"{name} ({detail})" if detail else source
 
 
-def _key_sentence(claim, item, amount_text=None):
-    """The one sentence of a passage that matters most for this claim."""
+def _key_sentence(claim, item, amount_text=None, stance=None):
+    """The one sentence of a passage that decided this claim, for the quote shown to users.
+
+    A figure the verdict rests on picks its sentence. Otherwise each sentence is scored with the
+    NLI model and the one that most strongly supports (or refutes) the claim is quoted, so a
+    passage judged as a whole never shows an unrelated sentence from it as the reason.
+    """
     sentences = _split_evidence_sentences(item["snippet"]) or [item["snippet"]]
     if amount_text:
         for sentence in sentences:
             if amount_text in sentence:
                 return sentence
-    return max(sentences, key=lambda sentence: _keyword_overlap_score(claim, sentence, item.get("_title", "")))
+
+    def overlap(sentence):
+        return _keyword_overlap_score(claim, sentence, item.get("_title", ""))
+
+    if len(sentences) > 1 and stance in ("SUPPORTS", "REFUTES"):
+        key = "entailment" if stance == "SUPPORTS" else "contradiction"
+        try:
+            scored = [
+                (_nli_scores(_same_number_style(sentence), _same_number_style(claim))[key], overlap(sentence), sentence)
+                for sentence in sentences
+            ]
+            best = max(scored, key=lambda row: (row[0], row[1]))
+            if best[0] >= BLOCKING_STANCE:
+                return best[2]
+        except Exception:  # the quote is cosmetic: never fail a check over it
+            logger.warning("Could not score quote sentences", exc_info=True)
+    return max(sentences, key=overlap)
 
 
 def _explain(claim, label, evidence, source_error, reason=None):
@@ -1773,7 +1795,7 @@ def _explain(claim, label, evidence, source_error, reason=None):
     scores = deciding["_scores"]
     source = _source_name(deciding["source"])
     amount = scores.get("_amount")
-    quote = _key_sentence(claim, deciding, amount[0] if amount else None)
+    quote = _key_sentence(claim, deciding, amount[0] if amount else scores.get("_same_amount"), label)
     if label == "SUPPORTS":
         why = f"{source} confirms this."
     elif amount:

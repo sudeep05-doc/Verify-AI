@@ -1160,3 +1160,18 @@ def test_same_exact_amount_supports():
     loose = [Comparison(agrees=True, factor=1.3, claim_text="5,000 metres", source_text="6480 m")]
     assert detector._amount_checked_scores({"entailment": 0.0, "neutral": 0.0, "contradiction": 0.99},
                                            loose, True)["contradiction"] == 0.99
+
+
+def test_quote_is_the_sentence_that_decided_the_claim(monkeypatch):
+    """A passage judged as a whole must not show an unrelated sentence from it as the reason."""
+    def fake_nli(premise, hypothesis):
+        entails = "8,848.86" in premise
+        return {"entailment": 0.95 if entails else 0.05, "neutral": 0.05 if entails else 0.9, "contradiction": 0.0 if entails else 0.05}
+
+    monkeypatch.setattr(detector, "_nli_scores", fake_nli)
+    item = {
+        "snippet": "A type of moss grows at 6480 m on Mount Everest. Its height was measured in 2020 as 8,848.86 m.",
+        "_title": "Mount Everest",
+    }
+    quote = detector._key_sentence("Mount Everest is 8,849 metres tall.", item, None, "SUPPORTS")
+    assert "8,848.86" in quote and "moss" not in quote
