@@ -1105,3 +1105,37 @@ def test_exact_subject_article_beats_bracketed_namesakes(monkeypatch):
     monkeypatch.setattr(detector, "_cached_wikipedia_search", lambda query: results.get(query, ()))
     pages = detector._wikipedia_pages("DNA has a double helix structure.", "DNA", "DNA double helix structure", "DNA")
     assert pages[0][0] == "DNA"
+
+
+def test_hedged_sentence_cannot_refute(monkeypatch):
+    def fake(premise, claim):
+        if "something of" in premise:
+            return {"entailment": 0.0, "neutral": 0.01, "contradiction": 0.99}
+        return {"entailment": 0.0, "neutral": 1.0, "contradiction": 0.0}
+    monkeypatch.setattr(detector, "_nli_scores", fake)
+    premise = "Rainfall varies widely across Scotland. The golden eagle is something of a national icon."
+    scores = detector._without_hedged_refutation(premise, "The unicorn is the national animal of Scotland.",
+                                                 fake(premise, ""))
+    assert scores["contradiction"] < detector.BLOCKING_STANCE
+
+
+def test_wikidata_measure_must_match_the_claim():
+    item = {"source": "Wikidata: Lake Baikal", "snippet":
+            "Lake Baikal is in the country Russia. The elevation of Lake Baikal is 456 metres."}
+    kept = detector._matching_measures("Lake Baikal is about 1,642 metres deep.", item)
+    assert "elevation" not in kept["snippet"] and "Russia" in kept["snippet"]
+    kept = detector._matching_measures("Lake Baikal lies 456 metres above sea level.", item)
+    assert "elevation" in kept["snippet"]
+
+
+def test_fact_check_about_a_stronger_claim_does_not_match():
+    claim = "Venus rotates in the opposite direction to most other planets."
+    assert not detector._fact_check_matches(claim, "No, Venus not only planet that rotates clockwise")
+
+
+def test_plural_subjects_find_singular_articles():
+    assert detector._title_matches_subject("Octopus", "Octopuses")
+    assert detector._title_matches_subject("Wombat", "Wombats")
+    assert detector._singular("Octopus") == "octopus"
+    assert detector._wikipedia_subject("Octopuses have three hearts.", "") == "Octopus"
+    assert detector._title_shares_entity("Unicorn", {"scotland"}, "The unicorn is the national animal of Scotland.")

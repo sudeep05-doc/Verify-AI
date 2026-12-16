@@ -522,10 +522,9 @@ def _cached_wikipedia_search(name):
     local = wikilocal.get()
     if local:
         results = local.search(name[:120], limit=3)
-        # The copy lacks some big articles (India, Jupiter, DNA ...): a short, name-like query
-        # without an article of that exact title is looked up online instead.
-        missing_subject = len(name.split()) <= 4 and not local.has_title(name)
-        if not WIKIPEDIA_ONLINE or (results and not missing_subject):
+        # The full official dump has every article: online search is only a fallback for a
+        # query the copy finds nothing for (it is slower and rate-limited).
+        if not WIKIPEDIA_ONLINE or results:
             return results
     if not WIKIPEDIA_ONLINE:
         return ()
@@ -818,9 +817,19 @@ def _search_result_parts(result):
     return title, url, page_id
 
 
+def _singular(text):
+    text = text.strip().casefold()
+    if text.endswith(("us", "is", "ss", "ous")):   # octopus, analysis, glass, famous
+        return text
+    for plural, single in (("uses", "us"), ("ies", "y"), ("ses", "s"), ("es", "e"), ("s", "")):
+        if text.endswith(plural) and len(text) - len(plural) >= 3 and not text.endswith("ss"):
+            return text[: -len(plural)] + single
+    return text
+
+
 def _title_matches_subject(title, subject):
     base = re.sub(r"\s*\([^)]*\)$", "", title).strip().casefold()
-    return bool(subject) and base == subject.strip().casefold()
+    return bool(subject) and _singular(base) == _singular(subject)
 
 
 def _claim_entity_terms(claim):
@@ -831,10 +840,16 @@ def _claim_entity_terms(claim):
     }
 
 
-def _title_shares_entity(title, entity_terms):
+def _title_shares_entity(title, entity_terms, claim=""):
     if not entity_terms:
         return True  # nothing to filter on
-    return bool({term.casefold() for term in _query_terms(title)} & entity_terms)
+    title_terms = {_singular(term) for term in _query_terms(re.sub(r"\s*\([^)]*\)$", "", title))}
+    if title_terms & {_singular(term) for term in entity_terms}:
+        return True
+    # An article named after a thing the claim mentions ("Unicorn", "National animal"),
+    # even when the claim writes it in lower case.
+    claim_terms = {_singular(term) for term in _query_terms(claim)}
+    return bool(title_terms) and title_terms <= claim_terms
 
 
 LEAD_SENTENCES = 3  # a page's opening sentences describe its subject ("It is ...")
@@ -910,7 +925,7 @@ def _wikipedia_pages(claim, subject, *queries):
                     pages.insert(0, subject_page)
                 subject_page = (title, url, page_id)
                 seen.add(page_id)
-            elif _title_shares_entity(title, entity_terms):
+            elif _title_shares_entity(title, entity_terms, claim):
                 pages.append((title, url, page_id))
                 seen.add(page_id)
     # Only the subject page plus the best other results are fetched (rate limits).
@@ -958,11 +973,16 @@ def _mentions_topic(claim, topic):
     )
 
 
+_LEADING_NOUN = re.compile(r"^\s*(?:(?:the|a|an)\s+)?([A-Za-z][a-z]{3,})\s+(?:is|are|was|were|has|have|had|can|lay|eat|live)\b", re.I)
+
+
 def _wikipedia_subject(claim, topic):
     # Prefer the paragraph's topic when the claim is about it.
     if _mentions_topic(claim, topic):
         return topic
-    return _build_entity_only_query(claim)
+    # "Octopuses have three hearts": a common noun opening the sentence is the subject.
+    return _build_entity_only_query(claim) or (
+        _singular(match.group(1)).capitalize() if (match := _LEADING_NOUN.match(claim)) else "")
 
 
 @lru_cache(maxsize=256)
@@ -970,7 +990,10 @@ def _cached_wikipedia_for_topic(claim, topic):
     query = _build_retrieval_query(claim)
     subject = _wikipedia_subject(claim, topic)
     # The subject search (e.g. "DNA") guarantees the page titled after the subject is included.
-    pages = _wikipedia_pages(claim, subject, query, subject)
+    # "Octopuses" is searched as "Octopus" too: articles are named in the singular.
+    single = _singular(subject).capitalize() if subject and " " not in subject.strip() else ""
+    single = single if single and single.casefold() != subject.strip().casefold() else ""
+    pages = _wikipedia_pages(claim, subject, query, subject, single)
     return _wikipedia_passages(claim, pages)
 
 
@@ -1344,6 +1367,25 @@ def _public_evidence(evidence):
     ]
 
 
+_HEDGE = re.compile(
+    r"\b(something of a|sort of|kind of|is (?:often|sometimes|widely )?(?:considered|regarded|seen|described)"
+    r"|unofficial(?:ly)?|is thought|is believed|may be|might be|arguably|in some (?:sense|ways))\b", re.I)
+
+
+def _without_hedged_refutation(premise, claim, scores):
+    """A hedged sentence ("The golden eagle is something of a national icon") cannot disprove a
+    claim ("The unicorn is the national animal of Scotland"): if the contradiction only comes
+    from hedged sentences, score the premise without them."""
+    if scores["contradiction"] < BLOCKING_STANCE or not _HEDGE.search(premise):
+        return scores
+    plain = " ".join(s for s in re.split(r"(?<=[.!?])\s+", premise) if not _HEDGE.search(s))
+    if not plain.strip():
+        return {**scores, "contradiction": min(scores["contradiction"], BLOCKING_STANCE - 0.01),
+                "neutral": max(scores["neutral"], 1 - scores["entailment"] - (BLOCKING_STANCE - 0.01))}
+    rescored = _nli_scores(plain, claim)
+    return rescored if rescored["contradiction"] < scores["contradiction"] else scores
+
+
 def _score_passages(claim, retrieved):
     """NLI scores (with the direction and amount checks) for each retrieved passage."""
     comparisons = [_amount_comparisons(claim, item) for item in retrieved]
@@ -1352,6 +1394,7 @@ def _score_passages(claim, retrieved):
     for item, compared in zip(retrieved, comparisons):
         # The premise is exactly the snippet shown in the UI.
         scores = _nli_scores(item["snippet"], claim)
+        scores = _without_hedged_refutation(item["snippet"], claim, scores)
         scores = _direction_checked_scores(item["snippet"], claim, scores)
         scores = _amount_checked_scores(scores, compared, any_agreement)
         note = (
@@ -1408,10 +1451,37 @@ def _with_web_evidence(claim, evidence):
             claim, claim, subjects, _best_page_passage, _EXCLUDE_SITE.get()
         )
         extra = [item for item in _without_own_site(extra) if _headline_overlap(claim, item) is not False]
+        extra = [item for item in (_matching_measures(claim, item) for item in extra) if item]
     except Exception:  # noqa: BLE001 - the web step is optional
         logger.exception("Web evidence failed")
         return evidence, True
     return evidence + [_limit_headline_refutation(claim, item) for item in _score_passages(claim, extra)], failed
+
+
+# Wikidata measures and the words a claim uses for each: "1,642 metres deep" is a depth,
+# so "The elevation of Lake Baikal is 456 metres" must not be compared with it.
+_MEASURE_WORDS = {
+    "population": r"population|people|inhabitants|residents|populous|lives?\b|living",
+    "elevation": r"elevation|altitude|above sea level",
+    "height": r"height|tall|high\b|higher|highest",
+    "area": r"\barea|square|sq\b|km2|km²|acres|hectares|largest|smallest|big",
+}
+_MEASURE_SENTENCE = re.compile(r"^The (population|elevation|height|area) of\b")
+
+
+def _matching_measures(claim, item):
+    """Drop Wikidata measures the claim is not about; None if nothing is left."""
+    if not item.get("source", "").startswith("Wikidata:"):
+        return item
+    kept = []
+    for sentence in re.split(r"(?<=\.)\s+", item.get("snippet", "")):
+        measure = _MEASURE_SENTENCE.match(sentence)
+        if measure and not re.search(_MEASURE_WORDS[measure.group(1)], claim, re.I):
+            continue
+        kept.append(sentence)
+    if not kept:
+        return None
+    return {**item, "snippet": " ".join(kept)}
 
 
 HEADLINE_RELEVANT = 0.34   # share of the claim's key words a news headline must mention
@@ -2116,6 +2186,9 @@ def _without_site_suffix(title):
     return re.sub(r"\s+[|\-\u2013\u2014]\s+[^|\-\u2013\u2014]{2,30}$", "", title).strip()
 
 
+_QUALIFIERS = r"\b(only|first|last|every|all|always|never|ever|entire|whole|completely)\b"
+
+
 def _fact_check_matches(story, title, names_from=""):
     """Is this fact-check about the story's own claim (not another claim about the same person)?
 
@@ -2131,6 +2204,11 @@ def _fact_check_matches(story, title, names_from=""):
     shared = theirs & ours
     # Names come from the story's own sentence: fact-check headlines are usually in Title Case.
     names = {_stem(name) for name in _key_names(names_from or story)}
+    # "No, Venus not ONLY planet that rotates clockwise" checks a different claim from
+    # "Venus rotates in the opposite direction to most other planets".
+    qualifiers = lambda text: set(re.findall(_QUALIFIERS, text.casefold()))
+    if qualifiers(title) - qualifiers(story):
+        return False
     return len(shared) >= 3 and len(shared) / len(theirs) >= FACT_CHECK_MATCH and bool(shared - names)
 
 
