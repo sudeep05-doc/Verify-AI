@@ -277,6 +277,11 @@ def _apply_fact_checks(result, fact_checks, reporting):
         return
     false = [item for item in fact_checks if item["verdict"] == "false"]
     true = [item for item in fact_checks if item["verdict"] == "true"]
+    labels = [claim.get("label") for claim in result.get("claims", [])]
+    if false and labels and all(label == "SUPPORTS" for label in labels):
+        # Our own sources confirm every statement: the debunk is probably about a similar but
+        # different claim. It stays listed under "Fact-checkers on this claim".
+        return
     if false and reporting >= 2:
         result["overall_verdict"] = "Mixed"
         plain.update(tone="mixed", answer="Disputed",
@@ -353,8 +358,14 @@ def _link_answer(result, page, headline, cross):
         return
     reporting = cross.get("reporting", [])
     refuted = sum(1 for claim in result.get("claims", []) if claim.get("label") == "REFUTES")
+    # One other outlet is enough when the article itself is from a trusted outlet, its headline
+    # matches its text and nothing in it is contradicted (two trusted outlets in all).
+    one_is_enough = (
+        len(reporting) == 1 and detector.websearch.is_trusted(page.domain) and headline.get("result") == "matches"
+        and refuted == 0 and not cross.get("disputing")
+    )
     if (
-        len(reporting) >= 2
+        (len(reporting) >= 2 or one_is_enough)
         and headline.get("result") != "contradicts"
         and len(reporting) > len(cross.get("disputing", []))
         and (result["overall_verdict"] == "Not enough evidence" or refuted <= 1)
@@ -371,8 +382,9 @@ def _link_answer(result, page, headline, cross):
         if figures:
             note += f" {_outlet_names(figures)} report{'s' if len(figures) == 1 else ''} different figures."
         plain.update(tone="real", answer="Likely REAL",
-                     summary=f"{len(reporting)} other trusted news outlets report the same story "
-                             f"({_outlet_names(reporting)}).{note}")
+                     summary=(f"{len(reporting)} other trusted news outlets report the same story "
+                              if len(reporting) > 1 else "Another trusted news outlet reports the same story ")
+                             + f"({_outlet_names(reporting)}).{note}")
     elif result["overall_verdict"] == "Not enough evidence" and cross.get("searched") and not reporting:
         plain["summary"] = "No other trusted news outlet has reported this story yet, so we can't confirm it."
 
