@@ -578,12 +578,14 @@ def normalize_claim(claim):
             continue
         if not matches:
             continue
-        title = matches[0][0]
-        identifying_word = mention.split()[-1].casefold()
-        if identifying_word in {word.casefold() for word in title.split()}:
-            normalized = re.sub(
-                re.escape(mention), title, normalized, count=1, flags=re.I
-            )
+        # Only a fuller form of the same name: "Modi" -> "Narendra Modi". Never a different
+        # thing that contains it ("The Eiffel Tower" -> "The Eiffel Tower and Other Mythologies").
+        title = re.sub(r"\s*\([^)]*\)$", "", matches[0][0]).strip()
+        core = re.sub(r"^the\s+", "", mention.strip(), flags=re.I)
+        last = core.split()[-1].casefold() if core.split() else ""
+        if (last and title.casefold().split()[-1:] == [last] and title.casefold() != core.casefold()
+                and len(title.split()) <= len(core.split()) + 2):
+            normalized = re.sub(re.escape(core), title, normalized, count=1, flags=re.I)
 
     return _fix_simple_grammar(re.sub(r"\s+", " ", normalized).strip())
 
@@ -918,8 +920,12 @@ def _wikipedia_pages(claim, subject, *queries):
                 continue
             # "DNA" beats "DNA (Ghali album)": a bracketed title only stands in for the
             # subject page until the exact one turns up, and never replaces it.
-            exact = bool(subject) and title.strip().casefold() == subject.strip().casefold()
-            if _title_matches_subject(title, subject) and (
+            exact = bool(subject) and (
+                title.strip().casefold() == subject.strip().casefold()
+                # "Paro, Bhutan" for "Paro" when the claim names Bhutan
+                or (title.casefold().startswith(subject.strip().casefold() + ", ")
+                    and {t.casefold() for t in _query_terms(title.split(",", 1)[1])} <= entity_terms))
+            if (_title_matches_subject(title, subject) or exact) and (
                     subject_page is None or (exact and subject_page[0].casefold() != title.casefold())):
                 if subject_page is not None:
                     pages.insert(0, subject_page)
@@ -993,7 +999,10 @@ def _cached_wikipedia_for_topic(claim, topic):
     # "Octopuses" is searched as "Octopus" too: articles are named in the singular.
     single = _singular(subject).capitalize() if subject and " " not in subject.strip() else ""
     single = single if single and single.casefold() != subject.strip().casefold() else ""
-    pages = _wikipedia_pages(claim, subject, query, subject, single)
+    # "Paro is the capital of Bhutan": the town's article is titled "Paro, Bhutan".
+    places = [f"{subject}, {_clean_entity(other)}" for other in _entity_mentions(claim)
+              if subject and _clean_entity(other).casefold() != subject.casefold()][:2]
+    pages = _wikipedia_pages(claim, subject, *places, query, subject, single)
     return _wikipedia_passages(claim, pages)
 
 
@@ -1263,6 +1272,9 @@ def _amount_comparisons(claim, item):
     ]
 
 
+SAME_AMOUNT_FACTOR = 1.03   # within 3%: the same figure, rounded ("8,849" for 8,848.86)
+
+
 def _amount_checked_scores(scores, comparisons, any_agreement):
     """Count a passage as contradicting when its amounts are 10x or more off the claim's.
 
@@ -1270,6 +1282,19 @@ def _amount_checked_scores(scores, comparisons, any_agreement):
     simply be about a different measurement than the mismatching sentence.
     """
     mismatches = [item for item in comparisons if not item.agrees]
+    exact = re.compile(r"^\d[\d,.]*\s*[A-Za-z²³ ]+$")   # "8,849 metres", not "a few cm" or "10–15 m"
+    agreements = [item for item in comparisons if item.agrees and item.factor <= SAME_AMOUNT_FACTOR
+                  and exact.match(item.claim_text) and exact.match(item.source_text)]
+    if FEATURES["amount_check"] and agreements and not mismatches and scores["entailment"] < STRONG_STANCE:
+        # The source gives the same amount for the same measure ("the 8848 m height" for
+        # "8,849 metres tall"): the model reads small rounding differences as a contradiction.
+        best = min(agreements, key=lambda item: item.factor)
+        entailment = max(scores["entailment"], 0.8)
+        return {
+            "entailment": entailment, "neutral": 1 - entailment, "contradiction": 0.0,
+            "_note": f"Same amount: the source gives \u201c{best.source_text}\u201d, "
+                     f"the claim says \u201c{best.claim_text}\u201d.",
+        }
     if not FEATURES["amount_check"] or not mismatches or any_agreement:
         return scores
     worst = max(mismatches, key=lambda item: item.factor)
@@ -1367,6 +1392,25 @@ def _public_evidence(evidence):
     ]
 
 
+_UNIT_NAMES = {"km2": "square kilometres", "km²": "square kilometres", "sq km": "square kilometres",
+               "km3": "cubic kilometres", "km": "kilometres", "m": "metres", "cm": "centimetres",
+               "mm": "millimetres", "ft": "feet", "mi": "miles", "kg": "kilograms"}
+_NUMBER_UNIT = re.compile(r"(?<![\w.,])(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(?:\s*(km2|km²|sq km|km3|km|m|cm|mm|ft|mi|kg)\b(?![\w/]))?")
+
+
+def _same_number_style(text):
+    """Write numbers and units one way for the model: "1642 m" and "1,642 metres" are the
+    same amount, but the model reads different spellings as different amounts."""
+    def fix(match):
+        whole, fraction, unit = match.group(1), match.group(2) or "", match.group(3)
+        digits = whole.replace(",", "")
+        # Years and short numbers stay as written ("in 1889", "two of 30").
+        if len(digits) >= 4 and not (unit is None and 1000 <= int(digits) <= 2100 and not fraction):
+            whole = f"{int(digits):,}"
+        return whole + fraction + (f" {_UNIT_NAMES[unit]}" if unit else "")
+    return _NUMBER_UNIT.sub(fix, text)
+
+
 _HEDGE = re.compile(
     r"\b(something of a|sort of|kind of|is (?:often|sometimes|widely )?(?:considered|regarded|seen|described)"
     r"|unofficial(?:ly)?|is thought|is believed|may be|might be|arguably|in some (?:sense|ways))\b", re.I)
@@ -1393,7 +1437,7 @@ def _score_passages(claim, retrieved):
     evidence = []
     for item, compared in zip(retrieved, comparisons):
         # The premise is exactly the snippet shown in the UI.
-        scores = _nli_scores(item["snippet"], claim)
+        scores = _nli_scores(_same_number_style(item["snippet"]), _same_number_style(claim))
         scores = _without_hedged_refutation(item["snippet"], claim, scores)
         scores = _direction_checked_scores(item["snippet"], claim, scores)
         scores = _amount_checked_scores(scores, compared, any_agreement)

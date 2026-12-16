@@ -44,7 +44,7 @@ _TIME = {
     "centurie": 100.0, "millennium": 1000.0, "millennia": 1000.0,
 }
 
-_NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|" + "|".join(
+_NUM = r"(?<![\d,.])(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|" + "|".join(
     word for word in _NUMBER_WORDS if word not in {"a", "an"}
 ) + ")"
 _AMOUNT = (
@@ -68,7 +68,7 @@ _RATE_SUFFIX = (
     r"|\s+per\s+annum\b|\s+annually\b|\s+yearly\b)"
 )
 _QUANTITY = re.compile(
-    r"\b" + _AMOUNT + r"[\s-]*(?:" + _LENGTH_UNIT + r"(?![A-Za-z])" + _RATE_SUFFIX + r"?"
+    r"\b" + _AMOUNT + r"[\s-]*(?:" + _LENGTH_UNIT + r"(?![A-Za-z0-9²³])" + _RATE_SUFFIX + r"?"
     r"|" + _TIME_UNIT + r"(?![A-Za-z]))",
     re.I,
 )
@@ -173,12 +173,27 @@ def find_quantities(text):
     return found
 
 
+# Unit words: the amount's kind already says it is a length or a time, and sources
+# abbreviate them ("1642 m" for "1,642 metres").
+_UNIT_STEMS = {"metre", "meter", "kilom", "centi", "milli", "miles", "feet", "inche", "years", "month",
+               "weeks", "hours", "minut", "secon", "annum"}
+
+
+# Words for the same measure: "8,849 metres tall" and "the 8848 m height" are both a height.
+_MEASURE_SYNONYMS = {
+    "tall": "heigh", "talle": "heigh", "high": "heigh", "highe": "heigh", "heigh": "heigh", "elevat": "heigh",
+    "deep": "deep", "deepe": "deep", "depth": "deep",
+    "long": "lengt", "longe": "lengt", "lengt": "lengt",
+    "wide": "width", "wider": "width", "wides": "width", "width": "width", "broad": "width",
+}
+
+
 def _stems(text, excluded=()):
     words = {
         word for word in re.findall(r"[a-z]{4,}", text.casefold())
         if word not in _GENERIC
     }
-    stems = {word[:5] for word in words}
+    stems = {_MEASURE_SYNONYMS.get(word[:5], word[:5]) for word in words}
     return {stem for stem in stems if not any(_same_stem(stem, other) for other in excluded)}
 
 
@@ -221,8 +236,10 @@ def compare(claim, sentence, title=""):
     sentence_stems = _stems(sentence, title_stems)
     comparisons = []
     for claimed in claim_quantities:
-        clause_stems = _stems(_clause(claim, claimed), title_stems)
-        if _shared(clause_stems, sentence_stems) < _MIN_SHARED[claimed.kind]:
+        clause_stems = _stems(_clause(claim, claimed), title_stems) - _UNIT_STEMS
+        # A short claim ("Lake Baikal is about 1,642 metres deep") may have one describing word.
+        needed = min(_MIN_SHARED[claimed.kind], max(len(clause_stems), 1))
+        if _shared(clause_stems, sentence_stems - _UNIT_STEMS) < needed:
             continue
         for stated in source_quantities:
             if stated.kind != claimed.kind:

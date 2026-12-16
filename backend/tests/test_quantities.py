@@ -173,3 +173,16 @@ def test_plain_answer_for_the_whole_text(labels, answer, breakdown):
     plain = detector._plain_answer(claims, detector._overall_verdict(claims))
     assert plain["answer"] == answer
     assert plain["breakdown"] == breakdown
+
+
+def test_thousands_with_decimals_and_areas():
+    found = q.find_quantities("measured as 8,848.86 m in 2020")
+    assert [(q.kind, q.low) for q in found] == [("length", 8848.86)]
+    assert q.find_quantities("an area of 31,722 km2") == []
+
+
+def test_measure_synonyms_and_unit_words():
+    sentence = "The 8848 m height given was officially recognised by Nepal and China."
+    assert q.compare("Mount Everest is 8,849 metres tall.", sentence, "Mount Everest")
+    assert q.compare("Lake Baikal is about 1,642 metres deep.",
+                              "Lake Baikal is the deepest lake in the world at 1642 m.", "Lake Baikal")
