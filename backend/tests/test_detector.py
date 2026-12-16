@@ -1139,3 +1139,24 @@ def test_plural_subjects_find_singular_articles():
     assert detector._singular("Octopus") == "octopus"
     assert detector._wikipedia_subject("Octopuses have three hearts.", "") == "Octopus"
     assert detector._title_shares_entity("Unicorn", {"scotland"}, "The unicorn is the national animal of Scotland.")
+
+
+def test_numbers_are_written_one_way_for_the_model():
+    assert detector._same_number_style("a maximum depth of 1642 m") == "a maximum depth of 1,642 metres"
+    assert detector._same_number_style("built in 1889, it is 330 m tall") == "built in 1889, it is 330 metres tall"
+
+
+def test_name_expansion_never_swaps_in_a_different_thing(monkeypatch):
+    monkeypatch.setattr(detector, "_cached_wikipedia_search", lambda name: (
+        ("The Eiffel Tower and Other Mythologies", "u", "1"),))
+    assert detector.normalize_claim("The Eiffel Tower is 330 metres tall.") == "The Eiffel Tower is 330 metres tall."
+
+
+def test_same_exact_amount_supports():
+    from quantities import Comparison
+    same = [Comparison(agrees=True, factor=1.0001, claim_text="8,849 metres", source_text="8,848.86 m")]
+    scores = detector._amount_checked_scores({"entailment": 0.03, "neutral": 0.13, "contradiction": 0.84}, same, True)
+    assert scores["entailment"] >= detector.STRONG_STANCE and scores["contradiction"] == 0
+    loose = [Comparison(agrees=True, factor=1.3, claim_text="5,000 metres", source_text="6480 m")]
+    assert detector._amount_checked_scores({"entailment": 0.0, "neutral": 0.0, "contradiction": 0.99},
+                                           loose, True)["contradiction"] == 0.99
