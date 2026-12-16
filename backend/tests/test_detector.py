@@ -1068,3 +1068,40 @@ def test_month_names_are_not_looked_up_as_names(monkeypatch):
     assert detector.normalize_claim("Albert Einstein was born on 14 March 1879.") == (
         "Albert Einstein was born on 14 March 1879."
     )
+
+
+def test_opening_sentence_names_its_subject():
+    sentence = "It is the world's seventh-largest country by area and its most populous."
+    assert detector._resolve_lead_pronouns(sentence, "India") == (
+        "India is the world's seventh-largest country by area and the world's most populous."
+    )
+    assert detector._resolve_lead_pronouns("It was built in 1889.", "Eiffel Tower (Paris)") == (
+        "Eiffel Tower was built in 1889."
+    )
+
+
+def test_title_alone_does_not_pick_sentences_deep_in_an_article():
+    extract = (
+        "The Eiffel Tower is a lattice tower on the Champ de Mars in Paris, France. "
+        "It is named after the engineer Gustave Eiffel. "
+        "It opened to visitors in 1889 after two years of work. "
+        "Hackett was arrested by the police. "
+        "The imposition of copyright has been controversial."
+    )
+    _, premise = detector._best_page_passage("The Eiffel Tower is located in Berlin.", "Eiffel Tower", extract)
+    assert premise.startswith("The Eiffel Tower is a lattice tower on the Champ de Mars")
+    assert "Hackett" not in premise and "copyright" not in premise
+
+
+def test_exact_subject_article_beats_bracketed_namesakes(monkeypatch):
+    results = {
+        "DNA double helix structure": (),
+        "DNA": (
+            ("DNA", "https://en.wikipedia.org/wiki/DNA", "7955"),
+            ("DNA on DNA", "https://en.wikipedia.org/wiki/DNA_on_DNA", "1"),
+            ("DNA (Ghali album)", "https://en.wikipedia.org/wiki/DNA_(Ghali_album)", "2"),
+        ),
+    }
+    monkeypatch.setattr(detector, "_cached_wikipedia_search", lambda query: results.get(query, ()))
+    pages = detector._wikipedia_pages("DNA has a double helix structure.", "DNA", "DNA double helix structure", "DNA")
+    assert pages[0][0] == "DNA"

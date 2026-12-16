@@ -1,5 +1,6 @@
 """Verify AI API: accounts, text and news-link verification, history, stats."""
-import hashlib, logging, os, re, secrets, threading, time
+import contextvars, hashlib, logging, os, re, secrets, threading, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import envfile  # noqa: F401 - loads backend/.env before the settings below are read
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -180,18 +181,27 @@ def analyze_link(url: str):
     title = page.title.strip()
     if title and title[-1] not in ".!?":
         title += "."
-    # The article's own website never counts as evidence for it.
-    result = detector.analyze(f"{title}\n\n{page.text}" if title else page.text, exclude_site=page.domain)
-    headline = detector.headline_check(page.title, page.text)
     is_satire = any(signal["kind"] == "satire" for signal in page.signals)
+    is_fact_check_page = any(signal["kind"] == "fact_checker" for signal in page.signals)
     lead = detector._segments(page.text)[0] if page.text else ""
-    cross = {"searched": False, "reporting": [], "disputing": []} if is_satire else (
-        detector.cross_check(page.title, page.domain, lead)
-    )
+    # The four checks don't depend on each other, so they run at the same time: the
+    # slowest one sets the waiting time instead of all four added up.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        def start(function, *args, **kwargs):
+            return pool.submit(contextvars.copy_context().run, function, *args, **kwargs)
+
+        # The article's own website never counts as evidence for it.
+        statements = start(detector.analyze, f"{title}\n\n{page.text}" if title else page.text,
+                           exclude_site=page.domain)
+        headline_job = start(detector.headline_check, page.title, page.text)
+        cross_job = None if is_satire else start(detector.cross_check, page.title, page.domain, lead)
+        checks_job = (None if is_satire or is_fact_check_page
+                      else start(detector.fact_checker_lookup, page.title, lead, page.domain))
+        result, headline = statements.result(), headline_job.result()
+        cross = cross_job.result() if cross_job else {"searched": False, "reporting": [], "disputing": []}
+        fact_checks = checks_job.result() if checks_job else []
     if not is_satire:
         _add_headline_support(result, cross, page)
-    is_fact_check_page = any(signal["kind"] == "fact_checker" for signal in page.signals)
-    fact_checks = [] if is_satire or is_fact_check_page else detector.fact_checker_lookup(page.title, lead, page.domain)
     result["fact_checks"] = fact_checks
     source = page.to_dict()
     source["headline"] = headline

@@ -153,8 +153,11 @@ def _wikidata(params):
         try:
             return _get(WIKIDATA_API, params={**params, "format": "json"}).json()
         except httpx.HTTPStatusError as error:
-            if error.response.status_code == 429:
+            if error.response.status_code in (403, 429) or error.response.status_code >= 500:
                 _wikidata_down_until = time.time() + WIKIDATA_COOLDOWN
+            raise
+        except httpx.TimeoutException:
+            _wikidata_down_until = time.time() + WIKIDATA_COOLDOWN
             raise
 
 
@@ -332,8 +335,12 @@ def fact_check_headlines(query, limit=8, exclude=""):
     """Fact-checkers' articles about the query: their headlines usually state the claim and verdict."""
     sites = " OR ".join(f"site:{site}" for site in FACT_CHECK_SITES[:12])
     found, seen = [], set()
-    for search in (f"{query[:150]} ({sites})", f"{query[:150]} fact check"):
-        for title, link, domain, name, published in _google_news(search, _time_bucket()):
+    searches = (f"{query[:150]} ({sites})", f"{query[:150]} fact check")
+    bucket = _time_bucket()
+    with ThreadPoolExecutor(max_workers=len(searches)) as pool:   # both searches at once
+        results = list(pool.map(lambda search: _google_news(search, bucket), searches))
+    for result in results:
+        for title, link, domain, name, published in result:
             if not title or link in seen or same_site(domain, exclude) or not _is_fact_check(domain, title):
                 continue
             seen.add(link)

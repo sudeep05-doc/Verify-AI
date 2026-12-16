@@ -387,3 +387,53 @@ def test_outlets_that_only_differ_on_figures_still_report_the_story(monkeypatch)
                                   "indianexpress.com")
     assert result["disputing"] == []
     assert [(o["name"], o.get("figures_differ")) for o in result["reporting"]] == [("Deccan Herald", True)]
+
+
+def test_unreachable_gdelt_is_skipped_for_longer_each_time(monkeypatch):
+    calls = []
+
+    def down(query):
+        calls.append(query)
+        raise httpx.ConnectTimeout("no route")
+
+    monkeypatch.setattr(detector, "_cached_gdelt_news", down)
+    monkeypatch.setattr(detector, "_gdelt_down_until", 0.0)
+    monkeypatch.setattr(detector, "_gdelt_failures", 0)
+    assert detector._gdelt_news("a") is None
+    first_pause = detector._gdelt_down_until - detector.time.monotonic()
+    assert detector._gdelt_news("b") is None and calls == ["a"]   # skipped during the pause
+    monkeypatch.setattr(detector, "_gdelt_down_until", 0.0)        # pause over, fails again
+    assert detector._gdelt_news("c") is None
+    assert detector._gdelt_down_until - detector.time.monotonic() > first_pause * 1.5
+
+
+def test_news_link_statements_skip_wikidata(monkeypatch):
+    seen = {}
+
+    def fake_evidence(claim, query, subjects, best_passage, exclude=""):
+        seen["subjects"] = subjects
+        return [], False
+
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(websearch, "evidence", fake_evidence)
+    token = detector._NEWS_MODE.set(True)
+    try:
+        detector._with_web_evidence("India and the United States signed a trade deal.", [])
+    finally:
+        detector._NEWS_MODE.reset(token)
+    assert seen["subjects"] == []
+
+
+def test_encyclopedia_cannot_refute_a_news_event():
+    claim = "Jammu and Kashmir Lieutenant Governor Manoj Sinha on Tuesday nominated five members to the Assembly."
+    item = {"source": "Wikipedia: Manoj Sinha", "url": "w",
+            "snippet": "Manoj Sinha was elected to the Lok Sabha from Ghazipur; he became Lieutenant Governor of Jammu and Kashmir.",
+            "_scores": {"entailment": 0.0, "neutral": 0.27, "contradiction": 0.73}}
+    token = detector._NEWS_MODE.set(True)
+    try:
+        [gated] = detector._story_gate(claim, [item])
+    finally:
+        detector._NEWS_MODE.reset(token)
+    assert gated["_scores"]["contradiction"] < detector.BLOCKING_STANCE and gated["stance"] != "REFUTES"
+    # pasted text (not a news link) keeps Wikipedia's power to refute
+    assert detector._story_gate(claim, [item])[0]["_scores"]["contradiction"] == 0.73

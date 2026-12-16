@@ -41,7 +41,7 @@ _TIME_SENSITIVE = re.compile(
 MAX_CLAIMS = 5
 SOURCE_TIMEOUT = 5
 # GDELT is often slow or unreachable; fail fast and stop asking for a while.
-GDELT_TIMEOUT = float(os.getenv("GDELT_TIMEOUT", "3"))
+GDELT_TIMEOUT = float(os.getenv("GDELT_TIMEOUT", "2"))
 GDELT_COOLDOWN = 300
 # Parallel claim checks; Wikipedia requests are capped separately to avoid HTTP 429.
 CLAIM_WORKERS = 4
@@ -837,21 +837,44 @@ def _title_shares_entity(title, entity_terms):
     return bool({term.casefold() for term in _query_terms(title)} & entity_terms)
 
 
+LEAD_SENTENCES = 3  # a page's opening sentences describe its subject ("It is ...")
+
+
+def _resolve_lead_pronouns(sentence, title):
+    """Name the subject in an opening sentence, so the model is not misled by "it".
+
+    "It is the world's seventh-largest country by area and its most populous."
+    -> "India is the world's seventh-largest country by area and the world's most populous."
+    """
+    subject = re.sub(r"\s*\([^)]*\)$", "", title).strip()
+    if subject:
+        sentence = re.sub(r"^It(?=\s+(?:is|was|has|had|lies|became|remains)\b)", subject, sentence)
+    if "the world's" in sentence:
+        sentence = re.sub(r"\band its (?=(?:most|largest|second|third|fourth|fifth|\w+est)\b)",
+                          "and the world's ", sentence)
+    return sentence
+
+
 def _best_page_passage(claim, title, extract):
-    """Return (score, premise) built from the page's 1-3 best-matching whole sentences."""
+    """Return (score, premise) built from the page's 1-3 best-matching whole sentences.
+
+    A sentence must share words with the claim itself; the page title only counts
+    for the opening sentences, which are about the page's subject. (Whole articles
+    are long: crediting the title everywhere let short unrelated sentences win.)
+    """
     has_amounts = FEATURES["amount_check"] and bool(quantities.find_quantities(claim))
-    scored = [
-        (
-            _keyword_overlap_score(claim, sentence, title)
-            # A sentence giving the same kind of amount about the same thing (a rate,
-            # a time span) is shown and checked even if it shares few other words.
-            + (1.0 if has_amounts and quantities.compare(claim, sentence, title) else 0.0),
-            position,
-            sentence,
-        )
-        for position, sentence in enumerate(_split_evidence_sentences(extract))
-    ]
-    scored = [item for item in scored if item[0] > 0]
+    scored = []
+    for position, sentence in enumerate(_split_evidence_sentences(extract)):
+        lead = position < LEAD_SENTENCES
+        score = _keyword_overlap_score(claim, sentence, title if lead else "")
+        if lead and score:
+            score *= 1.75 if position == 0 else 1.25  # the first sentence defines the subject
+        # A sentence giving the same kind of amount about the same thing (a rate,
+        # a time span) is shown and checked even if it shares few other words.
+        if has_amounts and quantities.compare(claim, sentence, title):
+            score += 1.0
+        if score > 0:
+            scored.append((score, position, _resolve_lead_pronouns(sentence, title) if lead else sentence))
     if not scored:
         return 0.0, ""
     best = sorted(scored, key=lambda item: (-item[0], item[1]))[:MAX_PREMISE_SENTENCES]
@@ -878,7 +901,13 @@ def _wikipedia_pages(claim, subject, *queries):
             title, url, page_id = _search_result_parts(result)
             if not page_id or page_id in seen or _DISAMBIGUATION.search(title):
                 continue
-            if _title_matches_subject(title, subject):
+            # "DNA" beats "DNA (Ghali album)": a bracketed title only stands in for the
+            # subject page until the exact one turns up, and never replaces it.
+            exact = bool(subject) and title.strip().casefold() == subject.strip().casefold()
+            if _title_matches_subject(title, subject) and (
+                    subject_page is None or (exact and subject_page[0].casefold() != title.casefold())):
+                if subject_page is not None:
+                    pages.insert(0, subject_page)
                 subject_page = (title, url, page_id)
                 seen.add(page_id)
             elif _title_shares_entity(title, entity_terms):
@@ -974,24 +1003,34 @@ def _cached_gdelt_news(query):
     )
 
 
+_gdelt_failures = 0
+_gdelt_state_lock = threading.Lock()
+
+
 def _gdelt_news(query):
     """Recent news headlines, or None when GDELT is unavailable.
 
     After a failure GDELT is skipped for GDELT_COOLDOWN seconds so every claim does
     not wait for the same timeout again.
     """
-    global _gdelt_down_until
+    global _gdelt_down_until, _gdelt_failures
     if time.monotonic() < _gdelt_down_until:
         return None
     try:
-        return _cached_gdelt_news(query)
+        found = _cached_gdelt_news(query)
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
-        _gdelt_down_until = time.monotonic() + GDELT_COOLDOWN
-        logger.warning(
-            "GDELT news retrieval failed (%s); skipping GDELT for %ss",
-            type(error).__name__, GDELT_COOLDOWN,
-        )
+        # Each failure in a row doubles the pause (5 min, 10, 20 ... up to 6 h), so a network
+        # that can't reach GDELT doesn't make every check wait for its timeout.
+        with _gdelt_state_lock:
+            if time.monotonic() >= _gdelt_down_until:
+                _gdelt_failures += 1
+                pause = min(GDELT_COOLDOWN * 2 ** (_gdelt_failures - 1), 6 * 3600)
+                _gdelt_down_until = time.monotonic() + pause
+                logger.warning("GDELT news retrieval failed (%s); skipping GDELT for %ss",
+                               type(error).__name__, int(pause))
         return None
+    _gdelt_failures = 0
+    return found
 
 
 def _extraordinary_events(claim):
@@ -1362,8 +1401,11 @@ def _with_web_evidence(claim, evidence):
     if label in ("SUPPORTS", "REFUTES") and not time_sensitive and _decided_by_subject_article(evidence):
         return evidence, False
     try:
+        # Wikidata holds standing facts (capitals, leaders, birth dates), not today's news,
+        # so news-link statements skip it and only search news.
+        subjects = [] if _NEWS_MODE.get() else _web_subjects(claim)
         extra, failed = websearch.evidence(
-            claim, claim, _web_subjects(claim), _best_page_passage, _EXCLUDE_SITE.get()
+            claim, claim, subjects, _best_page_passage, _EXCLUDE_SITE.get()
         )
         extra = [item for item in _without_own_site(extra) if _headline_overlap(claim, item) is not False]
     except Exception:  # noqa: BLE001 - the web step is optional
@@ -1432,19 +1474,30 @@ def _story_gate(claim, evidence):
     if not _NEWS_MODE.get():
         return evidence
     gated = []
+    cap = BLOCKING_STANCE - 0.01
     for item in evidence:
-        if item.get("_gated") or item.get("source", "").startswith(("News:", "GDELT:")) or _about_story(claim, item):
+        if item.get("_gated") or item.get("source", "").startswith(("News:", "GDELT:")):
             gated.append(item)
             continue
-        scores = {
-            **item["_scores"],
-            "entailment": min(item["_scores"]["entailment"], BLOCKING_STANCE - 0.01),
-            "contradiction": min(item["_scores"]["contradiction"], BLOCKING_STANCE - 0.01),
-        }
+        about = _about_story(claim, item)
+        if about and item["_scores"]["contradiction"] < BLOCKING_STANCE:
+            gated.append(item)
+            continue
+        if about:
+            # An encyclopedia written before the event can confirm background facts but can't
+            # disprove the news itself ("Sinha was elected to the Lok Sabha" is not a contradiction
+            # of "Sinha nominated five members on Tuesday"). Refuting news is for other outlets
+            # and fact-checkers.
+            scores = {**item["_scores"], "contradiction": cap}
+            note = "Background only: an encyclopedia can't disprove a news event that happened after it was written."
+        else:
+            scores = {**item["_scores"], "entailment": min(item["_scores"]["entailment"], cap),
+                      "contradiction": min(item["_scores"]["contradiction"], cap)}
+            note = "Background only: this source is not about this news story."
         gated.append({
             **item, "_scores": scores, "_gated": True, "stance": _passage_stance(scores), "_primary": False,
             "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")},
-            "note": "Background only: this source is not about this news story.",
+            "note": note,
         })
     return gated
 
@@ -1914,11 +1967,18 @@ def cross_check(headline, own_domain, lead=""):
     if len(names) + len(topic) >= 3:
         queries.append(" ".join(names + topic[:3]))   # the story's names and topic, not its exact wording
     items, seen = [], set()
-    for query in queries:
+
+    def search(query):
         try:
-            found = websearch.news_headlines(query, limit=CROSS_CHECK_LIMIT, exclude=own_domain)
+            return websearch.news_headlines(query, limit=CROSS_CHECK_LIMIT, exclude=own_domain)
         except (httpx.HTTPError, ValueError, KeyError) as error:
             logger.warning("Cross-check news search failed (%s)", type(error).__name__)
+            return None
+
+    with ThreadPoolExecutor(max_workers=max(1, len(queries))) as pool:   # all searches at once
+        searches = list(pool.map(search, queries))
+    for found in searches:
+        if found is None:
             continue
         result["searched"] = True
         for item in found:
