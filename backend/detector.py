@@ -13,6 +13,7 @@ from functools import lru_cache
 
 import httpx
 
+import article as articles
 import quantities
 import websearch
 import wikilocal
@@ -352,17 +353,26 @@ def _sentence_topic(sentence):
     return _clean_entity(subject) if subject else ""
 
 
+def _not_a_statement(claim):
+    """A dateline ("West Bengal, December 16, 2026"), a bare date or a photo credit
+    ("Credit: X/ANI video screengrab"): nothing in it can be checked."""
+    return not articles.strip_dateline(claim) or articles.is_caption(claim)
+
+
 def _claims_with_topics(text):
     """Like extract_claims, paired with the paragraph topic in force for each claim."""
     claims = []
     topic = ""
     for segment in _segments(text):
-        sentence = segment.strip()
+        sentence = articles.strip_dateline(segment.strip())   # "Kolkata, Dec 16 (PTI) - ..."
+        if not sentence or articles.is_caption(sentence):
+            continue
         if topic:
             sentence = _resolve_leading_pronoun(sentence, topic)
         topic = _sentence_topic(sentence) or topic or _build_entity_only_query(sentence)
         for claim in _split_atomic_claims(sentence):
-            if not claim or claim.endswith("?") or _OPINION.search(claim) or _too_thin(claim):
+            if (not claim or claim.endswith("?") or _OPINION.search(claim) or _too_thin(claim)
+                    or _not_a_statement(claim)):
                 continue
             words = claim.split()
             first_word = re.sub(r"^[^A-Za-z]+|[^A-Za-z]+$", "", words[0])
@@ -511,7 +521,8 @@ def _split_atomic_claims(sentence):
         if subject and not _entity_mentions(clause):
             if _CLAUSE_PREDICATE.match(clause):
                 clause = f"{subject} {clause}"
-            elif _NUMBER_OR_DATE.search(clause) and not _FACTUAL_VERB.search(clause):
+            elif (_NUMBER_OR_DATE.search(clause) and not _FACTUAL_VERB.search(clause)
+                  and articles.strip_dateline(clause)):   # never "West Bengal is December 16, 2026."
                 clause = f"{subject} is {clause}"
         atomic.append(_complete_claim_clause(clause, sentence))
     return [claim.replace("\x00", ",") for claim in atomic]
@@ -1549,13 +1560,33 @@ def _headline_overlap(claim, item):
 
 
 def _limit_headline_refutation(claim, item):
-    """A headline about a related but different story must not mark a claim false."""
+    """A headline about a related but different story must not mark a claim false, and nor may
+    one that only words the same news differently."""
     overlap = _headline_overlap(claim, item)
-    if overlap is None or item["stance"] != "REFUTES" or (overlap and overlap >= HEADLINE_REFUTES):
+    if overlap is None:
+        return item
+    item = _paraphrase_is_not_refutation(claim, item)
+    if item["stance"] != "REFUTES" or (overlap and overlap >= HEADLINE_REFUTES):
         return item
     scores = {**item["_scores"], "contradiction": min(item["_scores"]["contradiction"], STRONG_STANCE - 0.01)}
     return {**item, "_scores": scores, "stance": _passage_stance(scores),
             "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")}}
+
+
+def _paraphrase_is_not_refutation(claim, item):
+    """Two short headlines often look contradictory to the model when one only adds detail
+    ("Centre to send two teams ... on Siang river project" vs "Government to send teams ...
+    on Siang dam project"). A real contradiction holds both ways: read from our claim, their
+    headline is contradicted too. One that holds in one direction only is not a dispute."""
+    if item["_scores"]["contradiction"] < BLOCKING_STANCE:
+        return item
+    backward = _nli_scores(_same_number_style(claim), _same_number_style(item["snippet"]))
+    if backward["contradiction"] >= BLOCKING_STANCE:
+        return item
+    scores = {**item["_scores"], "contradiction": min(item["_scores"]["contradiction"], BLOCKING_STANCE - 0.01)}
+    return {**item, "_scores": scores, "stance": _passage_stance(scores),
+            "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")},
+            "note": "Worded differently, not a contradiction: this headline reports the same news."}
 
 
 NEWS_TOPIC_OVERLAP = 0.3   # news mode: share of the claim's key words a background source must share
@@ -2072,6 +2103,60 @@ def _only_figures_differ(theirs, ours):
     return _nli_scores(a, b)["contradiction"] < BLOCKING_STANCE
 
 
+# Capitalised words that are not names of this story's places or people: titles, institutions,
+# directions, agencies, number words and live-blog labels.
+_GENERIC_NAME_WORDS = {
+    "live", "updates", "update", "breaking", "news", "video", "videos", "photos", "watch", "explained",
+    "exclusive", "opinion", "editorial", "analysis", "report", "rs", "inr", "usd", "ist", "gmt", "utc",
+    "pti", "ani", "ians", "uni", "reuters", "afp", "ap", "ibns", "tnn", "ens",
+    "army", "navy", "police", "government", "govt", "centre", "center", "union", "state", "states", "national",
+    "minister", "ministry", "ministers", "chief", "official", "officials", "department", "court", "district",
+    "city", "village", "company", "limited", "ltd", "college", "university", "hospital", "medical",
+    "commission", "commissioner", "committee", "council", "party", "team", "teams", "project", "river",
+    "upper", "lower", "north", "south", "east", "west", "northern", "southern", "eastern", "western",
+    "central", "new", "old", "great", "greater", "mr", "mrs", "ms", "dr", "sri", "shri", "smt", "indian",
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "hundred", "thousand",
+    "first", "second", "third", "today", "tonight", "yesterday", "tomorrow", "inter", "joint", "secretary",
+    "secretaries", "says", "said", "say", "home", "affairs", "authority", "survey", "board", "corporation",
+    "institute", "agency", "ministerial", "power", "coal", "mine", "mines", "colliery", "collieries",
+} | _NON_ENTITY_WORDS | _QUERY_STOPWORDS | _COMMON_SENTENCE_STARTS
+
+
+def story_names(headline, lead="", text=""):
+    """Words naming the story's places, people and organisations (Bengal, Asansol, Siang, CBI),
+    from its headline, first sentence and opening paragraphs. Another outlet's headline has to
+    mention one of them to be about the same story: "Seven bodies found in Oklahoma" shares only
+    generic words with a Bengal mine story. A capitalised headline word counts when the article
+    text capitalises it too (headlines are often in title case), or when it is an acronym.
+    text: the article text; names come from its opening (INTRO_CHARS), and a word it also
+    writes in lower case anywhere ("project", "river") is not a name."""
+    headline, lead, text = (_expand_abbreviations(part or "") for part in (headline, lead, text))
+    context = " ".join(part for part in (lead, text[:INTRO_CHARS]) if part)
+    lowercase = set(re.findall(r"\b[a-z][a-z]+\b", f"{headline} {lead} {text}"))
+    word = r"[A-Z][a-z]+(?:['\u2019]s)?|[A-Z]{2,}"
+    mid, starts = set(), set()
+    for segment in re.split(r"(?<=[.!?:;])\s+|\n+", context):
+        for index, match in enumerate(re.finditer(rf"(?<![\w])(?:{word})(?![\w])", segment)):
+            key = re.sub(r"['\u2019]s$", "", match.group()).casefold()
+            at_start = not segment[:match.start()].strip(" \u201c\"'(-\u2013\u2014")
+            (starts if at_start and not match.group().isupper() else mid).add(key)
+    names = set(mid)
+    for match in re.finditer(rf"(?<![\w])(?:{word})(?![\w])", headline or ""):
+        key = re.sub(r"['\u2019]s$", "", match.group()).casefold()
+        if match.group().isupper() or not context or key in mid:
+            names.add(key)
+    return {name for name in names if len(name) > 2 and name not in _GENERIC_NAME_WORDS
+            and name not in lowercase and not name.isdigit()}
+
+
+def shares_story_name(names, text):
+    """Does this headline mention one of the story's names? (Always true when the story has none.)"""
+    if not names:
+        return True
+    words = set(re.findall(r"[a-z0-9]+", _expand_abbreviations(text or "").casefold()))
+    return bool(names & words)
+
+
 def _same_story_topic(names, topic, headline):
     """Another outlet's headline about the same story: two of its key names and a topic word."""
     if len(names) < 2:
@@ -2081,10 +2166,11 @@ def _same_story_topic(names, topic, headline):
     return len(shared_names) >= 2 and bool(words & set(topic))
 
 
-def cross_check(headline, own_domain, lead=""):
+def cross_check(headline, own_domain, lead="", text=""):
     """Do other trusted news outlets report the same story as this article's headline?
 
-    Returns {"searched", "reporting": [...], "disputing": [...]} where each outlet is
+    text: the article's text, for the story's names (places, people) that another outlet's
+    headline must share. Returns {"searched", "reporting": [...], "disputing": [...]} where each outlet is
     {name, title, url, published}. The article's own site is never counted.
     """
     result = {"searched": False, "reporting": [], "disputing": []}
@@ -2099,6 +2185,7 @@ def cross_check(headline, own_domain, lead=""):
     if not statements or not WEB_SEARCH:
         return result
     names, topic = _story_terms(headline, lead)
+    must_share = story_names(headline, lead, text)
     queries = [statements[0], *(_build_retrieval_query(text) or text[:150] for text in statements[1:])]
     if len(names) + len(topic) >= 3:
         queries.append(" ".join(names + topic[:3]))   # the story's names and topic, not its exact wording
@@ -2121,6 +2208,8 @@ def cross_check(headline, own_domain, lead=""):
             if websearch.site_key(item["_domain"]) not in seen:
                 seen.add(websearch.site_key(item["_domain"]))
                 items.append(item)
+    # No place or name of ours: a different story with similar words ("seven bodies ... Oklahoma").
+    items = [item for item in items if shares_story_name(must_share, item["snippet"])]
     for item in items[:CROSS_CHECK_LIMIT]:
         their_title = _expand_abbreviations(item["snippet"])
         theirs = _stems(their_title)
@@ -2161,13 +2250,13 @@ def cross_check(headline, own_domain, lead=""):
         elif (scores["entailment"] >= SAME_STORY or overlap >= 0.6
               or (same_topic and scores["contradiction"] < BLOCKING_STANCE)):
             result["reporting"].append(outlet)
-    _cross_check_articles(result, statements, own_domain)
+    _cross_check_articles(result, statements, own_domain, must_share)
     for outlet in result["reporting"] + result["disputing"]:
         outlet.pop("_domain", None)
     return result
 
 
-def _cross_check_articles(result, statements, own_domain):
+def _cross_check_articles(result, statements, own_domain, must_share=frozenset()):
     """With a Brave key: read other trusted outlets' full articles about the story and look in
     each for the sentences that match the headline or first sentence (much stronger than
     comparing two headlines worded differently)."""
@@ -2194,7 +2283,7 @@ def _cross_check_articles(result, statements, own_domain):
                 best[1]["entailment"], best[1]["contradiction"]
             ):
                 best = (passage, scores)
-        if best is None:
+        if best is None or not shares_story_name(must_share, f"{found['title']} {best[0]}"):
             continue
         passage, scores = best
         outlet = {

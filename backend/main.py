@@ -178,7 +178,8 @@ def analyze_link(url: str):
         page = articles.fetch_article(url)
     except articles.ArticleError as error:
         raise HTTPException(422, str(error)) from error
-    title = page.title.strip()
+    headline_text = articles.headline_for_checks(page.title)   # without "LIVE updates"
+    title = headline_text
     if title and title[-1] not in ".!?":
         title += "."
     is_satire = any(signal["kind"] == "satire" for signal in page.signals)
@@ -193,15 +194,15 @@ def analyze_link(url: str):
         # The article's own website never counts as evidence for it.
         statements = start(detector.analyze, f"{title}\n\n{page.text}" if title else page.text,
                            exclude_site=page.domain)
-        headline_job = start(detector.headline_check, page.title, page.text)
-        cross_job = None if is_satire else start(detector.cross_check, page.title, page.domain, lead)
+        headline_job = start(detector.headline_check, headline_text, page.text)
+        cross_job = None if is_satire else start(detector.cross_check, headline_text, page.domain, lead, page.text)
         checks_job = (None if is_satire or is_fact_check_page
-                      else start(detector.fact_checker_lookup, page.title, lead, page.domain))
+                      else start(detector.fact_checker_lookup, headline_text, lead, page.domain))
         result, headline = statements.result(), headline_job.result()
         cross = cross_job.result() if cross_job else {"searched": False, "reporting": [], "disputing": []}
         fact_checks = checks_job.result() if checks_job else []
     if not is_satire:
-        _add_headline_support(result, cross, page)
+        _add_headline_support(result, cross, page, headline_text, lead)
     result["fact_checks"] = fact_checks
     source = page.to_dict()
     source["headline"] = headline
@@ -216,10 +217,13 @@ def analyze_link(url: str):
     return page, result
 
 
-def _add_headline_support(result, cross, page):
+def _add_headline_support(result, cross, page, headline=None, lead=""):
     """Outlets whose headline confirmed the article's own headline while its statements were
-    checked are outlets reporting the story too (the two checks must not disagree)."""
-    title = (page.title or "").strip().rstrip(".").casefold()
+    checked are outlets reporting the story too (the two checks must not disagree), when their
+    headline names a place or person of the story, as the cross-check requires."""
+    headline = page.title if headline is None else headline
+    title = (headline or "").strip().rstrip(".").casefold()
+    names = detector.story_names(headline, lead, getattr(page, "text", "") or "")
     if not title:
         return
 
@@ -232,7 +236,7 @@ def _add_headline_support(result, cross, page):
     for item in (item for claim in headline_claims for item in claim.get("evidence", [])):
         name = item["source"].partition(": ")[2]
         if (item["source"].startswith("News:") and item.get("stance") == "SUPPORTS"
-                and name and name.casefold() not in known):
+                and name and name.casefold() not in known and detector.shares_story_name(names, item["snippet"])):
             cross["reporting"].append({"name": name, "title": item["snippet"], "url": item["url"], "published": ""})
             known.add(name.casefold())
             cross["searched"] = True

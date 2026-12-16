@@ -21,7 +21,7 @@ try:  # optional, much better extraction
 except ImportError:  # pragma: no cover - depends on the environment
     trafilatura = None
 
-USER_AGENT = "Mozilla/5.0 (compatible; VerifyAI/1.0; +https://github.com/sudeep05-doc/Verify-AI-)"
+USER_AGENT = "Mozilla/5.0 (compatible; VerifyAI/1.0; +https://github.com/sudeep05-doc/Verify-AI)"
 TIMEOUT = 10
 MAX_BYTES = 3_000_000
 MAX_REDIRECTS = 5
@@ -160,7 +160,8 @@ def fetch_html(url, client=None, resolve=socket.getaddrinfo):
 
 # ---------------------------------------------------------------- extraction
 
-_SKIP_TAGS = {"script", "style", "noscript", "nav", "header", "footer", "aside", "form", "figure", "svg"}
+_SKIP_TAGS = {"script", "style", "noscript", "nav", "header", "footer", "aside", "form", "figure", "figcaption", "svg"}
+_CAPTION_CLASS = re.compile(r"caption|credit", re.I)   # <p class="caption">: photo captions, not story text
 _BLOCK_TAGS = {"p", "h1", "h2", "h3", "li", "blockquote"}
 _BOILERPLATE = re.compile(
     r"community guidelines|be respectful|all rights reserved|subscribe|sign up for|sign in to|log in to|"
@@ -188,6 +189,61 @@ def _article_line(line, title):
     )
 
 
+_MONTH = (r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|"
+          r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?")
+_DATE = rf"(?:{_MONTH}\s+\d{{1,2}}(?:\s*,\s*\d{{4}})?|\d{{1,2}}\s+{_MONTH}(?:\s*,?\s*\d{{4}})?)"
+_AGENCY = r"\((?:PTI|ANI|IANS|UNI|Reuters|AP|AFP|IBNS|Bloomberg|ENS|TNN|HT)\)"
+_PLACE = r"[A-Z][A-Za-z.'\u2019-]+(?:\s+[A-Z][A-Za-z.'\u2019-]+){0,3}"
+# Live-blog entry times and "Updated - December 16, 2026 07:57 am IST" stamps.
+_TIMESTAMP = re.compile(
+    rf"^[\s\-\u2013\u2014\u2022]*(?:(?:Updated|Published|Last updated)\s*[-\u2013\u2014:]?\s*)?(?:on\s+)?"
+    rf"{_DATE}(?:\s*,)?\s+\d{{1,2}}[:.]\d{{2}}(?:\s*[ap]\.?m\.?)?(?:\s*(?:IST|GMT|UTC))?\s*", re.I)
+# Datelines: "KOLKATA, Dec 16 (PTI) -", "West Bengal, December 16, 2026:" (place and date, no verb).
+_DATELINE_PREFIX = re.compile(
+    rf"^\s*(?:{_PLACE}\s*,\s*)?{_DATE}\s*(?:{_AGENCY}\s*[:\-\u2013\u2014]?|[:\-\u2013\u2014])\s*"
+    rf"|^\s*{_PLACE}\s*{_AGENCY}\s*[:\-\u2013\u2014]?\s*")
+_DATELINE_ONLY = re.compile(rf"^\s*(?:{_PLACE}\s*,\s*)?{_DATE}\s*(?:{_AGENCY})?\s*[.:]?\s*$")
+# Photo captions and credits: "... | Photo Credit: PTI", "Credit: X/ANI video screengrab", "File photo".
+_CREDIT_MARK = re.compile(r"\b(?:(?:Photo|Image|Picture|Video)\s*)?Credits?\s*:|(?:^|[|.]\s*)(?:Photo|Image|Picture|Pic)\s*:", re.I)
+_CAPTION_START = re.compile(
+    r"^\s*(?:(?:File|Representational|Representative)\s+(?:photo|image|picture|pic)\b|(?:Photo|Image|Picture|Pic)\s*[:|])", re.I)
+_CAPTION_END = re.compile(
+    r"(?:\b(?:screen\s?grabs?|screenshot)|\((?:(?:PTI|ANI|IANS|Reuters|AP|AFP)\s+)?(?:photo|file photo|representational(?: image| photo)?)\)"
+    r"|\b(?:PTI|ANI|IANS|Reuters|AP|AFP)\s+Photo)\W*$", re.I)
+CREDIT_WORDS = 8   # a credit names a photographer or agency: a few words, then the line ends
+
+
+def strip_dateline(line):
+    """The sentence without a leading dateline or live-blog time ("Kolkata, Dec 16 (PTI) -",
+    "December 16, 2026 07:54"); "" if the line is only a dateline or a time stamp."""
+    line = _TIMESTAMP.sub("", line, count=1)
+    if _DATELINE_ONLY.match(line):
+        return ""
+    return _DATELINE_PREFIX.sub("", line, count=1).strip()
+
+
+_LIVE_LABEL = re.compile(
+    r"\s*\b(?:LIVE(?:\s+(?:UPDATES?|[Uu]pdates?|[Bb]log|[Nn]ews))?|Live\s+(?:[Uu]pdates?|[Bb]log|[Nn]ews))\b\s*")
+
+
+def headline_for_checks(title):
+    """The headline without live-blog labels: "Bengal mine explosion LIVE updates: Seven bodies
+    recovered" -> "Bengal mine explosion: Seven bodies recovered" ("LIVE updates" is not news)."""
+    cleaned = _LIVE_LABEL.sub(" ", title or "")
+    cleaned = re.sub(r"\s+([:;,|])", r"\1", re.sub(r"\s+", " ", cleaned)).strip(" :;,|-\u2013\u2014")
+    return cleaned or (title or "").strip()
+
+
+def is_caption(line):
+    """A photo caption or credit ("... Credit: X/ANI video screengrab", "File photo"), not story text."""
+    line = line or ""
+    mark = _CREDIT_MARK.search(line)
+    return bool(
+        (mark and len(line[mark.end():].split()) <= CREDIT_WORDS)
+        or _CAPTION_START.search(line) or _CAPTION_END.search(line)
+    )
+
+
 def _looks_like_prose(text):
     """A sentence, not a headline: ends like a sentence and has a verb-sized length."""
     return bool(re.search(r"[.!?\"'\u201d)]$", text)) and len(text.split()) >= 10
@@ -211,6 +267,7 @@ class _PageParser(HTMLParser):
         self.article_paragraphs = []
         self._in_link = 0
         self._link_chars = 0
+        self._caption = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -233,6 +290,7 @@ class _PageParser(HTMLParser):
             self._block = tag
             self._buffer = []
             self._link_chars = 0
+            self._caption = bool(_CAPTION_CLASS.search(attrs.get("class") or ""))
 
     def handle_endtag(self, tag):
         if tag == "title":
@@ -250,7 +308,7 @@ class _PageParser(HTMLParser):
         elif tag == self._block:
             text = re.sub(r"\s+", " ", "".join(self._buffer)).strip()
             mostly_link = text and self._link_chars >= 0.6 * len(text)
-            if mostly_link or (_BOILERPLATE.search(text) and len(text) < 160):   # long blocks are split later
+            if mostly_link or self._caption or (_BOILERPLATE.search(text) and len(text) < 160):   # long blocks are split later
                 pass  # "related stories" lists, menus, "community guidelines" and similar
             elif tag == "p" or (len(text) >= 80 and _looks_like_prose(text)):
                 self.paragraphs.append(text)
@@ -359,6 +417,8 @@ def extract(html, url):
     for raw in (fields.get("text") or "").splitlines():
         # Teasers glued to the story ("... He is k... Read More The CBI has ...") are split off first.
         lines.extend(_clean(part) for part in re.split(r"(?<=\.\.\.)\s+|(?<=\u2026)\s+|\s*\bRead More\b\s*", raw))
+    # Datelines and live-blog times come off the front; photo captions and credits are not the story.
+    lines = [strip_dateline(line) for line in lines if not is_caption(line)]
     text = "\n".join(line for line in lines if _article_line(line, title))
     return {
         "title": title,
