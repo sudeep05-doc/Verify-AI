@@ -12,6 +12,8 @@ import evaluate
 
 @pytest.fixture(autouse=True)
 def _reset_gdelt_cooldown(monkeypatch, request):
+    # The GDELT tests below exercise GDELT itself; it is off by default (GDELT=1 turns it on).
+    monkeypatch.setattr(detector, "GDELT_ENABLED", True)
     detector._gdelt_down_until = 0.0
     detector._cached_nli_scores.cache_clear()
     if "real_model" not in request.node.name:
@@ -1175,3 +1177,105 @@ def test_quote_is_the_sentence_that_decided_the_claim(monkeypatch):
     }
     quote = detector._key_sentence("Mount Everest is 8,849 metres tall.", item, None, "SUPPORTS")
     assert "8,848.86" in quote and "moss" not in quote
+
+
+
+def test_gdelt_is_off_by_default_and_not_a_source_error(monkeypatch):
+    monkeypatch.setattr(detector, "GDELT_ENABLED", False)
+    monkeypatch.setattr(detector, "_cached_gdelt_news", lambda _q: pytest.fail("GDELT must not be called"))
+    monkeypatch.setattr(detector, "_cached_wikipedia", lambda _claim: ())
+    monkeypatch.setattr(detector, "FACTCHECK_KEY", None)
+    assert detector._gdelt_news("anything") == ()
+    assert detector._retrieve_evidence("Some recent claim about a city.").source_error is False
+
+
+def _event_setup(monkeypatch, headlines, wiki=()):
+    monkeypatch.setattr(detector, "GDELT_ENABLED", False)
+    monkeypatch.setattr(detector, "WEB_SEARCH", True)
+    monkeypatch.setattr(detector, "FACTCHECK_KEY", None)
+    monkeypatch.setattr(detector, "_cached_wikipedia", lambda _claim: wiki)
+    monkeypatch.setattr(detector, "_cached_wikipedia_search",
+                        lambda _name: (("Narendra Modi", "https://en.wikipedia.org/?curid=1"),))
+    monkeypatch.setattr(detector.websearch, "evidence", lambda *a, **k: ([], False))
+    queries = []
+
+    def news(query, limit=10, exclude=""):
+        queries.append(query)
+        return [{"source": "News: The Hindu", "url": f"https://thehindu.com/{i}", "snippet": h,
+                 "_published": "2026-12-17", "_domain": "thehindu.com"} for i, h in enumerate(headlines)]
+    monkeypatch.setattr(detector.websearch, "news_headlines", news)
+    return queries
+
+
+def test_big_event_check_uses_google_news_when_gdelt_is_off(monkeypatch):
+    queries = _event_setup(monkeypatch, ["Narendra Modi meets regional leaders"])
+    monkeypatch.setattr(detector, "_nli_scores", lambda _p, _h: nli_scores("NOT ENOUGH INFO", 0.8))
+    result = detector._verify_claim("PM Modi has died.")
+    assert queries[0] == '"Narendra Modi" died when:7d'
+    assert result["label"] == "UNCONFIRMED"
+    assert result["reason"] == "no credible reports found"
+    assert any(item["source"] == "News: The Hindu" for item in result["evidence"])
+
+
+def test_big_event_reported_by_news_is_not_unconfirmed(monkeypatch):
+    _event_setup(monkeypatch, ["Narendra Modi died, government confirms"])
+    monkeypatch.setattr(detector, "_nli_scores", lambda _p, _h: nli_scores("NOT ENOUGH INFO", 0.8))
+    assert detector._verify_claim("PM Modi has died.")["label"] != "UNCONFIRMED"
+
+
+def test_documented_event_keeps_its_verdict_without_recent_news(monkeypatch):
+    wiki = (("Mahatma Gandhi", "https://en.wikipedia.org/wiki/Mahatma_Gandhi",
+             "Gandhi was assassinated by Nathuram Godse."),)
+    _event_setup(monkeypatch, ["Gandhi Jayanti events planned"], wiki=wiki)
+    monkeypatch.setattr(detector, "_nli_scores", lambda p, _h: nli_scores(
+        "SUPPORTS" if "assassinated" in p else "NOT ENOUGH INFO", 0.95))
+    assert detector._verify_claim("Mahatma Gandhi was assassinated.")["label"] == "SUPPORTS"
+
+
+def test_big_event_check_skips_claims_about_a_past_year():
+    assert detector._reportedness_check("The 2004 tsunami killed many people in India.",
+                                        "The 2004 tsunami killed many people in India.", []) == (None, ())
+
+
+
+def test_breaking_event_is_not_confirmed_by_an_old_encyclopedia_event(monkeypatch):
+    wiki = (("Kolkata", "https://en.wikipedia.org/wiki/Kolkata",
+             "The 1934 earthquake hit Kolkata and damaged the cathedral."),)
+    _event_setup(monkeypatch, ["Kolkata metro extension opens"], wiki=wiki)
+    monkeypatch.setattr(detector, "_cached_wikipedia_search",
+                        lambda _name: (("Kolkata", "https://en.wikipedia.org/wiki/Kolkata"),))
+    monkeypatch.setattr(detector, "_nli_scores", lambda p, _h: nli_scores(
+        "SUPPORTS" if "earthquake" in p else "NOT ENOUGH INFO", 0.9))
+    assert detector._verify_claim("A massive earthquake has hit Kolkata.")["label"] == "UNCONFIRMED"
+
+
+@pytest.mark.parametrize("claim, breaking", [
+    ("A massive earthquake has hit Kolkata.", True), ("Shah Rukh Khan is dead.", True),
+    ("Floods today in Assam.", True), ("Mahatma Gandhi was assassinated.", False),
+])
+def test_breaking_news_wording(claim, breaking):
+    assert detector._is_breaking(claim) is breaking
+
+
+
+def test_breaking_event_needs_a_news_report_to_be_confirmed(monkeypatch):
+    wiki = (("2020 Assam floods", "https://en.wikipedia.org/wiki/2020_Assam_floods", "Floods hit Assam in 2020."),)
+    _event_setup(monkeypatch, ["Assam govt tables bill to deal with floods"], wiki=wiki)
+    monkeypatch.setattr(detector, "_cached_wikipedia_search",
+                        lambda _name: (("Assam", "https://en.wikipedia.org/wiki/Assam"),))
+    monkeypatch.setattr(detector, "_nli_scores", lambda p, _h: nli_scores(
+        "SUPPORTS" if p.startswith("Floods hit") else "NOT ENOUGH INFO", 0.9))
+    assert detector._verify_claim("Floods have hit Assam.")["label"] == "NOT ENOUGH INFO"
+
+
+
+def test_confirmed_breaking_event_quotes_the_news_report(monkeypatch):
+    wiki = (("1983 Sea of Japan earthquake", "https://en.wikipedia.org/wiki/1983", "An earthquake hit Japan in 1983."),)
+    _event_setup(monkeypatch, ["7.2 magnitude earthquake rattles Japan"], wiki=wiki)
+    monkeypatch.setattr(detector, "_cached_wikipedia_search",
+                        lambda _name: (("Japan", "https://en.wikipedia.org/wiki/Japan"),))
+    monkeypatch.setattr(detector, "_nli_scores", lambda p, _h: nli_scores(
+        "SUPPORTS" if "earthquake" in p else "NOT ENOUGH INFO", 0.95))
+    result = detector._verify_claim("An earthquake has hit Japan.")
+    assert result["label"] == "SUPPORTS"
+    assert "The Hindu" in result["explanation"]["why"]
