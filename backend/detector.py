@@ -41,7 +41,10 @@ _TIME_SENSITIVE = re.compile(
 )
 MAX_CLAIMS = 5
 SOURCE_TIMEOUT = 5
-# GDELT is often slow or unreachable; fail fast and stop asking for a while.
+# GDELT is often slow or unreachable (from the Mac server it never answers), so it is off
+# unless GDELT=1. Google News covers recent headlines and the "big event" check instead.
+GDELT_ENABLED = os.getenv("GDELT", "0") == "1"
+# When on, fail fast and stop asking for a while.
 GDELT_TIMEOUT = float(os.getenv("GDELT_TIMEOUT", "2"))
 GDELT_COOLDOWN = 300
 # Parallel claim checks; Wikipedia requests are capped separately to avoid HTTP 429.
@@ -1057,6 +1060,8 @@ def _gdelt_news(query):
     not wait for the same timeout again.
     """
     global _gdelt_down_until, _gdelt_failures
+    if not GDELT_ENABLED:
+        return ()   # switched off: no headlines, and not a source error
     if time.monotonic() < _gdelt_down_until:
         return None
     try:
@@ -1090,23 +1095,65 @@ def _reports_event(article_text, events):
     return all(_EVENT_PATTERNS[event].search(article_text) for event in events)
 
 
+_PAST_YEAR = re.compile(r"\b(1[0-9]{3}|20[0-9]{2})\b")
+# Written as happening now ("has died", "has hit", "is dead", "just", "today"): breaking news.
+_BREAKING = re.compile(
+    r"\b(?:has|have|is|are)\s+(?:been\s+|just\s+|now\s+|reportedly\s+)?\w+|\b(?:just|today|tonight|"
+    r"breaking|now|this\s+(?:morning|evening|week))\b",
+    re.I,
+)
+
+
+def _is_breaking(claim):
+    return bool(_BREAKING.search(claim))
+
+
+# What to search news for, per event type (Google News matches word forms, e.g. "blast").
+_EVENT_SEARCH = {"death": "died", "eruption": "eruption", "crash": "crash", "cyclone": "cyclone"}
+
+
+def _recent_entity_news(entity, events=()):
+    """This week's headlines that name `entity`: (title, url, source, published) tuples.
+    GDELT when it is switched on and answers, otherwise trusted outlets via Google News.
+    None when no news source could be searched (unknown), [] when nothing was reported."""
+    found = _gdelt_news(f'"{entity}"')
+    if found:
+        return [(title, url, f"GDELT: {domain}", published) for title, url, domain, published in found]
+    if not WEB_SEARCH:
+        return None
+    try:
+        words = " ".join(_EVENT_SEARCH.get(event, event) for event in events[:1])
+        items = websearch.news_headlines(f'"{entity}" {words} when:7d'.replace("  ", " "), limit=10)
+    except Exception as error:  # noqa: BLE001 - news is optional evidence
+        logger.warning("Recent news search failed (%s)", type(error).__name__)
+        return None
+    return [(item["snippet"], item["url"], item["source"], item.get("_published", "")) for item in items]
+
+
 def _reportedness_check(claim, normalized_claim, evidence):
+    """For dramatic events ("X has died", "earthquake in Y"): do this week's news reports
+    mention it? Claims about a named past year are history, not breaking news, and skipped."""
     events = _extraordinary_events(claim)
     if not events:
+        return None, ()
+    this_year = time.gmtime().tm_year
+    if any(int(year) < this_year for year in _PAST_YEAR.findall(claim)):
         return None, ()
 
     entities = _entity_mentions(normalized_claim)
     if not entities:
         return None, ()
-    recent_entity_news = _gdelt_news(f'"{entities[0]}"')
-    if not recent_entity_news:
+    recent_entity_news = _recent_entity_news(entities[0], events)
+    if recent_entity_news is None:
+        return None, ()          # could not search: don't judge
+    if not recent_entity_news and not _is_breaking(claim):
         return None, ()
 
     headlines = [article[0] for article in recent_entity_news]
     headlines.extend(
         item["snippet"]
         for item in evidence
-        if item["source"].startswith("GDELT:")
+        if item["source"].startswith(("GDELT:", "News:"))
     )
     if any(_reports_event(headline, events) for headline in headlines):
         return None, recent_entity_news
@@ -1688,10 +1735,10 @@ def _check_claim(claim):
     retrieved = list(retrieval_result)
     reason, entity_news = _reportedness_check(claim, normalized_claim, retrieved)
     known_urls = {item["url"] for item in retrieved}
-    for title, url, domain, published in entity_news:
+    for title, url, source, published in entity_news:
         if url not in known_urls:
             retrieved.append({
-                "source": f"GDELT: {domain}",
+                "source": source,
                 "url": url,
                 "snippet": title,
                 "_published": published,
@@ -1704,7 +1751,7 @@ def _check_claim(claim):
     evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)
 
-    if reason:
+    def unconfirmed():
         evidence_status, evidence_reason = _evidence_status(
             "NOT ENOUGH INFO", evidence, source_error
         )
@@ -1721,7 +1768,10 @@ def _check_claim(claim):
             **({"evidence_reason": evidence_reason} if evidence_reason else {}),
         }
 
+    # "No credible reports" decides claims our sources cannot, and breaking-news claims (below).
     if not evidence:
+        if reason:
+            return unconfirmed()
         evidence_status, evidence_reason = _evidence_status(
             "NOT ENOUGH INFO", evidence, source_error
         )
@@ -1741,6 +1791,22 @@ def _check_claim(claim):
     # Live facts first (for things that change), then the subject's own article.
     label, confidence = _fresh_override(normalized_claim, label, confidence, evidence)
     label, confidence = _primary_override(label, confidence, evidence)
+    # Breaking news needs this week's reports: an encyclopedia confirming an older, similar
+    # event ("an earthquake hit Kolkata" in 1934) must not confirm it. Past-tense history
+    # ("Gandhi was assassinated") keeps its verdict, and so does a refuted claim.
+    if reason and (label == "NOT ENOUGH INFO" or (label != "REFUTES" and _is_breaking(claim))):
+        return unconfirmed()
+    if (label == "SUPPORTS" and _is_breaking(claim) and _extraordinary_events(claim)
+            and not any(item["source"].startswith(("News:", "GDELT:")) and item["_scores"]["entailment"] >= 0.6
+                        for item in evidence)):
+        # Only a news report can confirm breaking news; Wikipedia describes older events.
+        label, confidence = "NOT ENOUGH INFO", 0.0
+    elif label == "SUPPORTS" and _is_breaking(claim) and _extraordinary_events(claim):
+        # Quote the news report that confirms it, not an older event in an encyclopedia.
+        news = [item for item in evidence if item["source"].startswith(("News:", "GDELT:"))]
+        best = max(news, key=lambda item: item["_scores"]["entailment"])
+        for item in evidence:
+            item["_primary"] = item is best
     evidence_status, _ = _evidence_status(label, evidence, source_error)
     # Strongest passages first so the deciding evidence is visible at the top.
     order = {"SUPPORTS": "entailment", "REFUTES": "contradiction"}.get(label)
@@ -1817,7 +1883,8 @@ def _explain(claim, label, evidence, source_error, reason=None):
         if label == "CONFLICTING":
             why = "Trusted sources disagree about this, so treat it with caution."
         elif label == "UNCONFIRMED":
-            why = reason or "We found no credible reports that this happened."
+            why = ("No trusted news outlet has reported this in the past week, so treat it as unconfirmed."
+                   if reason in (None, "no credible reports found") else reason)
         elif not evidence and source_error:
             why = "We couldn't reach our sources for this statement. Please try again in a minute."
         else:

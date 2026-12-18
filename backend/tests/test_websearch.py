@@ -398,6 +398,7 @@ def test_unreachable_gdelt_is_skipped_for_longer_each_time(monkeypatch):
         calls.append(query)
         raise httpx.ConnectTimeout("no route")
 
+    monkeypatch.setattr(detector, "GDELT_ENABLED", True)   # off by default; this test turns it on
     monkeypatch.setattr(detector, "_cached_gdelt_news", down)
     monkeypatch.setattr(detector, "_gdelt_down_until", 0.0)
     monkeypatch.setattr(detector, "_gdelt_failures", 0)
