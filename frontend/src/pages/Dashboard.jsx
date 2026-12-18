@@ -2,14 +2,10 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, when } from '../api'
 import { useAuth } from '../auth.jsx'
-import { CountUp, Icon, Reveal, VerdictChip } from '../ui.jsx'
+import { AnswerChip, CountUp, Icon, Reveal, answerStyle } from '../ui.jsx'
 
-const VERDICTS = [
-  ['Mostly supported', 'bg-emerald-500'],
-  ['Mixed', 'bg-orange-400'],
-  ['Mostly refuted', 'bg-rose-500'],
-  ['Not enough evidence', 'bg-slate-300'],
-]
+// Breakdown by the answer users saw, counted over all saved checks by the server.
+const VERDICTS = Object.entries(answerStyle).map(([tone, s]) => [tone, s.label, s.bar])
 
 function greeting() {
   const h = new Date().getHours()
@@ -23,7 +19,7 @@ export default function Dashboard() {
     api('/stats').then(setS).catch(() => setS({ total: 0, recent: [] }))
     api('/history').then(setRows).catch(() => setRows([]))
   }, [])
-  const counts = Object.fromEntries(VERDICTS.map(([v]) => [v, (rows || []).filter(r => r.overall_verdict === v).length]))
+  const counts = Object.fromEntries(VERDICTS.map(([v]) => [v, s?.answers?.[v] ?? 0]))
   const withVerdict = VERDICTS.reduce((n, [v]) => n + counts[v], 0)
   const claims = (rows || []).reduce((n, r) => n + (r.claims?.length || 0), 0)
   const supportedClaims = (rows || []).reduce((n, r) => n + (r.claims || []).filter(c => c.label === 'SUPPORTS').length, 0)
@@ -32,7 +28,7 @@ export default function Dashboard() {
     { label: 'Total checks', value: s?.total ?? 0, icon: 'shield', tint: 'from-sky-500 to-indigo-500' },
     { label: 'Claims analysed', value: claims, icon: 'split', tint: 'from-indigo-500 to-violet-500', note: rows && rows.length === 50 ? 'last 50 checks' : null },
     { label: 'Claims supported', value: supportedClaims, icon: 'check', tint: 'from-emerald-500 to-teal-500' },
-    { label: 'Mostly supported checks', value: counts['Mostly supported'], icon: 'book', tint: 'from-violet-500 to-fuchsia-500' },
+    { label: 'Checks answered Real', value: counts.real, icon: 'book', tint: 'from-violet-500 to-fuchsia-500' },
   ]
 
   return (
@@ -65,17 +61,17 @@ export default function Dashboard() {
       <Reveal className="glass mt-6 rounded-2xl p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="font-display text-lg font-bold">Verdict breakdown</h2>
-          <span className="text-sm text-mut">{withVerdict} evidence-based {withVerdict === 1 ? 'check' : 'checks'}</span>
+          <span className="text-sm text-mut">{withVerdict} {withVerdict === 1 ? 'check' : 'checks'}</span>
         </div>
         <div className="mt-4 flex h-3 overflow-hidden rounded-full bg-slate-100">
-          {withVerdict > 0 && VERDICTS.map(([v, c]) => counts[v] > 0 && (
+          {withVerdict > 0 && VERDICTS.map(([v, label, c]) => counts[v] > 0 && (
             <span key={v} className={`${c} h-full transition-all duration-700 first:rounded-l-full last:rounded-r-full`}
-              style={{ width: `${(counts[v] / withVerdict) * 100}%` }} title={`${v}: ${counts[v]}`} />
+              style={{ width: `${(counts[v] / withVerdict) * 100}%` }} title={`${label}: ${counts[v]}`} />
           ))}
         </div>
         <div className="mt-4 flex flex-wrap gap-x-6 gap-y-2 text-sm">
-          {VERDICTS.map(([v, c]) => (
-            <span key={v} className="flex items-center gap-2"><span className={`h-2.5 w-2.5 rounded-full ${c}`} />{v}<b className="tabular-nums">{counts[v]}</b></span>
+          {VERDICTS.map(([v, label, c]) => (
+            <span key={v} className="flex items-center gap-2"><span className={`h-2.5 w-2.5 rounded-full ${c}`} />{label}<b className="tabular-nums">{counts[v]}</b></span>
           ))}
         </div>
       </Reveal>
@@ -104,7 +100,7 @@ export default function Dashboard() {
                   <div className="truncate font-medium">{c.text}</div>
                   <div className="text-xs text-mut">{when(c.created)}{c.claims ? ` · ${c.claims.length} ${c.claims.length === 1 ? 'claim' : 'claims'}` : ''}</div>
                 </div>
-                <VerdictChip verdict={c.overall_verdict} />
+                <AnswerChip answer={c.answer} tone={c.answer_tone} />
               </Link>
             ))}
           </div>

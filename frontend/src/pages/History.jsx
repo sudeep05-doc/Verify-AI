@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api, when } from '../api'
 import Result from '../Result.jsx'
-import { Icon, VerdictChip } from '../ui.jsx'
+import { AnswerChip, Icon, answerStyle } from '../ui.jsx'
 
-const FILTERS = ['All', 'Mostly supported', 'Mixed', 'Mostly refuted', 'Not enough evidence']
+const FILTERS = [['All', 'All'], ...Object.entries(answerStyle).map(([tone, s]) => [tone, s.label])]
 
 export default function History() {
   const [params, setParams] = useSearchParams()
@@ -24,7 +24,7 @@ export default function History() {
     if (open === id) setOpen(null)
   }
   const shown = useMemo(() => (rows || []).filter(r =>
-    (filter === 'All' || r.overall_verdict === filter) &&
+    (filter === 'All' || r.answer_tone === filter) &&
     (!q.trim() || (r.text || '').toLowerCase().includes(q.trim().toLowerCase()))), [rows, q, filter])
 
   return (
@@ -43,10 +43,10 @@ export default function History() {
           <input className="field !py-2.5 pl-9" placeholder="Search your checks…" value={q} onChange={e => setQ(e.target.value)} aria-label="Search checks" />
         </label>
         <div className="flex flex-wrap gap-1.5">
-          {FILTERS.map(f => (
+          {FILTERS.map(([f, label]) => (
             <button key={f} onClick={() => setFilter(f)} aria-pressed={filter === f}
               className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${filter === f ? 'bg-ink text-white' : 'bg-white/80 text-slate-600 ring-1 ring-line hover:text-ink'}`}>
-              {f}
+              {label}
             </button>
           ))}
         </div>
@@ -75,7 +75,7 @@ export default function History() {
                     <span className="block text-xs text-mut">{when(c.created)}{c.claims ? ` · ${c.claims.length} ${c.claims.length === 1 ? 'claim' : 'claims'}` : ''}</span>
                   </span>
                 </button>
-                <span className="hidden sm:inline-flex"><VerdictChip verdict={c.overall_verdict} /></span>
+                <span className="hidden sm:inline-flex"><AnswerChip answer={c.answer} tone={c.answer_tone} /></span>
                 <button onClick={() => del(c.id)} aria-label="Delete check"
                   className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-slate-400 transition hover:bg-rose-50 hover:text-rose-600">
                   <Icon name="trash" className="h-4 w-4" />

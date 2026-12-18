@@ -154,13 +154,30 @@ def _count_guest_check(db: Session, keys):
     db.commit()
 
 
+ANSWER_TONES = ("real", "fake", "mixed", "unclear")
+
+
+def answer_of(result: dict):
+    """The answer the user saw on the result page, and its tone (real / fake / mixed / unclear).
+    Older saved checks have no plain answer, so it is worked out from their overall verdict."""
+    plain = result.get("plain") or {}
+    if plain.get("answer"):
+        tone = plain.get("tone")
+        return plain["answer"], tone if tone in ANSWER_TONES else "unclear"
+    default = detector._PLAIN_ANSWERS["Not enough evidence"]
+    tone, answer, _ = detector._PLAIN_ANSWERS.get(result.get("overall_verdict"), default)
+    return answer, tone
+
+
 def check_out(c: Check):
     text = next((i.content for i in c.inputs if i.kind == "text"), "")
     if not text:
         # Link checks are listed by the article's headline (or the link itself).
         link = next((i.url for i in c.inputs if i.kind == "url"), "")
         text = (c.result.get("source") or {}).get("title") or link or ""
-    return {"id": c.id, "created": c.created, "input_type": c.input_type, "text": text, **c.result}
+    answer, tone = answer_of(c.result or {})
+    return {"id": c.id, "created": c.created, "input_type": c.input_type, "text": text, **c.result,
+            "answer": answer, "answer_tone": tone}
 
 
 def _headline_signal(headline):
@@ -477,12 +494,14 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
             return verify_as_guest(url, text, request, response, db)
         throttle(f"verify:{u.id}", 6, 60)
         # Sync endpoint: runs in a worker thread.
+        started = time.perf_counter()
         if url:
             page, result = analyze_link(url)
             kind, inputs = "url", [CheckInput(kind="url", url=page.final_url, content=page.text)]
         else:
             result = analyze_text(text)
             kind, inputs = "text", [CheckInput(kind="text", content=text)]
+        _record_timing(result, kind, started, guest=False)
         c = Check(user_id=u.id, input_type=kind, verdict=result["verdict"], probability=result["probability"],
                   result=result, inputs=inputs)
         db.add(c); db.commit()
@@ -501,6 +520,24 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
         ) from error
 
 
+_check_log = logging.getLogger("verifyai.checks")
+if not _check_log.handlers:   # one line per check in logs/server.log, even though the root logger is quiet
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    _check_log.addHandler(_handler)
+    _check_log.setLevel(logging.INFO)
+    _check_log.propagate = False
+
+
+def _record_timing(result: dict, kind: str, started: float, guest: bool):
+    """Save how long the check took with its result, and log one line for monitoring."""
+    seconds = round(time.perf_counter() - started, 2)
+    result["timing"] = {"seconds": seconds}
+    _check_log.info(
+        "check kind=%s guest=%s seconds=%.2f answer=%s claims=%d",
+        kind, guest, seconds, answer_of(result)[0], len(result.get("claims") or []))
+
+
 def _analyze(url: str, text: str):
     if url:
         page, result = analyze_link(url)
@@ -515,13 +552,17 @@ def verify_as_guest(url: str, text: str, request: Request, response: Response, d
         raise HTTPException(403, GUEST_LIMIT_MESSAGE)
     ip = request.client.host if request.client else "unknown"
     throttle(f"verify:guest:{ip}", 6, 60)
+    started = time.perf_counter()
     kind, content, result = _analyze(url, text)
+    _record_timing(result, kind, started, guest=True)
     # Only successful checks count, so a broken link doesn't use up a free check.
     _count_guest_check(db, keys)
     left = status["remaining"] - 1
     shown = content if kind == "text" else (result.get("source") or {}).get("title") or url
+    answer, tone = answer_of(result)
     return {
         "id": None, "created": time.time(), "input_type": kind, "text": shown, **result,
+        "answer": answer, "answer_tone": tone,
         "guest": {"limit": GUEST_FREE_CHECKS, "used": GUEST_FREE_CHECKS - left, "remaining": left},
     }
 
@@ -542,10 +583,12 @@ def delete_check(cid: int, u: User = Depends(current_user), db: Session = Depend
 
 @app.get("/api/stats")
 def stats(u: User = Depends(current_user), db: Session = Depends(get_db)):
-    q = select(func.count()).select_from(Check).where(Check.user_id == u.id)
+    # Counted from the answers users saw (not the old style-classifier verdict column).
+    tones = dict.fromkeys(ANSWER_TONES, 0)
+    for result in db.scalars(select(Check.result).where(Check.user_id == u.id)):
+        tones[answer_of(result or {})[1]] += 1
     recent = db.scalars(select(Check).where(Check.user_id == u.id).order_by(Check.id.desc()).limit(5))
-    return {"total": db.scalar(q), "fake": db.scalar(q.where(Check.verdict == "Likely fake")),
-            "real": db.scalar(q.where(Check.verdict == "Likely real")), "recent": [check_out(c) for c in recent]}
+    return {"total": sum(tones.values()), **tones, "answers": tones, "recent": [check_out(c) for c in recent]}
 
 
 # Built React app: copied in by the Dockerfile, or frontend/dist when the Mac is the server.
