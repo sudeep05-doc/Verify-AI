@@ -228,10 +228,17 @@ export const verdictStyle = {
   Mixed: { plain: "Partly false", cls: 'from-orange-500 to-amber-500', chip: 'bg-orange-50 text-orange-700 ring-orange-200', icon: 'scale' },
   'Not enough evidence': { plain: "Can't verify", cls: 'from-slate-500 to-indigo-400', chip: 'bg-slate-100 text-slate-700 ring-slate-200', icon: 'search' },
 }
-export function VerdictChip({ verdict }) {
-  if (!verdict) return <span className="text-sm text-mut">Open to view</span>
-  const s = verdictStyle[verdict] || verdictStyle['Not enough evidence']
+// The answer the user saw (Likely REAL, Can't tell, SATIRE…), coloured by its tone.
+export const answerStyle = {
+  real: { label: 'Real', bar: 'bg-emerald-500', chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200', icon: 'shield' },
+  fake: { label: 'Fake', bar: 'bg-rose-500', chip: 'bg-rose-50 text-rose-700 ring-rose-200', icon: 'alert' },
+  mixed: { label: 'Partly false', bar: 'bg-orange-400', chip: 'bg-orange-50 text-orange-700 ring-orange-200', icon: 'scale' },
+  unclear: { label: "Can't tell", bar: 'bg-slate-300', chip: 'bg-slate-100 text-slate-700 ring-slate-200', icon: 'search' },
+}
+export function AnswerChip({ answer, tone }) {
+  if (!answer) return <span className="text-sm text-mut">Open to view</span>
+  const s = answerStyle[tone] || answerStyle.unclear
   return <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${s.chip}`}>
-    <Icon name={s.icon} className="h-3.5 w-3.5" />{verdict}
+    <Icon name={s.icon} className="h-3.5 w-3.5" />{answer}
   </span>
 }

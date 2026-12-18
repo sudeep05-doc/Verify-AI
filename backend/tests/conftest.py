@@ -17,6 +17,14 @@ def _no_local_wikipedia(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _no_wikidata_disk_cache(monkeypatch):
+    # Tests never read or write the real Wikidata cache on disk.
+    import websearch
+    monkeypatch.setattr(websearch, "_wikidata_cache", None)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_web_search(monkeypatch, request):
     # Mocked tests never reach the live web; web tests switch it on themselves.
     import detector

@@ -12,6 +12,7 @@ claim is about something that changes over time (leaders, populations, "current"
 Every item is a dict like the other evidence: source, url, snippet, _title.
 Only sources on TRUSTED_DOMAINS are used as evidence.
 """
+import json
 import logging
 import os
 import re
@@ -139,26 +140,93 @@ WIKIDATA_FACTS = [
 _UNITS = {"Q11573": "metres", "Q828224": "kilometres", "Q712226": "square kilometres", "Q174728": "centimetres"}
 
 
-# Wikidata shares Wikimedia's rate limits: a few requests at a time, and a pause after HTTP 429.
+# Wikidata shares Wikimedia's rate limits. Answers are kept in a disk cache (they survive a
+# restart), requests are spaced out, and after HTTP 429 we wait only as long as Wikidata asks.
 _wikidata_slots = threading.BoundedSemaphore(2)
+_wikidata_pace = threading.Lock()
+_wikidata_last = 0.0
 _wikidata_down_until = 0.0
-WIKIDATA_COOLDOWN = 120
+WIKIDATA_MIN_GAP = 0.2          # seconds between request starts
+WIKIDATA_COOLDOWN = 30          # after 403 / 5xx, or 429 without Retry-After
+WIKIDATA_MAX_COOLDOWN = 60
+
+
+class _DiskCache:
+    """Small SQLite cache of JSON API responses."""
+
+    def __init__(self, path, ttl):
+        import sqlite3
+        from pathlib import Path
+
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.ttl = ttl
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS responses (key TEXT PRIMARY KEY, saved REAL, body TEXT)")
+        self.db.commit()
+
+    def get(self, key):
+        with self.lock:
+            row = self.db.execute("SELECT saved, body FROM responses WHERE key = ?", (key,)).fetchone()
+        if row and time.time() - row[0] < self.ttl:
+            return json.loads(row[1])
+        return None
+
+    def put(self, key, value):
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO responses VALUES (?, ?, ?)", (key, time.time(), json.dumps(value)))
+            self.db.commit()
+
+
+def _open_wikidata_cache():
+    from pathlib import Path
+
+    path = os.getenv("WIKIDATA_CACHE", str(Path(__file__).parent / ".cache" / "wikidata.sqlite"))
+    if not path or path == "0":
+        return None
+    try:
+        return _DiskCache(path, float(os.getenv("WIKIDATA_CACHE_TTL", 86400)))
+    except Exception:  # noqa: BLE001 - the cache is optional
+        logger.exception("Wikidata cache unavailable")
+        return None
+
+
+_wikidata_cache = _open_wikidata_cache()
+
+
+def _retry_after(response):
+    try:
+        seconds = float(response.headers.get("retry-after", ""))
+    except ValueError:
+        return WIKIDATA_COOLDOWN
+    return min(max(seconds, 1.0), WIKIDATA_MAX_COOLDOWN)
 
 
 def _wikidata(params):
-    global _wikidata_down_until
+    global _wikidata_down_until, _wikidata_last
+    key = json.dumps(params, sort_keys=True)
+    if _wikidata_cache and (cached := _wikidata_cache.get(key)) is not None:
+        return cached
     if time.time() < _wikidata_down_until:
-        raise httpx.HTTPError("Wikidata is rate-limiting us; skipped for now")
+        raise httpx.HTTPError("Wikidata asked us to slow down; skipped for now")
     with _wikidata_slots:
+        with _wikidata_pace:
+            wait = _wikidata_last + WIKIDATA_MIN_GAP - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            _wikidata_last = time.time()
         try:
-            return _get(WIKIDATA_API, params={**params, "format": "json"}).json()
+            data = _get(WIKIDATA_API, params={**params, "format": "json"}).json()
         except httpx.HTTPStatusError as error:
-            if error.response.status_code in (403, 429) or error.response.status_code >= 500:
+            code = error.response.status_code
+            if code == 429:
+                _wikidata_down_until = time.time() + _retry_after(error.response)
+            elif code == 403 or code >= 500:
                 _wikidata_down_until = time.time() + WIKIDATA_COOLDOWN
             raise
-        except httpx.TimeoutException:
-            _wikidata_down_until = time.time() + WIKIDATA_COOLDOWN
-            raise
+    if _wikidata_cache and isinstance(data, dict) and "error" not in data:
+        _wikidata_cache.put(key, data)
+    return data
 
 
 @lru_cache(maxsize=256)

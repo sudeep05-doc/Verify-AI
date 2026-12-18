@@ -99,3 +99,30 @@ def test_health_page_and_security_headers(client):
     assert set(response.json()) >= {"models_loaded", "wikipedia_local", "uptime_seconds"}
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert response.headers["X-Frame-Options"] == "DENY"
+
+
+def _plain(tone, answer):
+    return {**RESULT, "overall_verdict": "Mostly refuted", "plain": {"tone": tone, "answer": answer, "summary": ""}}
+
+
+def test_history_and_dashboard_show_the_answer_the_user_saw(client):
+    client.post("/api/signup", json={"name": "Test User", "email": "answers@example.test", "password": "a-long-test-password"})
+    for result in (_plain("fake", "SATIRE: not real news"), _plain("real", "Likely REAL"),
+                   {**RESULT, "overall_verdict": "Mixed"}):   # an older check saved without a plain answer
+        client.analyze.return_value = dict(result)
+        shown = client.post("/api/verify", json=TEXT).json()
+        assert shown["answer"] and shown["timing"]["seconds"] >= 0
+
+    rows = client.get("/api/history").json()
+    assert [(r["answer"], r["answer_tone"]) for r in rows] == [
+        ("Partly FALSE", "mixed"), ("Likely REAL", "real"), ("SATIRE: not real news", "fake")]
+    stats = client.get("/api/stats").json()
+    assert stats["total"] == 3
+    assert stats["answers"] == {"real": 1, "fake": 1, "mixed": 1, "unclear": 0}
+    assert stats["recent"][0]["answer"] == "Partly FALSE"
+
+
+def test_guest_result_carries_answer_and_timing(client):
+    body = client.post("/api/verify", json=TEXT).json()
+    assert body["answer"] == "Can't tell" and body["answer_tone"] == "unclear"
+    assert body["timing"]["seconds"] >= 0

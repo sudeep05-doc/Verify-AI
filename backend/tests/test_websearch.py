@@ -1,4 +1,6 @@
 """Third evidence step (Wikidata, Google News, Brave) with mocked responses only."""
+import time
+
 import httpx
 import pytest
 
@@ -437,3 +439,61 @@ def test_encyclopedia_cannot_refute_a_news_event():
     assert gated["_scores"]["contradiction"] < detector.BLOCKING_STANCE and gated["stance"] != "REFUTES"
     # pasted text (not a news link) keeps Wikipedia's power to refute
     assert detector._story_gate(claim, [item])[0]["_scores"]["contradiction"] == 0.73
+
+
+# The real function: this module's autouse fixture replaces websearch._wikidata with a fake.
+_REAL_WIKIDATA = websearch._wikidata
+
+class _Resp:
+    def __init__(self, status=200, data=None, headers=None):
+        import httpx
+        self.status_code, self._data, self.headers = status, data or {}, httpx.Headers(headers or {})
+        self.request = httpx.Request("GET", websearch.WIKIDATA_API)
+
+    def json(self):
+        return self._data
+
+    def raise_for_status(self):
+        import httpx
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError("error", request=self.request, response=self)
+
+
+def test_wikidata_answers_are_cached_on_disk(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(websearch, "_get", lambda url, **kw: calls.append(kw) or _Resp(data={"search": []}))
+    monkeypatch.setattr(websearch, "_wikidata_cache", websearch._DiskCache(str(tmp_path / "wd.sqlite"), 3600))
+    monkeypatch.setattr(websearch, "_wikidata_down_until", 0.0)
+    params = {"action": "wbsearchentities", "search": "Bhutan"}
+    assert _REAL_WIKIDATA(params) == {"search": []}
+    assert _REAL_WIKIDATA(dict(params)) == {"search": []}
+    assert len(calls) == 1
+    # a new cache object on the same file, as after a server restart
+    monkeypatch.setattr(websearch, "_wikidata_cache", websearch._DiskCache(str(tmp_path / "wd.sqlite"), 3600))
+    _REAL_WIKIDATA(params)
+    assert len(calls) == 1
+
+
+def test_wikidata_waits_only_as_long_as_asked_after_429(monkeypatch):
+    import httpx
+    monkeypatch.setattr(websearch, "_wikidata_down_until", 0.0)
+    monkeypatch.setattr(websearch, "_get", lambda url, **kw: _Resp(429, headers={"Retry-After": "5"}).raise_for_status())
+    start = time.time()
+    with pytest.raises(httpx.HTTPStatusError):
+        _REAL_WIKIDATA({"action": "wbsearchentities", "search": "Paro"})
+    assert 4 <= websearch._wikidata_down_until - start <= 6
+    with pytest.raises(httpx.HTTPError):   # skipped while Wikidata asked us to wait
+        _REAL_WIKIDATA({"action": "wbsearchentities", "search": "Thimphu"})
+    monkeypatch.setattr(websearch, "_wikidata_down_until", 0.0)
+
+
+def test_wikidata_timeout_does_not_switch_it_off(monkeypatch):
+    import httpx
+    monkeypatch.setattr(websearch, "_wikidata_down_until", 0.0)
+
+    def slow(url, **kw):
+        raise httpx.ReadTimeout("slow")
+    monkeypatch.setattr(websearch, "_get", slow)
+    with pytest.raises(httpx.TimeoutException):
+        _REAL_WIKIDATA({"action": "wbsearchentities", "search": "Everest"})
+    assert websearch._wikidata_down_until == 0.0
