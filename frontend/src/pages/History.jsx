@@ -13,7 +13,13 @@ export default function History() {
   const open = Number(params.get('open')) || null
   const setOpen = id => setParams(id ? { open: String(id) } : {}, { replace: true })
 
-  useEffect(() => { api('/history').then(setRows).catch(() => setRows([])) }, [])
+  const [more, setMore] = useState(false), [loading, setLoading] = useState(false)
+  useEffect(() => { api('/history').then(r => { setRows(r); setMore(r.length === 50) }).catch(() => setRows([])) }, [])
+  const loadMore = async () => {
+    setLoading(true)
+    try { const next = await api(`/history?offset=${rows.length}&limit=50`); setRows([...rows, ...next]); setMore(next.length === 50) }
+    finally { setLoading(false) }
+  }
   useEffect(() => {
     if (open && rows) document.getElementById(`check-${open}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }, [open, rows])
@@ -32,7 +38,7 @@ export default function History() {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-3xl font-extrabold sm:text-4xl">History</h1>
-          <p className="mt-1 text-mut">Your last 50 checks{rows ? ` · ${rows.length} saved` : ''}.</p>
+          <p className="mt-1 text-mut">Your saved checks{rows ? ` · ${rows.length}${more ? '+' : ''} shown` : ''}.</p>
         </div>
         <Link to="/verify" className="btn-primary"><Icon name="sparkles" className="h-4 w-4" /> New check</Link>
       </div>
@@ -76,6 +82,10 @@ export default function History() {
                   </span>
                 </button>
                 <span className="hidden sm:inline-flex"><AnswerChip answer={c.answer} tone={c.answer_tone} /></span>
+                <Link to={`/check/${c.id}`} aria-label="Open this check on its own page"
+                  className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-slate-400 transition hover:bg-indigo-50 hover:text-brand">
+                  <Icon name="link" className="h-4 w-4" />
+                </Link>
                 <button onClick={() => del(c.id)} aria-label="Delete check"
                   className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-slate-400 transition hover:bg-rose-50 hover:text-rose-600">
                   <Icon name="trash" className="h-4 w-4" />
@@ -85,6 +95,11 @@ export default function History() {
             </div>
           ))}
       </div>
+      {more && !q.trim() && filter === 'All' && (
+        <div className="mt-5 text-center">
+          <button onClick={loadMore} disabled={loading} className="btn-ghost">{loading ? 'Loading…' : 'Show older checks'}</button>
+        </div>
+      )}
     </div>
   )
 }

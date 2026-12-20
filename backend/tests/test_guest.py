@@ -45,7 +45,7 @@ def client(monkeypatch):
 
 
 def test_guest_gets_two_free_checks_then_a_sign_up_prompt(client):
-    assert client.get("/api/guest").json() == {"limit": 2, "used": 0, "remaining": 2}
+    assert client.get("/api/guest").json() == {"limit": 2, "used": 0, "remaining": 2, "paused": False}
 
     first = client.post("/api/verify", json=TEXT)
     assert first.status_code == 200

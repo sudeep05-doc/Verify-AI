@@ -93,7 +93,7 @@ export default function Dashboard() {
         ) : (
           <div className="space-y-3">
             {s.recent.map(c => (
-              <Link key={c.id} to={`/history?open=${c.id}`}
+              <Link key={c.id} to={`/check/${c.id}`}
                 className="glass flex items-center gap-4 rounded-2xl p-4 transition hover:-translate-y-0.5 hover:shadow-lg">
                 <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-indigo-50 text-brand"><Icon name="news" className="h-5 w-5" /></span>
                 <div className="min-w-0 flex-1">

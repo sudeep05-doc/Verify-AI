@@ -94,7 +94,7 @@ export function Methodology() {
           <li>Opinions, predictions and jokes can't be fact-checked.</li>
           <li>The answer is a helpful first check, not a final ruling. Always look at the linked evidence.</li>
         </ul>
-        <p>See something wrong? Use the 👎 button under any result; we read every one. The code is open on {ext(REPO, 'GitHub')}.</p>
+        <p>See something wrong? Use the 👎 button under any result, or <Link to="/contact">write to us</Link>. The code is open on {ext(REPO, 'GitHub')}.</p>
       </Section>
       <div className="text-center"><Link to="/verify" className="btn-primary"><Icon name="sparkles" className="h-4 w-4" /> Try a check</Link></div>
     </Page>
@@ -114,6 +114,7 @@ export function Privacy() {
           <li><b>Images</b>: never stored. Only the text we read from the image is saved with the result.</li>
           <li><b>Feedback</b>: your 👍/👎, any comment, and the text of that check, so we can find and fix wrong answers.</li>
           <li><b>Share links</b>: if you share a result, a copy of that result is public to anyone with the link.</li>
+          <li><b>Contact messages</b>: your name, email and message, used only to answer you.</li>
           <li><b>Usage counts</b>: for each check, its kind, time taken and the answer shown, with no text, to keep the site running well.</li>
         </ul>
       </Section>
@@ -140,7 +141,7 @@ export function Privacy() {
         </ul>
       </Section>
       <Section title="Questions">
-        <p>Open an issue on our {ext(`${REPO}/issues`, 'GitHub page')}. Please don't post personal details there.</p>
+        <p>Use our <Link to="/contact">contact form</Link>, or open an issue on our {ext(`${REPO}/issues`, 'GitHub page')} (please don't post personal details there).</p>
       </Section>
     </Page>
   )
