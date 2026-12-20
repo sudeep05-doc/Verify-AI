@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import envfile  # noqa: F401 - loads backend/.env before the settings below are read
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -14,7 +14,10 @@ import article as articles
 import detector
 from auth import check_pw, hash_pw, throttle
 from db import Base, engine, get_db
-from models import Check, CheckInput, GuestUsage, User, UserSession
+from collections import OrderedDict
+from html import escape
+from sqlalchemy import delete
+from models import Check, CheckInput, Feedback, GuestUsage, SharedResult, User, UserSession
 
 Base.metadata.create_all(engine)  # add Alembic migrations once the schema stabilises
 SESSION_SECONDS = 14 * 86400
@@ -471,6 +474,8 @@ def delete_account(body: ConfirmIn, resp: Response, u: User = Depends(current_us
     throttle(f"del:{u.id}", 5, 600)
     if not check_pw(body.password, u.pw_hash):
         raise HTTPException(403, "Password is incorrect.")
+    _forget_checks(db, db.scalars(select(Check.id).where(Check.user_id == u.id)))
+    db.execute(delete(Feedback).where(Feedback.user_id == u.id))
     db.delete(u); db.commit()
     resp.delete_cookie("sid")
     return {"ok": True}
@@ -560,11 +565,128 @@ def verify_as_guest(url: str, text: str, request: Request, response: Response, d
     left = status["remaining"] - 1
     shown = content if kind == "text" else (result.get("source") or {}).get("title") or url
     answer, tone = answer_of(result)
-    return {
-        "id": None, "created": time.time(), "input_type": kind, "text": shown, **result,
-        "answer": answer, "answer_tone": tone,
-        "guest": {"limit": GUEST_FREE_CHECKS, "used": GUEST_FREE_CHECKS - left, "remaining": left},
-    }
+    out = {"id": None, "created": time.time(), "input_type": kind, "text": shown, **result,
+           "answer": answer, "answer_tone": tone}
+    return {**out, "result_key": _remember_guest_result(out),
+            "guest": {"limit": GUEST_FREE_CHECKS, "used": GUEST_FREE_CHECKS - left, "remaining": left}}
+
+
+# Guest results are not saved, but a guest may rate or share one right after seeing it. The
+# server keeps its own copy for a while, so a shared page can never show a result the browser
+# made up.
+GUEST_RESULT_SECONDS = 3 * 3600
+_guest_results: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
+_guest_results_lock = threading.Lock()
+
+
+def _remember_guest_result(out: dict) -> str:
+    key = secrets.token_urlsafe(18)
+    with _guest_results_lock:
+        _guest_results[key] = (time.time(), out)
+        while len(_guest_results) > 2000:
+            _guest_results.popitem(last=False)
+    return key
+
+
+def _guest_result(key: str | None) -> dict | None:
+    if not key:
+        return None
+    with _guest_results_lock:
+        found = _guest_results.get(key)
+    if not found or found[0] < time.time() - GUEST_RESULT_SECONDS:
+        return None
+    return found[1]
+
+
+def _owned_result(db: Session, u: User | None, check_id: int | None, result_key: str | None):
+    """The result being rated or shared: one of the user's saved checks, or a recent guest check."""
+    if check_id is not None:
+        c = db.get(Check, check_id)
+        if u is None or c is None or c.user_id != u.id:
+            raise HTTPException(404, "We couldn't find that check.")
+        return c, check_out(c)
+    out = _guest_result(result_key)
+    if out is None:
+        raise HTTPException(410, "This result has expired. Run the check again to rate or share it.")
+    return None, out
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+class FeedbackIn(BaseModel):
+    check_id: int | None = None
+    result_key: str | None = Field(None, max_length=64)
+    vote: str = Field(pattern="^(up|down)$")
+    comment: str | None = Field(None, max_length=500)
+
+
+@app.post("/api/feedback")
+def feedback(body: FeedbackIn, request: Request, u: User | None = Depends(optional_user),
+             db: Session = Depends(get_db)):
+    """Thumbs up or down on an answer. Voting again on the same result changes the vote."""
+    throttle(f"feedback:{_client_ip(request)}", 20, 60)
+    c, out = _owned_result(db, u, body.check_id, body.result_key)
+    if c is not None:
+        row = db.scalar(select(Feedback).where(Feedback.check_id == c.id))
+    else:
+        row = db.scalar(select(Feedback).where(Feedback.result_key == body.result_key))
+    if row is None:
+        row = Feedback(check_id=c.id if c else None, result_key=None if c else body.result_key,
+                       user_id=u.id if u else None)
+        db.add(row)
+    row.vote = body.vote
+    row.comment = (body.comment or "").strip() or None
+    row.answer = str(out.get("answer") or "")[:60]
+    row.text = str(out.get("text") or "")[:2000]
+    row.created = time.time()
+    db.commit()
+    return {"ok": True, "vote": row.vote}
+
+
+class ShareIn(BaseModel):
+    check_id: int | None = None
+    result_key: str | None = Field(None, max_length=64)
+
+
+_PRIVATE_FIELDS = {"id", "guest", "result_key", "timing"}
+
+
+@app.post("/api/share")
+def share(body: ShareIn, request: Request, u: User | None = Depends(optional_user),
+          db: Session = Depends(get_db)):
+    """A public link to a frozen copy of one result. Sharing the same result twice gives the same link."""
+    throttle(f"share:{_client_ip(request)}", 10, 60)
+    c, out = _owned_result(db, u, body.check_id, body.result_key)
+    if c is not None:
+        row = db.scalar(select(SharedResult).where(SharedResult.check_id == c.id))
+    else:
+        row = db.scalar(select(SharedResult).where(SharedResult.result_key == body.result_key))
+    if row is None:
+        row = SharedResult(token=secrets.token_urlsafe(12), check_id=c.id if c else None,
+                           result_key=None if c else body.result_key,
+                           payload={k: v for k, v in out.items() if k not in _PRIVATE_FIELDS})
+        db.add(row); db.commit()
+    return {"token": row.token, "path": f"/r/{row.token}"}
+
+
+@app.get("/api/shared/{token}")
+def shared(token: str, db: Session = Depends(get_db)):
+    row = db.get(SharedResult, token[:32])
+    if row is None:
+        raise HTTPException(404, "This shared result doesn't exist or was deleted.")
+    row.views = (row.views or 0) + 1
+    db.commit()
+    return {**row.payload, "shared": {"token": row.token, "created": row.created, "views": row.views}}
+
+
+def _forget_checks(db: Session, check_ids):
+    """Deleting a check also deletes its share link and feedback (SQLite doesn't cascade)."""
+    ids = list(check_ids)
+    if ids:
+        db.execute(delete(SharedResult).where(SharedResult.check_id.in_(ids)))
+        db.execute(delete(Feedback).where(Feedback.check_id.in_(ids)))
 
 
 @app.get("/api/history")
@@ -577,6 +699,7 @@ def history(u: User = Depends(current_user), db: Session = Depends(get_db)):
 def delete_check(cid: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
     c = db.get(Check, cid)
     if c and c.user_id == u.id:
+        _forget_checks(db, [c.id])
         db.delete(c); db.commit()
     return {"ok": True}
 
@@ -597,8 +720,31 @@ if DIST.exists():
     app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD"])  # HEAD: uptime monitors, link previews
-    def spa(path: str):
+    def spa(path: str, db: Session = Depends(get_db)):
         if path.startswith("api/"):
             raise HTTPException(404)
+        match = re.fullmatch(r"r/([A-Za-z0-9_-]{8,32})", path)
+        if match:
+            return _shared_page(db, match.group(1))
         f = (DIST / path).resolve()
         return FileResponse(f if path and f.is_file() and DIST.resolve() in f.parents else DIST / "index.html")
+
+    def _shared_page(db: Session, token: str):
+        """index.html with the answer in its link-preview tags, so WhatsApp and others show it."""
+        page = (DIST / "index.html").read_text()
+        row = db.get(SharedResult, token)
+        if row is None:
+            return HTMLResponse(page)
+        answer = row.payload.get("answer") or "Verify AI result"
+        claim = re.sub(r"\s+", " ", str(row.payload.get("text") or "")).strip()
+        summary = (row.payload.get("plain") or {}).get("summary") or ""
+        title = escape(f"{answer}: {claim[:80]}{'…' if len(claim) > 80 else ''} | Verify AI")
+        about = escape(f"{summary} Checked by Verify AI against Wikipedia and trusted news.".strip())
+        tags = (f'<meta property="og:title" content="{title}"><meta property="og:description" content="{about}">'
+                f'<meta property="og:type" content="article"><meta property="og:site_name" content="Verify AI">'
+                f'<meta name="twitter:card" content="summary">')
+        # Function replacements: a backslash in the claim must not be read as a regex group.
+        page = re.sub(r"<title>.*?</title>", lambda _: f"<title>{title}</title>", page, count=1, flags=re.S)
+        page = re.sub(r'<meta name="description" content="[^"]*">',
+                      lambda _: f'<meta name="description" content="{about}">', page, count=1)
+        return HTMLResponse(page.replace("</head>", tags + "</head>", 1))

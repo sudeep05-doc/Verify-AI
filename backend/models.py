@@ -55,3 +55,28 @@ class GuestUsage(Base):
     key: Mapped[str] = mapped_column(String(64), primary_key=True)  # sha256 of the guest token or ip+day
     count: Mapped[int] = mapped_column(Integer, default=0)
     updated: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class Feedback(Base):
+    """A user's thumbs up or down on one answer, with what was checked, to find where we go wrong."""
+    __tablename__ = "feedback"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    check_id: Mapped[int | None] = mapped_column(ForeignKey("checks.id", ondelete="CASCADE"), index=True, nullable=True)
+    result_key: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)  # guest checks
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=True)
+    vote: Mapped[str] = mapped_column(String(4))  # up | down
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    answer: Mapped[str] = mapped_column(String(60))
+    text: Mapped[str] = mapped_column(Text)  # what was checked (first 2,000 characters)
+    created: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class SharedResult(Base):
+    """A result someone chose to share: a frozen public copy, opened at /r/<token>."""
+    __tablename__ = "shared_results"
+    token: Mapped[str] = mapped_column(String(32), primary_key=True)
+    check_id: Mapped[int | None] = mapped_column(ForeignKey("checks.id", ondelete="CASCADE"), index=True, nullable=True)
+    result_key: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)  # guest checks
+    payload: Mapped[dict] = mapped_column(JSONType)
+    views: Mapped[int] = mapped_column(Integer, default=0)
+    created: Mapped[float] = mapped_column(Float, default=time.time)

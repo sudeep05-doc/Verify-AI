@@ -123,6 +123,33 @@ Do not run `npm run build` by hand while the site is live: it replaces the copy 
 
 To restore: stop the server, then `gunzip -c ~/Backups/Verify-AI/verify-<date>.db.gz > backend/verify.db`, and start it again.
 
+### Uptime monitoring
+
+The site runs on this Mac, so a free external monitor emails you when it can't be reached (lid
+closed, battery empty, Wi-Fi down, or a macOS restart). Create a free UptimeRobot account and add
+this monitor:
+
+| Setting | Value |
+|---|---|
+| Type | HTTP(s) - Keyword |
+| URL | `https://verify-ai.tail8d5a31.ts.net/api/health` |
+| Keyword | `ok` |
+| Interval | 5 minutes |
+
+Crashes are already handled: launchd restarts the server, and `caffeinate` stops the Mac sleeping
+while it is idle.
+
+### User feedback and share links
+
+Every result has "Was this answer right?" buttons and a share link (`/r/<token>`, with the answer
+in the WhatsApp or Telegram preview). To see where answers go wrong:
+
+```bash
+cd backend && python ../scripts/feedback_report.py --days 7
+```
+
+Deleting a check or an account also deletes its share link and feedback.
+
 ## Private settings (API keys)
 Copy `backend/.env.example` to `backend/.env` and fill in the keys you have (all optional and free):
 `BRAVE_API_KEY` (Brave Search free plan), `FACTCHECK_KEY` (Google Fact Check Tools) and `WIKIPEDIA_CONTACT`.
