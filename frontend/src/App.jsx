@@ -7,6 +7,7 @@ import Dashboard from './pages/Dashboard.jsx'
 import Verify from './pages/Verify.jsx'
 import History from './pages/History.jsx'
 import Profile from './pages/Profile.jsx'
+import Shared from './pages/Shared.jsx'
 import { Footer, Icon, Logo, Navbar, ScrollTop } from './ui.jsx'
 
 function UserMenu() {
@@ -104,6 +105,7 @@ export default function App() {
       </Route>
       <Route element={<Layout guestOk />}>
         <Route path="/verify" element={<Verify />} />
+        <Route path="/r/:token" element={<Shared />} />
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>

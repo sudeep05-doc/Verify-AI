@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { pct, tone } from './api'
 import { Icon, LabelBadge, styleFor, verdictStyle } from './ui.jsx'
+import ResultActions from './Actions.jsx'
 
 // "4 of 5 claims supported" from the API, or from the labels for older stored results.
 const verdictSummary = r => {
@@ -395,6 +396,7 @@ export default function Result({ r }) {
           )}
         </details>
       )}
+      {r.overall_verdict && <ResultActions key={r.id ?? r.result_key} r={r} />}
       <p className="flex items-center gap-2 text-sm text-mut">
         <Icon name="alert" className="h-4 w-4 shrink-0" />
         Verify AI checks claims automatically and can make mistakes. For important decisions, open the sources above.
