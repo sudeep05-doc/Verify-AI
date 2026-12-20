@@ -155,6 +155,19 @@ class LocalWikipedia:
                 break
         return tuple(results[:limit])
 
+    def variants(self, name, limit=40):
+        """Articles titled `name` or `name (something)`: "Soul Food", "Soul Food (film)",
+        "Soul Food (TV series)" ... as (page_id, title, url), exact title first."""
+        key = title_key(name)
+        if not key:
+            return []
+        rows = self._db().execute(
+            "SELECT id, title, url FROM pages WHERE title_key = ? "
+            "UNION ALL SELECT id, title, url FROM pages WHERE title_key >= ? AND title_key < ? LIMIT ?",
+            (key, key + " (", key + " )", limit + 1),
+        ).fetchall()
+        return [self._result(row) for row in rows]
+
     def page(self, page_id):
         """(page_id, title, url, text) or None."""
         try:

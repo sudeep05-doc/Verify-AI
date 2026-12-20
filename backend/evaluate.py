@@ -10,7 +10,8 @@ Systems:
   style          baseline: the writing-style fake news classifier on the claim alone
   basic          the NLI verifier with every improvement switched off
   full           Verify AI as deployed
-  -<feature>     full minus one improvement (leave-one-out ablation)
+  no-<feature>   full minus one improvement (leave-one-out ablation), e.g. no-large_nli
+                 (-<feature> also works in code; on the command line a leading "-" reads as an option)
 
 Outputs (in --out, default eval_results/): results.json, results.md (tables for the
 paper) and predictions.csv (one row per claim and system, for error analysis).
@@ -49,7 +50,7 @@ DATASETS = OPEN_DATASETS + ("quantemp",)
 DEFAULT_SIZES = {"fever": 90, "fever-numeric": 60, "quantemp": 150}
 FEATURES = tuple(detector.FEATURES)
 # Features that only matter when evidence is retrieved from Wikipedia pages.
-RETRIEVAL_FEATURES = {"sentence_premise", "primary_override"}
+RETRIEVAL_FEATURES = {"sentence_premise", "primary_override", "title_spans", "paragraph_context", "sentence_nli", "meaning_variants"}
 QUANTEMP_LABELS = {"True": "SUPPORTS", "False": "REFUTES", "Conflicting": "CONFLICTING"}
 VERDICT_LABELS = {
     "Mostly supported": "SUPPORTS",
@@ -165,6 +166,8 @@ def feature_flags(system):
         return {feature: False for feature in FEATURES}
     if system.startswith("-"):
         return {system[1:]: False}
+    if system.startswith("no-"):
+        return {system[3:]: False}
     raise ValueError(system)
 
 
@@ -415,7 +418,8 @@ def main():
     if args.size is not None and not 3 <= args.size <= 3000:
         parser.error("--size must be between 3 and 3000")
     sizes = {name: args.size or DEFAULT_SIZES[name] for name in DATASETS}
-    run(args.datasets, sizes, args.seed, args.out, args.systems)
+    systems = [f"-{name[3:]}" if name.startswith("no-") else name for name in args.systems or []] or None
+    run(args.datasets, sizes, args.seed, args.out, systems)
     print(f"\nWrote {args.out / 'results.md'}, results.json and predictions.csv")
 
 

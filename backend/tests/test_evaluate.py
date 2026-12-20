@@ -22,12 +22,12 @@ def scores(entailment, neutral, contradiction):
 
 
 def test_features_switch_and_restore():
-    assert all(detector.FEATURES.values())
+    before = dict(detector.FEATURES)   # large_nli is off in mocked tests (conftest)
     with detector.features(amount_check=False, max_evidence=False):
         assert detector.FEATURES["amount_check"] is False
         assert detector.FEATURES["max_evidence"] is False
         assert detector.FEATURES["direction_check"] is True
-    assert all(detector.FEATURES.values())
+    assert detector.FEATURES == before
     with pytest.raises(ValueError):
         with detector.features(no_such_feature=False):
             pass
