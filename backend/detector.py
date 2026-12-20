@@ -724,9 +724,12 @@ def normalize_claim(claim):
         title = re.sub(r"\s*\([^)]*\)$", "", matches[0][0]).strip()
         core = re.sub(r"^the\s+", "", mention.strip(), flags=re.I)
         last = core.split()[-1].casefold() if core.split() else ""
+        local = wikilocal.get()
         if (last and title.casefold().split()[-1:] == [last] and title.casefold() != core.casefold()
                 and len(title.split()) <= len(core.split()) + 2
-                and title.casefold() not in normalized.casefold()):   # no "The The Bassoon King"
+                and title.casefold() not in normalized.casefold()   # no "The The Bassoon King"
+                # "New York" is a name of its own, not short for "New Kingston, New York".
+                and ", " not in title and not (local and len(core.split()) > 1 and local.has_title(core))):
             normalized = re.sub(re.escape(core), title, normalized, count=1, flags=re.I)
 
     return _fix_simple_grammar(re.sub(r"\s+", " ", normalized).strip())
@@ -1683,6 +1686,57 @@ def _swapped_claim(claim):
 DIRECTION_MARGIN = 0.25
 
 
+# "The Cincinnati Kid is a 1965 American sports drama film": Wikipedia's first sentence about a
+# creative work gives its year, so a claim that puts its making in another year is wrong.
+_WORK_YEAR = re.compile(
+    r"\b(?:is|was)\s+an?\s+(?P<year>1[89]\d\d|20\d\d)\b[^.]{0,90}?\b(?P<kind>film|movie|album|novel|book|"
+    r"song|single|video\s+game|television\s+series|tv\s+series|series|play|musical|documentary|opera|painting)\b",
+    re.I)
+_RELEASE_VERB = re.compile(r"\b(?:released|premiered|published|came\s+out|debuted|launched|aired)\b", re.I)
+_MAKING_VERB = re.compile(
+    r"\b(?:released|directed|produced|premiered|published|came\s+out|written|recorded|filmed|"
+    r"painted|composed|debuted|launched|aired)\b", re.I)
+# Writing, filming or producing happens before release: only a gap this large before it counts.
+MAKING_YEARS_BEFORE = 5
+_REMAKE_WORDS = re.compile(r"\b(?:re-?released|remaster\w*|reissue\w*|remade|remake|re-?run|sequel|"
+                           r"anniversary|home\s+video|dvd|blu-?ray|vhs|4k|discs?|formats?|digital\w*|"
+                           r"versions?|streaming|re-?published|editions?|translat\w*|adapt\w*)\b", re.I)
+WORK_YEAR_REFUTES = 0.9
+
+
+def _year_checked_scores(item, claim, scores):
+    """A creative work's year in its article's first sentence against the year a claim gives
+    for making or releasing it. Only for the work's own article, and only when the claim's year
+    appears nowhere in the passage (it may be a re-release or another event)."""
+    if not FEATURES["amount_check"] or not _is_wikipedia(item) or scores["contradiction"] >= WORK_YEAR_REFUTES:
+        return scores
+    claim_years = set(re.findall(r"\b(1[89]\d\d|20\d\d)\b", claim))
+    if len(claim_years) != 1 or not _MAKING_VERB.search(claim) or _REMAKE_WORDS.search(claim):
+        return scores
+    snippet = item.get("snippet", "")
+    lead = _split_evidence_sentences(snippet)[:1]
+    match = _WORK_YEAR.search(lead[0]) if lead else None
+    page = item.get("_title") or item.get("source", "").removeprefix("Wikipedia: ")
+    if re.search(r"\([^)]*\)$", page):
+        return scores   # "The Man in the Iron Mask (1923 film)": one of several works with this name
+    title = page
+    claimed = next(iter(claim_years))
+    if match and not _RELEASE_VERB.search(claim):
+        gap = int(match.group("year")) - int(claimed)
+        if 0 < gap < MAKING_YEARS_BEFORE:
+            return scores   # "written in 2011" for a 2015 film can be true
+    if (not match or match.group("year") == claimed or claimed in snippet
+            or not title or title.casefold() not in claim.casefold()
+            or not lead[0].casefold().startswith(title.casefold()[:20])):
+        return scores
+    contradiction = WORK_YEAR_REFUTES
+    return {**scores, "contradiction": contradiction, "entailment": min(scores["entailment"], 1 - contradiction),
+            "neutral": max(0.0, 1 - contradiction - min(scores["entailment"], 1 - contradiction)),
+            "_amount": (match.group("year"), claimed),
+            "_note": f"Different year: the source says it is a {match.group('year')} {match.group('kind').lower()}, "
+                     f"the claim says {claimed}."}
+
+
 def _direction_checked_scores(premise, claim, scores):
     """Catch reversed statements ("chemical energy into light energy").
 
@@ -1896,6 +1950,7 @@ def _score_passages(claim, retrieved):
         scores = _scored_as(item, _without_hedged_refutation, item["snippet"], claim, scores)
         scores = _scored_as(item, _direction_checked_scores, item["snippet"], claim, scores)
         scores = _amount_checked_scores(scores, compared, any_agreement)
+        scores = _year_checked_scores(item, claim, scores)
         note = (
             "The source states the reverse direction of this claim."
             if scores.get("_direction_reversed") else scores.get("_note")

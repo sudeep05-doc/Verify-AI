@@ -15,6 +15,74 @@ const EXAMPLES = [
   { label: 'Space', text: 'Mars has two moons, Phobos and Deimos. Jupiter is the largest planet in the Solar System.' },
 ]
 const READ_STAGE = { icon: 'news', label: 'Reading the article' }
+const OCR_STAGE = { icon: 'image', label: 'Reading the text in the image' }
+const MAX_IMAGE = 5 * 1024 * 1024
+const MAX_SIDE = 2400
+
+// Big phone photos are shrunk in the browser first: faster upload and faster reading,
+// and still sharp enough for text.
+function loadImage(file) {
+  return new Promise((resolve, reject) => {
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) return reject(new Error('Please choose a PNG, JPEG, WebP or GIF image.'))
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error("That file couldn't be opened."))
+    reader.onload = () => {
+      const img = new Image()
+      img.onerror = () => reject(new Error("That file couldn't be opened as an image."))
+      img.onload = () => {
+        const scale = Math.min(1, MAX_SIDE / Math.max(img.width, img.height))
+        if (scale === 1 && file.size <= MAX_IMAGE * 0.7) return resolve(reader.result)
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale)
+        const ctx = canvas.getContext('2d')
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height)
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+        const out = canvas.toDataURL('image/jpeg', 0.92)
+        if (out.length * 0.75 > MAX_IMAGE) return reject(new Error('That image is too large. Please use one under 5 MB.'))
+        resolve(out)
+      }
+      img.src = reader.result
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
+function ImagePicker({ image, setImage, busy, setErr }) {
+  const input = useRef(null), [over, setOver] = useState(false)
+  const take = async file => {
+    if (!file) return
+    setErr('')
+    try { setImage(await loadImage(file)) } catch (x) { setErr(x.message) }
+  }
+  useEffect(() => {
+    const onPaste = e => {
+      const file = [...(e.clipboardData?.files || [])].find(f => f.type.startsWith('image/'))
+      if (file && !busy) { e.preventDefault(); take(file) }
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  })
+  if (image) return (
+    <div className="relative overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-line">
+      <img src={image} alt="The image you chose to check" className="mx-auto max-h-80 object-contain" />
+      {!busy && <button onClick={() => { setImage(''); setErr('') }} aria-label="Remove image"
+        className="absolute top-3 right-3 grid h-8 w-8 place-items-center rounded-lg bg-white/90 text-slate-500 shadow-sm hover:text-ink">
+        <Icon name="close" className="h-4 w-4" /></button>}
+    </div>
+  )
+  return (
+    <button type="button" disabled={busy} onClick={() => input.current?.click()}
+      onDragOver={e => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)}
+      onDrop={e => { e.preventDefault(); setOver(false); take(e.dataTransfer.files?.[0]) }}
+      className={`flex min-h-52 w-full flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed p-6 text-center transition ${over ? 'border-indigo-400 bg-indigo-50/70' : 'border-slate-300 bg-white/60 hover:border-indigo-300'}`}>
+      <span className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-brand text-white"><Icon name="image" className="h-6 w-6" /></span>
+      <span className="font-semibold">Choose an image, drop it here, or paste it</span>
+      <span className="text-sm text-mut">A screenshot of a post, a forwarded picture with text, a headline. PNG, JPEG or WebP, up to 5 MB.</span>
+      <input ref={input} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden"
+        onChange={e => { take(e.target.files?.[0]); e.target.value = '' }} />
+    </button>
+  )
+}
 const STAGES = [
   { icon: 'split', label: 'Splitting text into claims' },
   { icon: 'search', label: 'Searching Wikipedia & news' },
@@ -79,16 +147,16 @@ function SignUpPrompt({ limit, onClose }) {
 export default function Verify() {
   const { user, setUser } = useAuth()
   const [guest, setGuest] = useState(null), [prompt, setPrompt] = useState(false)
-  const [mode, setMode] = useState('text'), [url, setUrl] = useState('')
+  const [mode, setMode] = useState('text'), [url, setUrl] = useState(''), [image, setImage] = useState('')
   const [text, setText] = useState(''), [res, setRes] = useState(null)
   const [err, setErr] = useState(''), [busy, setBusy] = useState(false), [stage, setStage] = useState(0)
   const resultRef = useRef(null)
-  const stages = mode === 'url' ? [READ_STAGE, ...STAGES.slice(1)] : STAGES
+  const stages = mode === 'url' ? [READ_STAGE, ...STAGES.slice(1)] : mode === 'image' ? [OCR_STAGE, ...STAGES.slice(1)] : STAGES
 
   useEffect(() => {
     if (!busy) return
     setStage(0)
-    const t = setInterval(() => setStage(s => Math.min(s + 1, STAGES.length - 1)), mode === 'url' ? 3000 : 2200)
+    const t = setInterval(() => setStage(s => Math.min(s + 1, STAGES.length - 1)), mode === 'text' ? 2200 : 3000)
     return () => clearInterval(t)
   }, [busy, mode])
   useEffect(() => {
@@ -102,9 +170,10 @@ export default function Verify() {
     if (!user && guest && guest.remaining <= 0) return setPrompt(true)
     if (mode === 'url' && !/^(https?:\/\/)?[^\s/]+\.[^\s]{2,}/i.test(url.trim())) return setErr('Please paste a full news link, for example https://www.example.com/news/story.')
     if (mode === 'text' && text.trim().length < MIN) return setErr(`Please enter at least ${MIN} characters.`)
+    if (mode === 'image' && !image) return setErr('Please choose an image first.')
     setBusy(true); setRes(null)
     try {
-      const out = await api('/verify', 'POST', mode === 'url' ? { url: url.trim() } : { text })
+      const out = await api('/verify', 'POST', mode === 'url' ? { url: url.trim() } : mode === 'image' ? { image } : { text })
       setRes(out)
       if (out.guest) setGuest(out.guest)
     } catch (x) {
@@ -121,15 +190,17 @@ export default function Verify() {
   return (
     <div>
       <Pill><Icon name="sparkles" className="h-3.5 w-3.5" /> Claim verification</Pill>
-      <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Verify <span className="text-gradient">{mode === 'url' ? 'a news link' : 'text'}</span></h1>
+      <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Verify <span className="text-gradient">{mode === 'url' ? 'a news link' : mode === 'image' ? 'an image' : 'text'}</span></h1>
       <p className="mt-1 text-mut">{mode === 'url'
         ? 'Paste a link to a news article. We read it, check its claims and look at the headline, the website and the date.'
-        : 'Paste a headline, social post or article. English works best.'}</p>
+        : mode === 'image'
+          ? 'Upload a screenshot or picture with text in it. We read the text and check its claims.'
+          : 'Paste a headline, social post or article. English works best.'}</p>
 
       {!user && guest && <GuestBanner guest={guest} />}
 
       <div className="mt-6 inline-flex rounded-2xl bg-white/70 p-1 ring-1 ring-line" role="tablist" aria-label="What to verify">
-        {[['text', 'split', 'Text'], ['url', 'link', 'News link']].map(([m, icon, label]) => (
+        {[['text', 'split', 'Text'], ['url', 'link', 'News link'], ['image', 'image', 'Image']].map(([m, icon, label]) => (
           <button key={m} role="tab" aria-selected={mode === m} disabled={busy}
             onClick={() => { setMode(m); setErr(''); setRes(null) }}
             className={`flex items-center gap-1.5 rounded-xl px-4 py-2 text-sm font-semibold transition disabled:opacity-60 ${mode === m ? 'bg-ink text-white shadow' : 'text-slate-600 hover:text-ink'}`}>
@@ -138,7 +209,19 @@ export default function Verify() {
         ))}
       </div>
 
-      {mode === 'url' ? (
+      {mode === 'image' ? (
+        <div className="glass mt-4 rounded-3xl p-4 sm:p-5">
+          <ImagePicker image={image} setImage={setImage} busy={busy} setErr={setErr} />
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <p className="min-w-0 flex-1 text-xs text-mut">We check the <b>text</b> in the image (English). We can't yet tell whether the picture itself is real or edited. The image isn't stored; only the text we read is saved with your result.</p>
+            <button onClick={run} disabled={busy || !image} className="btn-primary">
+              {busy ? <><span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" /> Checking…</> : <><Icon name="shield" className="h-4 w-4" /> Check image</>}
+            </button>
+          </div>
+          {err && <p role="alert" className="mt-3 flex items-center gap-2 rounded-xl bg-rose-50 px-3 py-2.5 text-sm text-rose-700 ring-1 ring-rose-200">
+            <Icon name="alert" className="h-4 w-4 shrink-0" />{err}</p>}
+        </div>
+      ) : mode === 'url' ? (
         <div className="glass mt-4 rounded-3xl p-4 sm:p-5">
           <div className="flex flex-col gap-3 sm:flex-row">
             <div className="relative flex-1">
