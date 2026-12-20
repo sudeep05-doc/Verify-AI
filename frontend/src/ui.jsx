@@ -104,7 +104,7 @@ export function Footer() {
   return (
     <footer className="relative mt-24 overflow-hidden bg-[#0b1024] text-slate-300">
       <div className="pointer-events-none absolute -top-40 left-1/2 h-80 w-[60rem] -translate-x-1/2 rounded-full bg-indigo-600/25 blur-3xl" />
-      <div className="relative mx-auto grid max-w-6xl gap-10 px-6 py-14 md:grid-cols-[1.4fr_1fr_1fr]">
+      <div className="relative mx-auto grid max-w-6xl gap-10 px-6 py-14 md:grid-cols-[1.4fr_1fr_1fr_1fr]">
         <div>
           <Logo dark />
           <p className="mt-4 max-w-sm text-sm leading-6 text-slate-400">
@@ -120,12 +120,19 @@ export function Footer() {
           </ul>
         </div>
         <div>
+          <h4 className="text-xs font-semibold tracking-widest text-indigo-300 uppercase">About</h4>
+          <ul className="mt-4 space-y-2.5 text-sm">
+            <li><Link className="hover:text-white" to="/methodology">How we check</Link></li>
+            <li><Link className="hover:text-white" to="/privacy">Privacy policy</Link></li>
+            <li><Link className="hover:text-white" to="/terms">Terms of use</Link></li>
+          </ul>
+        </div>
+        <div>
           <h4 className="text-xs font-semibold tracking-widest text-indigo-300 uppercase">Evidence sources</h4>
           <ul className="mt-4 space-y-2.5 text-sm">
             <li><a className="hover:text-white" href="https://www.wikipedia.org/" target="_blank" rel="noopener noreferrer">Wikipedia</a></li>
             <li><a className="hover:text-white" href="https://www.wikidata.org/" target="_blank" rel="noopener noreferrer">Wikidata</a></li>
             <li><a className="hover:text-white" href="https://news.google.com/" target="_blank" rel="noopener noreferrer">Trusted news outlets</a></li>
-            <li><a className="hover:text-white" href="https://www.gdeltproject.org/" target="_blank" rel="noopener noreferrer">GDELT news</a></li>
             <li><a className="hover:text-white" href="https://toolbox.google.com/factcheck/explorer" target="_blank" rel="noopener noreferrer">Google Fact Check</a></li>
           </ul>
         </div>
