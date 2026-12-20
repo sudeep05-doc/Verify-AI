@@ -9,6 +9,8 @@ import History from './pages/History.jsx'
 import Profile from './pages/Profile.jsx'
 import Shared from './pages/Shared.jsx'
 import Admin from './pages/Admin.jsx'
+import CheckPage from './pages/CheckPage.jsx'
+import Contact from './pages/Contact.jsx'
 import { Forgot, Reset } from './pages/Reset.jsx'
 import { Methodology, Privacy, Terms } from './pages/Info.jsx'
 import { Footer, Icon, Logo, Navbar, ScrollTop } from './ui.jsx'
@@ -111,6 +113,7 @@ export default function App() {
         <Route path="/history" element={<History />} />
         <Route path="/profile" element={<Profile />} />
         <Route path="/admin" element={<Admin />} />
+        <Route path="/check/:id" element={<CheckPage />} />
       </Route>
       <Route element={<Layout guestOk />}>
         <Route path="/verify" element={<Verify />} />
@@ -118,6 +121,7 @@ export default function App() {
         <Route path="/methodology" element={<Methodology />} />
         <Route path="/privacy" element={<Privacy />} />
         <Route path="/terms" element={<Terms />} />
+        <Route path="/contact" element={<Contact />} />
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>

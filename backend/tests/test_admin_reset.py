@@ -43,7 +43,7 @@ def test_overview_counts_checks_without_storing_text(admin):
     assert o["checks"] == {"total": 2, "ok": 2, "errors": 0, "guests": 1, "users": 1, "active_users": 1}
     assert o["kinds"] == {"text": 2} and o["answers"] == {"fake": 2}
     assert len(o["per_day"]) == 7 and o["per_day"][-1]["users"] == 1 and o["per_day"][-1]["guests"] == 1
-    assert o["users"]["total"] == 1 and o["system"]["models_loaded"] in (True, False)
+    assert o["users"]["total"] == 1 and "system" not in o
 
 
 def test_failed_checks_count_as_errors(admin, monkeypatch):

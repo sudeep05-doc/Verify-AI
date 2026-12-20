@@ -118,6 +118,15 @@ that text with the same pipeline as pasted text.
 - **Feedback inbox**: every 👎 with the text, our answer, the user's comment and the claim labels.
   Mark items as reviewed, or **Export as JSONL** to study mistakes or build training data.
 
+- **Messages**: what people sent through the contact form (`/contact`), with mark-as-handled and
+  a mailto link to reply. When email is set up, admins also get each message by email.
+- **Users**: search accounts, see their check counts, **disable** (logs them out and blocks logging
+  in) or **delete** (removes their checks, feedback and share links). Admin accounts and your own
+  account can't be changed here.
+- **Share links**: every public result link, with views; **Turn off** removes a link.
+- **System**: health, models, disk, last backup, recent failed checks, and two switches that apply
+  at once and survive restarts: **Live web search** and **Free guest checks**.
+
 Who is an admin: accounts whose email is in `ADMIN_EMAILS` in `backend/.env` (comma separated).
 Restart with `bash scripts/publish.sh` after changing it.
 
@@ -133,9 +142,16 @@ turn on 2-step verification, create an **app password**, then set `SMTP_HOST=smt
 password. Until then, reset links are written to `backend/logs/server.log` and the admin page says
 email is off: pass the link to the user yourself.
 
+## Result pages, re-checks and PDFs
+
+Every saved check has its own page, `/check/<id>` (from History or the Dashboard). **Check again**
+runs the same text, link or image text again and saves it as a new check, saying whether the answer
+changed. **Download PDF** opens the browser's print dialog with a print layout (choose "Save as PDF").
+History loads older checks 50 at a time.
+
 ## Information pages
 
-`/methodology` (how a claim is checked, sources, accuracy, limits), `/privacy` and `/terms`,
+`/methodology` (how a claim is checked, sources, accuracy, limits), `/privacy`, `/terms` and `/contact`,
 linked from the footer. Update their numbers and dates when the system changes
 (`frontend/src/pages/Info.jsx`).
 

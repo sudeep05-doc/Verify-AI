@@ -409,7 +409,7 @@ export default function Result({ r }) {
           )}
         </details>
       )}
-      {r.overall_verdict && <ResultActions key={r.id ?? r.result_key} r={r} />}
+      {r.overall_verdict && <div className="no-print"><ResultActions key={r.id ?? r.result_key} r={r} /></div>}
       <p className="flex items-center gap-2 text-sm text-mut">
         <Icon name="alert" className="h-4 w-4 shrink-0" />
         Verify AI checks claims automatically and can make mistakes. For important decisions, open the sources above.

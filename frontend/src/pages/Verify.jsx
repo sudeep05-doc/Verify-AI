@@ -97,7 +97,9 @@ function GuestBanner({ guest }) {
       <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-gradient-brand text-white"><Icon name="sparkles" className="h-4 w-4" /></span>
       <span className="min-w-0 flex-1 text-slate-700">
         <b className="text-ink">Guest mode:</b>{' '}
-        {left > 0
+        {guest.paused
+          ? <>Free guest checks are paused right now. Create a free account or log in to verify.</>
+          : left > 0
           ? <>{left} of {guest.limit} free checks left. Create a free account for unlimited checks and a saved history.</>
           : <>You've used your {guest.limit} free checks. Create a free account or log in to keep verifying.</>}
       </span>

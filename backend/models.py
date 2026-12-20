@@ -14,6 +14,7 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(120), unique=True, index=True)
     pw_hash: Mapped[str] = mapped_column(String(200))
     created: Mapped[float] = mapped_column(Float, default=time.time)
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False)  # set by an admin: can't log in
     sessions = relationship("UserSession", cascade="all, delete-orphan")
     checks = relationship("Check", cascade="all, delete-orphan")
 
@@ -104,3 +105,23 @@ class PasswordReset(Base):
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     expires: Mapped[float] = mapped_column(Float)
+
+
+class ContactMessage(Base):
+    """A message sent through the contact form, read on the admin page."""
+    __tablename__ = "contact_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created: Mapped[float] = mapped_column(Float, default=time.time, index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    name: Mapped[str] = mapped_column(String(60))
+    email: Mapped[str] = mapped_column(String(120))
+    topic: Mapped[str] = mapped_column(String(20))   # wrong-answer | bug | privacy | idea | other
+    message: Mapped[str] = mapped_column(Text)
+    handled: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class AppSetting(Base):
+    """Switches an admin can change while the site runs (e.g. web search on or off)."""
+    __tablename__ = "app_settings"
+    key: Mapped[str] = mapped_column(String(40), primary_key=True)
+    value: Mapped[str] = mapped_column(String(200))

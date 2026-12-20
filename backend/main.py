@@ -15,15 +15,28 @@ import detector
 import mailer
 import ocr
 from auth import check_pw, hash_pw, throttle
-from db import Base, add_missing_columns, engine, get_db
+from db import Base, SessionLocal, add_missing_columns, engine, get_db
 from collections import OrderedDict
 from html import escape
 from sqlalchemy import delete, update
-from models import (Check, CheckEvent, CheckInput, Feedback, GuestUsage, PasswordReset, SharedResult, User,
-                    UserSession)
+from models import (AppSetting, Check, CheckEvent, CheckInput, ContactMessage, Feedback, GuestUsage,
+                    PasswordReset, SharedResult, User, UserSession)
 
 Base.metadata.create_all(engine)  # add Alembic migrations once the schema stabilises
 add_missing_columns()             # new nullable columns on existing tables (e.g. feedback.reviewed)
+
+# Admin switches (admin page, System tab), kept in the database so they survive restarts.
+SETTINGS = {"web_search": detector.WEB_SEARCH, "guest_checks": True}
+
+
+def _apply_settings(values: dict):
+    SETTINGS.update(values)
+    detector.WEB_SEARCH = SETTINGS["web_search"]
+
+
+def _load_settings(db: Session):
+    stored = {row.key: row.value == "1" for row in db.scalars(select(AppSetting)) if row.key in SETTINGS}
+    _apply_settings(stored)
 SESSION_SECONDS = 14 * 86400
 SECURE_COOKIE = os.getenv("COOKIE_SECURE") == "1"
 # Visitors without an account get a few free checks (per browser), with a daily cap per IP address
@@ -77,6 +90,11 @@ def health():
 
 @app.on_event("startup")
 def warm_models():
+    try:
+        with SessionLocal() as db:
+            _load_settings(db)
+    except Exception:
+        logging.exception("Could not load admin settings; using defaults")
     # Load the NLI and style models in the background so the first check is not slow.
     if os.getenv("FACTCHECK_WARMUP", "1") != "0":
         threading.Thread(target=detector.warm_up, daemon=True).start()
@@ -135,7 +153,9 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
     if token:
         s = db.get(UserSession, sha(token))
         if s and s.expires > time.time():
-            return db.get(User, s.user_id)
+            u = db.get(User, s.user_id)
+            if u and not u.disabled:
+                return u
     raise HTTPException(401, "Please log in.")
 
 
@@ -172,8 +192,9 @@ def guest_status(request: Request, response: Response, db: Session):
     browser_key, ip_key = _guest_keys(request, response)
     used = _guest_used(db, browser_key)
     blocked = _guest_used(db, ip_key) >= GUEST_IP_DAILY
-    remaining = 0 if blocked else max(0, GUEST_FREE_CHECKS - used)
-    return {"limit": GUEST_FREE_CHECKS, "used": min(used, GUEST_FREE_CHECKS), "remaining": remaining}, (browser_key, ip_key)
+    remaining = 0 if blocked or not SETTINGS["guest_checks"] else max(0, GUEST_FREE_CHECKS - used)
+    return {"limit": GUEST_FREE_CHECKS, "used": min(used, GUEST_FREE_CHECKS), "remaining": remaining,
+            "paused": not SETTINGS["guest_checks"]}, (browser_key, ip_key)
 
 
 def _count_guest_check(db: Session, keys):
@@ -465,6 +486,8 @@ def login(body: LoginIn, request: Request, resp: Response, db: Session = Depends
     u = db.scalar(select(User).where(User.email == email))
     if not u or not check_pw(body.password, u.pw_hash):
         raise HTTPException(401, "Invalid email or password.")
+    if u.disabled:
+        raise HTTPException(403, "This account has been disabled. Use the contact page if you think this is a mistake.")
     start_session(resp, db, u.id)
     return user_out(u)
 
@@ -502,11 +525,7 @@ def delete_account(body: ConfirmIn, resp: Response, u: User = Depends(current_us
     throttle(f"del:{u.id}", 5, 600)
     if not check_pw(body.password, u.pw_hash):
         raise HTTPException(403, "Password is incorrect.")
-    _forget_checks(db, db.scalars(select(Check.id).where(Check.user_id == u.id)))
-    db.execute(delete(Feedback).where(Feedback.user_id == u.id))
-    db.execute(delete(PasswordReset).where(PasswordReset.user_id == u.id))
-    db.execute(update(CheckEvent).where(CheckEvent.user_id == u.id).values(user_id=None))
-    db.delete(u); db.commit()
+    _delete_user(db, u)
     resp.delete_cookie("sid")
     return {"ok": True}
 
@@ -532,17 +551,7 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
         # Sync endpoint: runs in a worker thread.
         started = time.perf_counter()
         kind, content, result, extra = _analyze(url, text, image)
-        if kind == "url":
-            inputs = [CheckInput(kind="url", url=extra, content=content)]
-        elif kind == "image":
-            inputs = [CheckInput(kind="image", content=content, mime=extra)]   # the text only, never the image
-        else:
-            inputs = [CheckInput(kind="text", content=content)]
-        _record_timing(db, result, kind, started, guest=False, user_id=u.id)
-        c = Check(user_id=u.id, input_type=kind, verdict=result["verdict"], probability=result["probability"],
-                  result=result, inputs=inputs)
-        db.add(c); db.commit()
-        return check_out(c)
+        return check_out(_save_check(db, u, kind, content, result, extra, started))
     except HTTPException:
         raise
     except Exception as error:
@@ -566,6 +575,21 @@ if not _check_log.handlers:   # one line per check in logs/server.log, even thou
     _check_log.addHandler(_handler)
     _check_log.setLevel(logging.INFO)
     _check_log.propagate = False
+
+
+def _save_check(db: Session, u: User, kind: str, content: str, result: dict, extra, started: float) -> Check:
+    """Store a signed-in user's check. Images keep only the text read from them, never the image."""
+    if kind == "url":
+        inputs = [CheckInput(kind="url", url=extra, content=content)]
+    elif kind == "image":
+        inputs = [CheckInput(kind="image", content=content, mime=extra)]
+    else:
+        inputs = [CheckInput(kind="text", content=content)]
+    _record_timing(db, result, kind, started, guest=False, user_id=u.id)
+    c = Check(user_id=u.id, input_type=kind, verdict=result["verdict"], probability=result["probability"],
+              result=result, inputs=inputs)
+    db.add(c); db.commit()
+    return c
 
 
 def _record_timing(db: Session, result: dict, kind: str, started: float, guest: bool, user_id: int | None = None):
@@ -743,6 +767,16 @@ def shared(token: str, db: Session = Depends(get_db)):
     return {**row.payload, "shared": {"token": row.token, "created": row.created, "views": row.views}}
 
 
+def _delete_user(db: Session, u: User):
+    """Remove an account and everything tied to it (SQLite doesn't cascade)."""
+    _forget_checks(db, db.scalars(select(Check.id).where(Check.user_id == u.id)))
+    db.execute(delete(Feedback).where(Feedback.user_id == u.id))
+    db.execute(delete(PasswordReset).where(PasswordReset.user_id == u.id))
+    db.execute(update(CheckEvent).where(CheckEvent.user_id == u.id).values(user_id=None))
+    db.execute(update(ContactMessage).where(ContactMessage.user_id == u.id).values(user_id=None))
+    db.delete(u); db.commit()
+
+
 def _forget_checks(db: Session, check_ids):
     """Deleting a check also deletes its share link and feedback (SQLite doesn't cascade)."""
     ids = list(check_ids)
@@ -752,9 +786,53 @@ def _forget_checks(db: Session, check_ids):
 
 
 @app.get("/api/history")
-def history(u: User = Depends(current_user), db: Session = Depends(get_db)):
-    rows = db.scalars(select(Check).where(Check.user_id == u.id).order_by(Check.id.desc()).limit(50))
+def history(offset: int = 0, limit: int = 50, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    limit, offset = max(1, min(limit, 100)), max(0, offset)
+    rows = db.scalars(select(Check).where(Check.user_id == u.id).order_by(Check.id.desc()).limit(limit).offset(offset))
     return [check_out(c) for c in rows]
+
+
+def _own_check(db: Session, u: User, cid: int) -> Check:
+    c = db.get(Check, cid)
+    if c is None or c.user_id != u.id:
+        raise HTTPException(404, "Check not found.")
+    return c
+
+
+@app.get("/api/history/{cid}")
+def history_item(cid: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = _own_check(db, u, cid)
+    out = check_out(c)
+    link = next((i.url for i in c.inputs if i.kind == "url"), None)
+    return {**out, "link": link, "checked_text": next((i.content for i in c.inputs if i.content), "")[:8000]}
+
+
+@app.post("/api/history/{cid}/recheck")
+def recheck(cid: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Run the same check again (news and evidence change), saved as a new check."""
+    c = _own_check(db, u, cid)
+    throttle(f"verify:{u.id}", 6, 60)
+    started = time.perf_counter()
+    first = c.inputs[0] if c.inputs else None
+    if first is None or not (first.url or first.content):
+        raise HTTPException(422, "This check can't be run again.")
+    try:
+        if first.kind == "url":
+            kind, content, result, extra = _analyze(first.url, "", "")
+        elif first.kind == "image":
+            result = analyze_text(first.content)
+            result["source"] = {"type": "image", "text": first.content,
+                                "note": "We re-checked the text read from your image (the image itself is not kept)."}
+            kind, content, extra = "image", first.content, first.mime
+        else:
+            kind, content, result, extra = _analyze("", first.content, "")
+    except HTTPException:
+        raise
+    except Exception as error:
+        logging.exception("Unexpected error while re-checking")
+        _log_event(db, kind=first.kind, guest=False, user_id=u.id, ok=False)
+        raise HTTPException(503, "Verification is temporarily unavailable. Please try again later.") from error
+    return check_out(_save_check(db, u, kind, content, result, extra, started))
 
 
 @app.delete("/api/history/{cid}")
@@ -806,7 +884,7 @@ def forgot_password(body: ForgotIn, request: Request, db: Session = Depends(get_
     throttle(f"forgot:{ip}", 5, 900)
     throttle(f"forgot:{sha(email)}", 3, 3600)
     u = db.scalar(select(User).where(func.lower(User.email) == email))
-    if u:
+    if u and not u.disabled:
         db.execute(delete(PasswordReset).where(PasswordReset.user_id == u.id))
         token = secrets.token_urlsafe(32)
         db.add(PasswordReset(token_hash=sha(token), user_id=u.id, expires=time.time() + RESET_SECONDS))
@@ -906,7 +984,6 @@ def admin_overview(days: int = 30, _: User = Depends(admin_user), db: Session = 
                                                   .where(Feedback.vote == "down", Feedback.reviewed.is_(None)))},
         "shares": {"links": db.scalar(select(func.count()).select_from(SharedResult)),
                    "views": db.scalar(select(func.coalesce(func.sum(SharedResult.views), 0)))},
-        "system": _system_status(),
     }
 
 
@@ -958,6 +1035,170 @@ def admin_export(vote: str = "down", _: User = Depends(admin_user), db: Session 
                       for f in rows)
     return Response(lines + ("\n" if lines else ""), media_type="application/x-ndjson", headers={
         "Content-Disposition": f'attachment; filename="verify-ai-feedback-{vote}-{_day(time.time())}.jsonl"'})
+
+
+# ---------- Contact form ----------
+CONTACT_TOPICS = ("wrong-answer", "bug", "privacy", "idea", "other")
+
+
+class ContactIn(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    email: str = Field(min_length=3, max_length=120, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    topic: str = Field(pattern="^(" + "|".join(CONTACT_TOPICS) + ")$")
+    message: str = Field(min_length=10, max_length=3000)
+    website: str = Field(default="", max_length=200)   # hidden field: only bots fill it in
+
+
+@app.post("/api/contact")
+def contact(body: ContactIn, request: Request, u: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    ip = request.client.host if request.client else "unknown"
+    throttle(f"contact:{ip}", 3, 600)
+    if body.website.strip():
+        return {"ok": True}          # a bot: pretend it worked, store nothing
+    m = ContactMessage(user_id=u.id if u else None, name=body.name.strip(), email=body.email.strip(),
+                       topic=body.topic, message=body.message.strip())
+    db.add(m); db.commit()
+    for admin in sorted(_admin_emails()):
+        mailer.send(admin, f"Verify AI: new message ({body.topic})",
+                    f"From: {m.name} <{m.email}>\nTopic: {m.topic}\n\n{m.message}\n\nRead it on the admin page: "
+                    f"{_public_url(request)}/admin")
+    return {"ok": True}
+
+
+@app.get("/api/admin/messages")
+def admin_messages(status: str = "open", _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    query = select(ContactMessage).order_by(ContactMessage.created.desc()).limit(200)
+    if status == "open":
+        query = query.where(ContactMessage.handled.is_(None))
+    elif status == "handled":
+        query = query.where(ContactMessage.handled.is_not(None))
+    return [{"id": m.id, "created": m.created, "name": m.name, "email": m.email, "topic": m.topic,
+             "message": m.message, "signed_in": m.user_id is not None, "handled": m.handled}
+            for m in db.scalars(query)]
+
+
+class HandledIn(BaseModel):
+    handled: bool = True
+
+
+@app.post("/api/admin/messages/{mid}/handled")
+def admin_message_handled(mid: int, body: HandledIn, _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    m = db.get(ContactMessage, mid)
+    if m is None:
+        raise HTTPException(404, "Message not found.")
+    m.handled = time.time() if body.handled else None
+    db.commit()
+    return {"ok": True, "handled": m.handled}
+
+
+@app.delete("/api/admin/messages/{mid}")
+def admin_message_delete(mid: int, _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    m = db.get(ContactMessage, mid)
+    if m:
+        db.delete(m); db.commit()
+    return {"ok": True}
+
+
+# ---------- Admin: users ----------
+@app.get("/api/admin/users")
+def admin_users(q: str = "", limit: int = 50, offset: int = 0, _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    limit, offset = max(1, min(limit, 200)), max(0, offset)
+    counts = (select(Check.user_id, func.count().label("n"), func.max(Check.created).label("last"))
+              .group_by(Check.user_id).subquery())
+    query = (select(User, counts.c.n, counts.c.last).outerjoin(counts, counts.c.user_id == User.id)
+             .order_by(User.created.desc()))
+    if q.strip():
+        like = f"%{q.strip().casefold()}%"
+        query = query.where(func.lower(User.email).like(like) | func.lower(User.name).like(like))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.execute(query.limit(limit).offset(offset)).all()
+    return {"total": total, "users": [
+        {"id": u.id, "name": u.name, "email": u.email, "created": u.created, "checks": n or 0,
+         "last_check": last, "disabled": bool(u.disabled), "is_admin": is_admin(u)} for u, n, last in rows]}
+
+
+class DisableIn(BaseModel):
+    disabled: bool = True
+
+
+def _other_user(db: Session, me: User, uid: int) -> User:
+    target = db.get(User, uid)
+    if target is None:
+        raise HTTPException(404, "Account not found.")
+    if target.id == me.id:
+        raise HTTPException(400, "You can't do this to your own account here. Use Profile & security.")
+    if is_admin(target):
+        raise HTTPException(400, "Remove this account from ADMIN_EMAILS first.")
+    return target
+
+
+@app.post("/api/admin/users/{uid}/disable")
+def admin_disable(uid: int, body: DisableIn, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    target = _other_user(db, me, uid)
+    target.disabled = body.disabled
+    if body.disabled:
+        db.execute(delete(UserSession).where(UserSession.user_id == target.id))    # log them out now
+        db.execute(delete(PasswordReset).where(PasswordReset.user_id == target.id))
+    db.commit()
+    return {"ok": True, "disabled": target.disabled}
+
+
+@app.delete("/api/admin/users/{uid}")
+def admin_delete_user(uid: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    _delete_user(db, _other_user(db, me, uid))
+    return {"ok": True}
+
+
+# ---------- Admin: share links ----------
+@app.get("/api/admin/shares")
+def admin_shares(limit: int = 100, _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    limit = max(1, min(limit, 500))
+    rows = db.execute(select(SharedResult, User.email).outerjoin(Check, Check.id == SharedResult.check_id)
+                      .outerjoin(User, User.id == Check.user_id)
+                      .order_by(SharedResult.created.desc()).limit(limit)).all()
+    out = []
+    for share, email in rows:
+        payload = share.payload or {}
+        out.append({"token": share.token, "created": share.created, "views": share.views,
+                    "answer": answer_of(payload)[0], "tone": answer_of(payload)[1],
+                    "text": (payload.get("text") or "")[:300], "owner": email or "Guest"})
+    return out
+
+
+@app.delete("/api/admin/shares/{token}")
+def admin_revoke_share(token: str, _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    share = db.get(SharedResult, token)
+    if share:
+        db.delete(share); db.commit()
+    return {"ok": True}
+
+
+# ---------- Admin: system ----------
+@app.get("/api/admin/system")
+def admin_system(_: User = Depends(admin_user), db: Session = Depends(get_db)):
+    failed = db.scalars(select(CheckEvent).where(CheckEvent.ok.is_(False)).order_by(CheckEvent.created.desc()).limit(20))
+    return {**_system_status(),
+            "models": {"standard": detector.NLI_MODEL,
+                       "wikipedia": Path(detector.WIKI_NLI_MODEL).name if detector.WIKI_NLI_MODEL else None},
+            "settings": dict(SETTINGS),
+            "recent_failures": [{"created": e.created, "kind": e.kind, "guest": e.guest} for e in failed]}
+
+
+class SettingsIn(BaseModel):
+    web_search: bool | None = None
+    guest_checks: bool | None = None
+
+
+@app.post("/api/admin/settings")
+def admin_settings(body: SettingsIn, _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    changes = {key: value for key, value in body.model_dump().items() if value is not None}
+    for key, value in changes.items():
+        row = db.get(AppSetting, key) or AppSetting(key=key, value="")
+        row.value = "1" if value else "0"
+        db.add(row)
+    db.commit()
+    _apply_settings(changes)
+    return dict(SETTINGS)
 
 
 # Built React app: copied in by the Dockerfile, or frontend/dist when the Mac is the server.

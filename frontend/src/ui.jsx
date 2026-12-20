@@ -125,6 +125,7 @@ export function Footer() {
             <li><Link className="hover:text-white" to="/methodology">How we check</Link></li>
             <li><Link className="hover:text-white" to="/privacy">Privacy policy</Link></li>
             <li><Link className="hover:text-white" to="/terms">Terms of use</Link></li>
+            <li><Link className="hover:text-white" to="/contact">Contact us</Link></li>
           </ul>
         </div>
         <div>
