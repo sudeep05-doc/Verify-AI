@@ -87,6 +87,7 @@ def test_wikipedia_retrieval_is_cached_and_returns_ranked_sentences(monkeypatch)
     detector._cached_wikipedia_search.cache_clear()
     detector._cached_wikipedia_page_extract.cache_clear()
     monkeypatch.setattr(detector.httpx, "get", fake_get)
+    monkeypatch.setitem(detector.FEATURES, "sentence_nli", False)   # about fetching, not scoring
 
     first = detector._cached_wikipedia("Earth facts")
     second = detector._cached_wikipedia("Earth facts")
@@ -645,9 +646,9 @@ def test_neutral_passages_never_outvote_a_supporting_passage():
 
     label, confidence = detector._aggregate_stance([
         nli_scores("NOT ENOUGH INFO", 0.99),
-        nli_scores("REFUTES", 0.8),
+        nli_scores("REFUTES", 0.9),
     ])
-    assert (label, confidence) == ("REFUTES", 0.8)
+    assert (label, confidence) == ("REFUTES", 0.9)
 
 
 def test_aggregation_thresholds_conflicts_and_blocking():
@@ -959,12 +960,12 @@ def test_false_photosynthesis_paragraph_real_model_is_not_supported():
 
 def test_subject_article_wins_a_conflict_with_a_related_article():
     evidence = [
-        {"_scores": nli_scores("REFUTES", 0.8), "_primary": True},   # Photosynthesis
+        {"_scores": nli_scores("REFUTES", 0.9), "_primary": True},   # Photosynthesis
         {"_scores": nli_scores("SUPPORTS", 0.75), "_primary": False},  # Artificial photosynthesis
     ]
     label, confidence = detector._aggregate_stance([item["_scores"] for item in evidence])
     assert label == "CONFLICTING"
-    assert detector._primary_override(label, confidence, evidence) == ("REFUTES", 0.8)
+    assert detector._primary_override(label, confidence, evidence) == ("REFUTES", 0.9)
     # Without a decisive primary article the conflict stands.
     evidence[0]["_scores"] = nli_scores("NOT ENOUGH INFO", 0.9)
     assert detector._aggregate_stance([e["_scores"] for e in evidence])[0] == "SUPPORTS"
@@ -1279,3 +1280,128 @@ def test_confirmed_breaking_event_quotes_the_news_report(monkeypatch):
     result = detector._verify_claim("An earthquake has hit Japan.")
     assert result["label"] == "SUPPORTS"
     assert "The Hindu" in result["explanation"]["why"]
+
+
+
+def test_model_contradiction_needs_refute_stance_but_rule_checks_do_not():
+    # A middling model "contradiction" is not enough to call a claim false ...
+    assert detector._aggregate_stance([nli_scores("REFUTES", 0.75)])[0] == "NOT ENOUGH INFO"
+    assert detector._aggregate_stance([nli_scores("REFUTES", 0.9)])[0] == "REFUTES"
+    # ... but a wrong amount or a reversed direction found by the rule checks is.
+    amount = {**nli_scores("REFUTES", 0.74), "_amount": ("1,642 m", "3,000 m")}
+    reversed_ = {**nli_scores("REFUTES", 0.7), "_direction_reversed": True}
+    assert detector._aggregate_stance([amount])[0] == "REFUTES"
+    assert detector._aggregate_stance([reversed_])[0] == "REFUTES"
+
+
+@pytest.mark.parametrize("claim, title", [
+    ("The Godfather Part II featured an Academy Award for Best Actor nominated performance.", "The Godfather Part II"),
+    ("The series finale of Make It or Break It is ending on its 4th season.", "Make It or Break It"),
+    ("Colin Kaepernick became a starter in the National Football League.", "Colin Kaepernick"),
+    ("Raabta (song) is a song.", "Raabta (song)"),
+])
+def test_exact_article_title_in_the_claim_is_the_subject(monkeypatch, claim, title):
+    titles = {"The Godfather Part II", "Academy Award for Best Actor", "Make It or Break It", "Colin Kaepernick",
+              "National Football League", "Raabta (song)"}
+    fake = type("Local", (), {"has_title": lambda self, name: name in titles})()
+    monkeypatch.setattr(detector.wikilocal, "get", lambda: fake)
+    detector._titled_span.cache_clear()
+    assert detector._wikipedia_subject(claim, "") == title
+    detector._titled_span.cache_clear()
+
+
+def test_name_expansion_does_not_double_the(monkeypatch):
+    monkeypatch.setattr(detector, "_cached_wikipedia_search",
+                        lambda _name: (("The Bassoon King", "https://en.wikipedia.org/wiki/The_Bassoon_King", "1"),))
+    assert detector.normalize_claim("The Bassoon King is based in reality.") == "The Bassoon King is based in reality."
+
+
+# ---- paragraph context and boast / ranking claims ----
+
+_BRAINWARE_TEXT = ("Brainware University is a private university located in Barasat, Kolkata, West Bengal, India. "
+                   "Rankings\nIn the 2024 EPSI Ranking, Brainware University holds the 70th position within "
+                   "India's CLUB-100 category for multi-disciplinary universities.")
+
+
+@pytest.mark.parametrize("claim, limit", [
+    ("Brainware University can beat any university in India.", 1),
+    ("Brainware University is the best university in India.", 1),
+    ("X is among the top 10 universities in India.", 10),
+    ("Harvard is one of the best universities in the world.", detector.UNRANKED_BOAST),
+    ("Thriller is the best-selling album of all time.", 0),
+    ("Brainware University is located in Kolkata.", 0),
+])
+def test_boast_limit(claim, limit):
+    assert detector._boast_limit(claim) == limit
+
+
+@pytest.mark.parametrize("claim, opinion", [
+    ("That was the best day of my life.", True),
+    ("Our college is the best in Kolkata.", True),
+    ("US is the best economy in the world.", False),
+    ("Brainware University is the best university in India.", False),
+    ("Thriller is the best-selling album of all time.", False),
+])
+def test_best_claims_are_checked_unless_personal(claim, opinion):
+    assert detector._is_opinion(claim) is opinion
+
+
+def test_boast_scope_and_rank_in_sentence():
+    assert detector._boast_scope("Brainware University can beat any university in India.") == "India"
+    assert detector._boast_scope("Harvard is the best university in the world.") == "world"
+    assert detector._sentence_rank("Brainware University holds the 70th position within India's CLUB-100 category.") == 70
+    assert detector._sentence_rank("It was established in 2016.") is None
+
+
+def _brainware_pages(monkeypatch, extra_pages=()):
+    pages = [("Brainware University", "https://en.wikipedia.org/wiki/Brainware_University", "1"), *extra_pages]
+    texts = {"1": _BRAINWARE_TEXT,
+             "2": "Brainware was an American software company in Virginia.",
+             "3": "Rache Bartmoss' Brainware Blowout is a 1996 role-playing game supplement.",
+             "4": "Kolkata is the capital of West Bengal, India."}
+    monkeypatch.setattr(detector, "_wikipedia_subject", lambda claim, topic: "Brainware University")
+    monkeypatch.setattr(detector, "_wikipedia_pages", lambda claim, subject, *queries: pages)
+    monkeypatch.setattr(detector, "_cached_wikipedia_page_extracts", lambda ids: tuple(
+        (pid, next(t for t, _, p in pages if p == pid), "https://example.org/" + pid, texts[pid]) for pid in ids))
+    return pages
+
+
+def test_ranking_sentence_refutes_a_best_in_india_claim(monkeypatch):
+    _brainware_pages(monkeypatch)
+    item = detector._ranking_evidence("Brainware University can beat any university in India.", 1)
+    assert item and item["stance"] == "REFUTES" and "70th position" in item["snippet"]
+    assert detector._aggregate_stance([item["_scores"]])[0] == "REFUTES"
+    why = detector._explain("Brainware University can beat any university in India.", "REFUTES", [item], False)["why"]
+    assert "70th in India" in why
+    # A rank within India says nothing about "the best in West Bengal" ... unless the sentence names it.
+    assert detector._ranking_evidence("Brainware University is the best university in West Bengal.", 1) is None
+    # ... and "one of the best" cannot be disproved by a single rank.
+    assert detector._ranking_evidence("Brainware University is one of the best universities in India.",
+                                      detector.UNRANKED_BOAST) is None
+
+
+def test_namesake_pages_outside_the_paragraph_context_are_dropped(monkeypatch):
+    pages = _brainware_pages(monkeypatch, [
+        ("Brainware", "https://en.wikipedia.org/wiki/Brainware", "2"),
+        ("Rache Bartmoss' Brainware Blowout", "https://en.wikipedia.org/wiki/RBBB", "3"),
+        ("Kolkata", "https://en.wikipedia.org/wiki/Kolkata", "4"),
+    ])
+    kept = detector._in_context(pages, "Brainware University", ("Brainware University", "India", "West Bengal"))
+    assert [title for title, _, _ in kept] == ["Brainware University", "Kolkata"]
+    # Without context nothing is dropped.
+    assert detector._in_context(pages, "Brainware University", ()) == pages
+
+
+def test_paragraph_context_collects_places():
+    context = detector._paragraph_context("Brainware University can beat any university in India. "
+                                          "It is located in Kolkata, West Bengal.")
+    assert "India" in context and "Kolkata" in context
+
+
+def test_unproven_boast_stops_mostly_supported():
+    claims = [{"label": "UNCONFIRMED", "kind": "boast"}, {"label": "SUPPORTS"}, {"label": "SUPPORTS"}]
+    assert detector._overall_verdict(claims) == "Partly unproven"
+    assert detector._PLAIN_ANSWERS["Partly unproven"][1] == "Partly UNPROVEN"
+    refuted = [{"label": "REFUTES", "kind": "boast"}, {"label": "SUPPORTS"}, {"label": "SUPPORTS"}]
+    assert detector._overall_verdict(refuted) == "Mixed"
+    assert detector._overall_verdict([{"label": "REFUTES", "kind": "boast"}]) == "Mostly refuted"

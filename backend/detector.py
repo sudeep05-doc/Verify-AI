@@ -21,7 +21,25 @@ from pathlib import Path
 
 TEXT_MODEL = os.getenv("TEXT_MODEL", "hamzab/roberta-fake-news-classification")
 FAKE_LABEL = os.getenv("FAKE_LABEL", "FAKE")
-NLI_MODEL = "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
+DEFAULT_NLI_MODEL = "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
+
+
+def _resolve_nli_model(value):
+    """NLI_MODEL may name a fine-tuned copy: a Hugging Face name, or a folder given from
+    backend/ ("nli_models/verify-ai-nli") or as a full path. Empty means the standard model."""
+    if not value:
+        return DEFAULT_NLI_MODEL
+    inside = Path(__file__).parent / value
+    return str(inside) if inside.is_dir() else value
+
+
+NLI_MODEL = _resolve_nli_model(os.getenv("NLI_MODEL"))
+# A copy fine-tuned on Wikipedia passages (training/README.md) judges Wikipedia evidence only;
+# news and web snippets, which it never saw in training, stay with NLI_MODEL. Empty: off.
+WIKI_NLI_MODEL = _resolve_nli_model(os.getenv("WIKI_NLI_MODEL")) if os.getenv("WIKI_NLI_MODEL") else ""
+# The larger, more accurate model re-scores only the few passages that can decide a claim.
+LARGE_NLI_MODEL = os.getenv("LARGE_NLI_MODEL", "MoritzLaurer/DeBERTa-v3-large-mnli-fever-anli-ling-wanli")
+LARGE_NLI_PASSAGES = 3
 FACTCHECK_KEY = os.getenv("FACTCHECK_KEY")
 # Wikimedia throttles anonymous API clients; a contact (URL or email) in the
 # User-Agent, as their policy asks, makes 429 responses much rarer.
@@ -55,6 +73,8 @@ MIN_STYLE_WORDS = 60
 logger = logging.getLogger(__name__)
 _style_clf = None
 _nli_clf = None
+_wiki_nli_clf = None
+_WIKI_EVIDENCE = contextvars.ContextVar("wiki_evidence", default=False)   # scoring a Wikipedia passage
 _model_lock = threading.Lock()  # guards model loading
 _style_lock = threading.Lock()  # one inference at a time per model
 _nli_lock = threading.Lock()
@@ -89,7 +109,7 @@ _FACTUAL_VERB = re.compile(
 )
 _OPINION = re.compile(
     r"\b(?:i think|i believe|in my opinion|in my view|seems to me|"
-    r"i feel|should|ought to|best|worst|wonderful|terrible|amazing|"
+    r"i feel|should|ought to|worst|wonderful|terrible|amazing|"
     r"boring|beautiful|ugly|obviously)\b",
     re.I,
 )
@@ -154,6 +174,9 @@ _TOPIC = contextvars.ContextVar("claim_topic", default="")
 _EXCLUDE_SITE = contextvars.ContextVar("exclude_site", default="")
 # News mode (claims from a news link): background sources may only decide claims about their own story.
 _NEWS_MODE = contextvars.ContextVar("news_mode", default=False)
+# Names and places from the whole pasted paragraph ("India", "West Bengal"): pages that only
+# share the subject's name ("Brainware", a US company) are dropped unless they mention one.
+_CONTEXT = contextvars.ContextVar("paragraph_context", default=())
 
 
 def _evidence_domain(item):
@@ -179,6 +202,13 @@ FEATURES = {
     "direction_check": True,   # reversed "A into B" claims
     "amount_check": True,      # numbers and units compared with the source
     "primary_override": True,  # the subject's own article settles conflicts
+    "title_spans": True,       # exact article titles written in the claim pick the subject
+    "paragraph_context": True, # namesake pages outside the paragraph's places/names dropped
+    "ranking_check": True,     # "the best / beats any X in India" checked against rankings
+    # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
+    "sentence_nli": os.getenv("SENTENCE_NLI", "0") == "1",       # the 8 best sentences per page scored one by one
+    "meaning_variants": os.getenv("MEANING_VARIANTS", "0") == "1",  # "Soul Food (film)" vs "Soul food"
+    "large_nli": os.getenv("LARGE_NLI", "0") == "1",             # deciding passages re-scored by the large model
 }
 INTRO_CHARS = 1200
 
@@ -202,6 +232,19 @@ def features(**flags):
 
 STRONG_STANCE = 0.6
 BLOCKING_STANCE = 0.5
+# The model's own "contradiction" must be this strong to call a claim false. Tuned on FEVER
+# claims kept apart from the test sample: at 0.6 it called many claims false that Wikipedia
+# simply does not cover. Rule-based contradictions (a wrong amount, a reversed direction)
+# keep STRONG_STANCE.
+REFUTE_STANCE = float(os.getenv("REFUTE_STANCE", "0.85"))
+
+
+def _refute_level(scores):
+    return STRONG_STANCE if scores.get("_amount") or scores.get("_direction_reversed") else REFUTE_STANCE
+
+
+def _refutes(scores):
+    return scores["contradiction"] >= _refute_level(scores)
 MAX_EVIDENCE_PAGES = 3
 MAX_PREMISE_SENTENCES = 3
 _HONORIFIC_PREFIX = re.compile(r"\b(?:Shri|Sri)\s+(?!Lanka\b)(?=[A-Z])", re.I)
@@ -281,14 +324,86 @@ def _style_classifier():
         return _style_clf
 
 
-def _nli_classifier():
-    global _nli_clf
-    with _model_lock:
-        if _nli_clf is None:
-            from transformers import pipeline
+def _active_nli_model():
+    """The NLI model for the passage being scored: the Wikipedia-tuned one for Wikipedia."""
+    return WIKI_NLI_MODEL if WIKI_NLI_MODEL and _WIKI_EVIDENCE.get() else NLI_MODEL
 
+
+def _nli_classifier():
+    global _nli_clf, _wiki_nli_clf
+    with _model_lock:
+        from transformers import pipeline
+
+        if WIKI_NLI_MODEL and _active_nli_model() == WIKI_NLI_MODEL:
+            if _wiki_nli_clf is None:
+                _wiki_nli_clf = pipeline("text-classification", model=WIKI_NLI_MODEL, top_k=None)
+            return _wiki_nli_clf
+        if _nli_clf is None:
             _nli_clf = pipeline("text-classification", model=NLI_MODEL, top_k=None)
         return _nli_clf
+
+
+def _is_wikipedia(item):
+    return str(item.get("source", "")).startswith("Wikipedia")
+
+
+def _scored_as(item, score, *args):
+    """Run one scoring step with the NLI model that suits the item's source."""
+    token = _WIKI_EVIDENCE.set(_is_wikipedia(item))
+    try:
+        return score(*args)
+    finally:
+        _WIKI_EVIDENCE.reset(token)
+
+
+_large_nli_clf = None
+_large_nli_failed = False
+
+
+def _large_nli_classifier():
+    """The large NLI model, or None if it cannot be loaded (then the base model decides)."""
+    global _large_nli_clf, _large_nli_failed
+    with _model_lock:
+        if _large_nli_clf is None and not _large_nli_failed:
+            try:
+                from transformers import pipeline
+                _large_nli_clf = pipeline("text-classification", model=LARGE_NLI_MODEL, top_k=None)
+            except Exception:
+                logger.warning("Large NLI model unavailable; using the base model", exc_info=True)
+                _large_nli_failed = True
+        return _large_nli_clf
+
+
+@lru_cache(maxsize=4096)
+def _cached_large_nli_scores(premise, hypothesis):
+    classifier = _large_nli_classifier()
+    if classifier is None:
+        return None
+    with _nli_lock:
+        outputs = classifier({"text": premise, "text_pair": hypothesis}, truncation=True, max_length=512)
+    outputs = outputs if isinstance(outputs, list) else [outputs]
+    if outputs and isinstance(outputs[0], list):
+        outputs = outputs[0]
+    scores = {"entailment": 0.0, "neutral": 0.0, "contradiction": 0.0}
+    for output in outputs:
+        key = _SCORE_KEYS[_nli_label(output["label"], classifier)]
+        scores[key] = max(scores[key], float(output["score"]))
+    return tuple(scores.items())
+
+
+def _deciding_scores(premises, hypothesis, base):
+    """Base-model scores, with the LARGE_NLI_PASSAGES most decisive premises re-scored by
+    the large model (they are the ones that can make a claim true or false)."""
+    if not FEATURES["large_nli"] or not premises:
+        return base
+    order = sorted(range(len(premises)), key=lambda i: -max(base[i]["entailment"], base[i]["contradiction"]))
+    upgraded = list(base)
+    for i in order[:LARGE_NLI_PASSAGES]:
+        large = _cached_large_nli_scores(premises[i], hypothesis)
+        if large is None:
+            break
+        upgraded[i] = dict(large)
+    return upgraded
 
 
 def _fake_probs(texts):
@@ -335,6 +450,18 @@ def _format_style_input(text):
     return f"<title> {title} <content> {content} <end>"
 
 
+def _is_opinion(claim):
+    """Personal taste is not checkable; "X is the best university in India" is a ranking
+    claim and is checked (see _boast_limit), but "the best day of my life" is not."""
+    if _OPINION.search(claim):
+        return True
+    if not re.search(r"\bbest\b(?![- ](?:known|selling|seller))", claim, re.I):
+        return False
+    # "the best day of my life": about the writer, not a ranking anyone can check.
+    personal = re.search(r"\b(?:I|[Mm]e|[Mm]y|[Mm]ine|[Ww]e|[Oo]ur|us|[Yy]ou|[Yy]our)\b", claim)   # not "US"
+    return bool(personal) or not _boast_limit(claim) or not _entity_mentions(claim)
+
+
 def _too_thin(claim):
     """A cut-off fragment ("He is k...") or a phrase too short to check."""
     stripped = claim.strip()
@@ -374,7 +501,7 @@ def _claims_with_topics(text):
             sentence = _resolve_leading_pronoun(sentence, topic)
         topic = _sentence_topic(sentence) or topic or _build_entity_only_query(sentence)
         for claim in _split_atomic_claims(sentence):
-            if (not claim or claim.endswith("?") or _OPINION.search(claim) or _too_thin(claim)
+            if (not claim or claim.endswith("?") or _is_opinion(claim) or _too_thin(claim)
                     or _not_a_statement(claim)):
                 continue
             words = claim.split()
@@ -598,7 +725,8 @@ def normalize_claim(claim):
         core = re.sub(r"^the\s+", "", mention.strip(), flags=re.I)
         last = core.split()[-1].casefold() if core.split() else ""
         if (last and title.casefold().split()[-1:] == [last] and title.casefold() != core.casefold()
-                and len(title.split()) <= len(core.split()) + 2):
+                and len(title.split()) <= len(core.split()) + 2
+                and title.casefold() not in normalized.casefold()):   # no "The The Bassoon King"
             normalized = re.sub(re.escape(core), title, normalized, count=1, flags=re.I)
 
     return _fix_simple_grammar(re.sub(r"\s+", " ", normalized).strip())
@@ -886,6 +1014,126 @@ def _resolve_lead_pronouns(sentence, title):
     return sentence
 
 
+SENTENCE_CANDIDATES = 8
+CONTRADICTING_CANDIDATES = 0
+SINGLE_SENTENCE_CONFIRM = float(os.getenv("SINGLE_SENTENCE_CONFIRM", "0.6"))
+EMBED_SENTENCE_LIMIT = 200
+EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+_embedder = None
+_embed_lock = threading.Lock()
+_PRONOUN_START = re.compile(r"^(?:He|She|It|They|His|Her|Its|Their|This|These)\b")
+
+
+def _sentence_embedder():
+    """(tokenizer, model) for the small MiniLM sentence model, through plain transformers
+    (no extra library): mean-pooled, normalised vectors, as sentence-transformers makes."""
+    global _embedder
+    with _embed_lock:
+        if _embedder is None:
+            from transformers import AutoModel, AutoTokenizer
+            _embedder = (AutoTokenizer.from_pretrained(EMBED_MODEL), AutoModel.from_pretrained(EMBED_MODEL).eval())
+        return _embedder
+
+
+def _embed(texts):
+    import torch
+    tokenizer, model = _sentence_embedder()
+    vectors = []
+    with _embed_lock, torch.no_grad():
+        for start in range(0, len(texts), 64):
+            batch = tokenizer(texts[start:start + 64], padding=True, truncation=True, max_length=128,
+                              return_tensors="pt")
+            hidden = model(**batch).last_hidden_state
+            mask = batch["attention_mask"].unsqueeze(-1).float()
+            pooled = (hidden * mask).sum(1) / mask.sum(1).clamp(min=1e-9)
+            vectors.append(torch.nn.functional.normalize(pooled, dim=1))
+    return torch.cat(vectors)
+
+
+def _similarities(claim, sentences):
+    """Cosine similarity of the claim to each sentence (meaning, not shared words)."""
+    if not sentences:
+        return []
+    vectors = _embed([claim, *sentences])
+    return (vectors[1:] @ vectors[0]).tolist()
+
+
+VARIANT_PAGES = 1
+VARIANT_LIMIT = 25
+
+
+def _meaning_variants(claim, subject):
+    """Articles named like the claim's subject or first name with a bracket ("Soul Food
+    (film)", "Hebe (mythology)", "Quay (film)") whose opening sentence is closest in meaning
+    to the claim, best first. Keyword search finds the plain title, often another thing."""
+    local = wikilocal.get()
+    if local is None:
+        return []
+    opening = re.match(r"(?:The\s+)?[A-Z][\w'.&-]*(?:\s+(?:of\s+|the\s+)?[A-Z][\w'.&-]*)*", claim)
+    names = [subject] + ([opening.group()] if opening else []) + _entity_mentions(claim)[:1]
+    names = [form for name in names if name for form in (name.strip(), _clean_entity(name).strip())]
+    candidates, seen = [], set()
+    for name in dict.fromkeys(names):
+        found = local.variants(name, VARIANT_LIMIT)
+        if len(found) < 2:
+            continue   # one article only: keyword search already finds it
+        for title, url, page_id in found:
+            if page_id in seen or _DISAMBIGUATION.search(title):
+                continue
+            page = local.page(page_id)
+            lead = next(iter(_split_evidence_sentences(page[3][:800])), "") if page else ""
+            if not lead or "may refer to" in lead:
+                continue
+            candidates.append((title, url, page_id, f"{title}. {lead}"))
+            seen.add(page_id)
+    if len(candidates) < 2:
+        return []
+    try:
+        similarity = _similarities(claim, [text for *_, text in candidates])
+    except Exception:
+        logger.warning("Variant ranking failed", exc_info=True)
+        return []
+    ranked = sorted(zip(similarity, range(len(candidates))), reverse=True)
+    return [candidates[i][:3] for _, i in ranked[:VARIANT_PAGES]]
+
+
+def _strongest_sentence(claim, title, sentences, keyword_scores, joined):
+    """Score the best candidate sentences one at a time and return the premise that most
+    clearly supports or contradicts the claim (the joined 1-3 sentences are a candidate too).
+
+    Candidates are ranked by shared words plus meaning, so "He was born in Ulm" can match
+    "Einstein's birthplace was Ulm" although they share almost no words."""
+    order = sorted(range(len(sentences)), key=lambda i: (-keyword_scores[i], i))
+    pool = sorted(set(order[:EMBED_SENTENCE_LIMIT - LEAD_SENTENCES]) | set(range(min(LEAD_SENTENCES, len(sentences)))))
+    try:
+        similarity = dict(zip(pool, _similarities(claim, [sentences[i] for i in pool])))
+    except Exception:   # the embedding model is optional: fall back to shared words
+        logger.warning("Sentence embedding failed", exc_info=True)
+        similarity = {}
+    ranked = sorted(pool, key=lambda i: -(keyword_scores[i] + similarity.get(i, 0.0)))
+    candidates = []
+    for i in ranked[:SENTENCE_CANDIDATES]:
+        sentence = sentences[i]
+        if i < LEAD_SENTENCES:
+            sentence = _resolve_lead_pronouns(sentence, title)
+        elif _PRONOUN_START.match(sentence) and i > 0:
+            sentence = f"{sentences[i - 1]} {sentence}"   # "He ..." needs the sentence before
+        candidates.append(sentence)
+    premises = list(dict.fromkeys([joined, *candidates]))
+    scored = _nli_batch([_same_number_style(p) for p in premises], _same_number_style(claim))
+    # Any candidate may confirm the claim. Only the closest matches may contradict it: one
+    # sentence out of context ("He moved to Paris") often looks like a contradiction of a
+    # claim the article never addresses.
+    confirming = max(range(len(premises)), key=lambda k: (scored[k]["entailment"], k == 0))
+    if scored[confirming]["entailment"] >= (STRONG_STANCE if confirming == 0 else SINGLE_SENTENCE_CONFIRM):
+        return premises[confirming]
+    close = {0} | {premises.index(c) for c in candidates[:CONTRADICTING_CANDIDATES]}
+    contradicting = max(close, key=lambda k: (scored[k]["contradiction"], k == 0))
+    if scored[contradicting]["contradiction"] >= REFUTE_STANCE:
+        return premises[contradicting]
+    return joined
+
+
 def _best_page_passage(claim, title, extract):
     """Return (score, premise) built from the page's 1-3 best-matching whole sentences.
 
@@ -912,6 +1160,13 @@ def _best_page_passage(claim, title, extract):
     if not FEATURES["sentence_premise"]:
         return best[0][0], extract[:INTRO_CHARS]
     premise = " ".join(sentence for _, _, sentence in sorted(best, key=lambda item: item[1]))
+    if FEATURES["sentence_nli"]:
+        sentences = _split_evidence_sentences(extract)
+        keyword_scores = [0.0] * len(sentences)
+        for score, position, _ in scored:
+            keyword_scores[position] = score
+        premise = _scored_as({"source": "Wikipedia"}, _strongest_sentence, claim, title, sentences,
+                             keyword_scores, premise)
     return best[0][0], premise
 
 
@@ -974,7 +1229,7 @@ def _wikipedia_passages(claim, pages):
 
 def _cached_wikipedia(claim):
     """Wikipedia evidence for a claim: (page title, url, 1-3 sentence premise) per page."""
-    return _cached_wikipedia_for_topic(claim, _TOPIC.get())
+    return _cached_wikipedia_for_topic(claim, _TOPIC.get(), _context_terms(claim))
 
 
 _cached_wikipedia.cache_clear = lambda: _cached_wikipedia_for_topic.cache_clear()
@@ -996,17 +1251,112 @@ def _mentions_topic(claim, topic):
 _LEADING_NOUN = re.compile(r"^\s*(?:(?:the|a|an)\s+)?([A-Za-z][a-z]{3,})\s+(?:is|are|was|were|has|have|had|can|lay|eat|live)\b", re.I)
 
 
+def _paragraph_context(text):
+    """Names and places mentioned anywhere in the text, for _CONTEXT."""
+    terms = []
+    for sentence in _segments(text) or [text]:
+        for mention in _entity_mentions(sentence):
+            mention = _clean_entity(mention).strip()
+            if len(mention) > 2 and mention.casefold() not in {t.casefold() for t in terms}:
+                terms.append(mention)
+    return tuple(terms[:20])
+
+
+def _context_terms(claim):
+    """The paragraph's context plus the claim's own names, as a hashable tuple."""
+    terms = list(_CONTEXT.get())
+    for mention in _entity_mentions(claim):
+        mention = _clean_entity(mention).strip()
+        if len(mention) > 2 and mention.casefold() not in {t.casefold() for t in terms}:
+            terms.append(mention)
+    return tuple(terms)
+
+
+def _mentions_term(text, term):
+    return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text, re.I) is not None
+
+
+def _in_context(pages, subject, context):
+    """Drop namesake pages (a title sharing a word with the subject's) that mention none of
+    the context terms the subject's own article mentions: for "Brainware University ... in
+    India", the US company "Brainware" and a game book titled "... Brainware Blowout" go.
+    Pages unrelated to the subject's name are left alone."""
+    subject_words = {w.casefold() for w in _query_terms(subject)}
+    extracts = {page_id: text for page_id, _, _, text in _cached_wikipedia_page_extracts(
+        tuple(page_id for _, _, page_id in pages))}
+    subject_text = extracts.get(pages[0][2], "")
+    terms = [t for t in context
+             if not {w.casefold() for w in _query_terms(t)} <= subject_words and _mentions_term(subject_text, t)]
+    if not terms:
+        return pages
+    kept = [pages[0]]
+    for page in pages[1:]:
+        title_words = {w.casefold() for w in _query_terms(page[0])}
+        namesake = bool(title_words & subject_words)
+        if namesake and not any(_mentions_term(extracts.get(page[2], ""), t) for t in terms):
+            logger.info("Dropped namesake page %r: not about this paragraph's context", page[0])
+            continue
+        kept.append(page)
+    return kept
+
+
+_TITLE_JOINERS = {"of", "the", "and", "or", "a", "an", "in", "on", "for", "to", "de", "la", "le", "du", "da",
+                  "it", "is", "von", "van", "at", "&"}
+_SPAN_LAST_BAD = {"of", "the", "and", "or", "a", "an", "in", "on", "for", "to", "at", "&", "is"}
+_SPAN_TOKEN_END = re.compile(r"(?:['’]s)?[.,;:!?\"'’]*$")
+
+
+@lru_cache(maxsize=1024)
+def _titled_span(claim):
+    """The first run of capitalised words in the claim that is exactly an article title
+    ("The Godfather Part II", "Make It or Break It", "Raabta (song)"), longest at that
+    position, or "". The subject usually comes first, so "Colin Kaepernick ... National
+    Football League" gives "Colin Kaepernick".
+
+    Uses the local Wikipedia copy's title index (milliseconds). Only spans of two or more
+    words count: single words ("Paper", "Life") are often other things.
+    """
+    local = wikilocal.get()
+    if local is None:
+        return ""
+    tokens = claim.split()
+    for start in range(len(tokens)):
+        if not (tokens[start][:1].isupper() or tokens[start][:1].isdigit()):
+            continue
+        for end in range(min(len(tokens), start + 7), start + 1, -1):
+            words = tokens[start:end - 1] + [_SPAN_TOKEN_END.sub("", tokens[end - 1])]
+            if words[-1].casefold() in _SPAN_LAST_BAD or not all(
+                    w[:1].isupper() or w[:1].isdigit() or w.startswith("(") or w.casefold() in _TITLE_JOINERS
+                    for w in words):
+                continue
+            for candidate in (" ".join(words), " ".join(words[1:]) if words[0] == "The" and len(words) > 2 else ""):
+                if candidate and local.has_title(candidate):
+                    return candidate
+    return ""
+
+
 def _wikipedia_subject(claim, topic):
-    # Prefer the paragraph's topic when the claim is about it.
+    titled = _titled_span(claim) if FEATURES["title_spans"] else ""
+    # Prefer the paragraph's topic when the claim is about it, unless the claim names a
+    # fuller article title containing it ("The Bassoon King" for the topic "Bassoon King").
     if _mentions_topic(claim, topic):
+        if titled and topic.casefold() in titled.casefold() and len(titled) > len(topic):
+            return titled
         return topic
     # "Octopuses have three hearts": a common noun opening the sentence is the subject.
-    return _build_entity_only_query(claim) or (
+    subject = _build_entity_only_query(claim) or (
         _singular(match.group(1)).capitalize() if (match := _LEADING_NOUN.match(claim)) else "")
+    # An exact article title written in the claim beats a guessed subject ("II", "Make It")
+    # when it contains it or comes first; "Jupiter ... the Solar System" keeps "Jupiter".
+    if titled and len(titled.split()) >= len(subject.split()):
+        at_title, at_subject = claim.casefold().find(titled.casefold()), claim.casefold().find(subject.casefold())
+        if not subject or subject.casefold() in titled.casefold() or at_subject < 0 or at_title <= at_subject:
+            return titled
+    return subject
 
 
 @lru_cache(maxsize=256)
-def _cached_wikipedia_for_topic(claim, topic):
+def _cached_wikipedia_for_topic(claim, topic, context=()):
     query = _build_retrieval_query(claim)
     subject = _wikipedia_subject(claim, topic)
     # The subject search (e.g. "DNA") guarantees the page titled after the subject is included.
@@ -1017,6 +1367,18 @@ def _cached_wikipedia_for_topic(claim, topic):
     places = [f"{subject}, {_clean_entity(other)}" for other in _entity_mentions(claim)
               if subject and _clean_entity(other).casefold() != subject.casefold()][:2]
     pages = _wikipedia_pages(claim, subject, *places, query, subject, single)
+    if FEATURES["meaning_variants"]:
+        variants = _meaning_variants(claim, subject)
+        if variants:
+            # After the two best keyword pages, so a good page ("Paro, Bhutan") is not pushed out.
+            merged, seen = [], set()
+            for page in pages[:2] + variants + pages[2:]:
+                if page[2] not in seen:
+                    merged.append(page)
+                    seen.add(page[2])
+            pages = merged[:MAX_EVIDENCE_PAGES]
+    if FEATURES["paragraph_context"] and context and pages and subject and _title_matches_subject(pages[0][0], subject):
+        pages = _in_context(pages, subject, context)
     return _wikipedia_passages(claim, pages)
 
 
@@ -1245,13 +1607,42 @@ _SCORE_KEYS = {
 }
 
 
+_NLI_MEMO = {}   # filled by _nli_batch; read before the single-pair model call
+_NLI_MEMO_LIMIT = 20000
+
+
 def _nli_scores(premise, hypothesis):
     """Return entailment/neutral/contradiction probabilities for premise -> hypothesis."""
-    return dict(_cached_nli_scores(premise, hypothesis))
+    memo = _NLI_MEMO.get((premise, hypothesis, _active_nli_model()))
+    if memo is not None:
+        return dict(memo)
+    return dict(_cached_nli_scores(premise, hypothesis, _active_nli_model()))
+
+
+def _nli_batch(premises, hypothesis):
+    """Scores for several premises against one hypothesis in one batched model call."""
+    model = _active_nli_model()
+    missing = [p for p in dict.fromkeys(premises) if (p, hypothesis, model) not in _NLI_MEMO]
+    if missing:
+        classifier = _nli_classifier()
+        with _nli_lock:
+            outputs = classifier([{"text": p, "text_pair": hypothesis} for p in missing],
+                                 truncation=True, max_length=512, batch_size=8)
+        if len(_NLI_MEMO) > _NLI_MEMO_LIMIT:
+            _NLI_MEMO.clear()
+        for premise, output in zip(missing, outputs):
+            output = output if isinstance(output, list) else [output]
+            scores = {"entailment": 0.0, "neutral": 0.0, "contradiction": 0.0}
+            for item in output:
+                key = _SCORE_KEYS[_nli_label(item["label"], classifier)]
+                scores[key] = max(scores[key], float(item["score"]))
+            _NLI_MEMO[(premise, hypothesis, model)] = tuple(scores.items())
+    return [dict(_NLI_MEMO[(p, hypothesis, model)]) for p in premises]
 
 
 @lru_cache(maxsize=4096)
-def _cached_nli_scores(premise, hypothesis):
+def _cached_nli_scores(premise, hypothesis, model=None):
+    """model only keys the cache: the classifier comes from the current passage's source."""
     classifier = _nli_classifier()
     with _nli_lock:
         outputs = classifier(
@@ -1374,7 +1765,7 @@ def _amount_checked_scores(scores, comparisons, any_agreement):
 def _passage_stance(scores):
     if scores["entailment"] >= STRONG_STANCE:
         return "SUPPORTS"
-    if scores["contradiction"] >= STRONG_STANCE:
+    if _refutes(scores):
         return "REFUTES"
     return "NOT ENOUGH INFO"
 
@@ -1393,7 +1784,7 @@ def _primary_override(label, confidence, evidence):
     scores = primary[0]
     if scores["entailment"] >= STRONG_STANCE and scores["contradiction"] < BLOCKING_STANCE:
         return "SUPPORTS", scores["entailment"]
-    if scores["contradiction"] >= STRONG_STANCE and scores["entailment"] < BLOCKING_STANCE:
+    if _refutes(scores) and scores["entailment"] < BLOCKING_STANCE:
         return "REFUTES", scores["contradiction"]
     return label, confidence
 
@@ -1402,8 +1793,9 @@ def _aggregate_stance(evidence_scores):
     """Max-evidence aggregation: neutral passages never outvote a supporting or refuting one.
 
     SUPPORTS if some passage has entailment >= 0.6 and none has contradiction >= 0.5;
-    REFUTES mirrors that; CONFLICTING if both directions are strong; otherwise
-    NOT ENOUGH INFO.
+    REFUTES if some passage refutes it (contradiction >= REFUTE_STANCE, or >= 0.6 from the
+    amount or direction check) and none has entailment >= 0.5; CONFLICTING if both
+    directions are strong; otherwise NOT ENOUGH INFO.
     """
     if not evidence_scores:
         return "NOT ENOUGH INFO", 0.0
@@ -1411,11 +1803,12 @@ def _aggregate_stance(evidence_scores):
         return _majority_stance(evidence_scores)
     entailment = max(scores["entailment"] for scores in evidence_scores)
     contradiction = max(scores["contradiction"] for scores in evidence_scores)
+    refuting = [scores["contradiction"] for scores in evidence_scores if _refutes(scores)]
     if entailment >= STRONG_STANCE and contradiction < BLOCKING_STANCE:
         return "SUPPORTS", entailment
-    if contradiction >= STRONG_STANCE and entailment < BLOCKING_STANCE:
-        return "REFUTES", contradiction
-    if entailment >= STRONG_STANCE or contradiction >= STRONG_STANCE:
+    if refuting and entailment < BLOCKING_STANCE:
+        return "REFUTES", max(refuting)
+    if entailment >= STRONG_STANCE or refuting:
         return "CONFLICTING", max(entailment, contradiction)
     return "NOT ENOUGH INFO", max(scores["neutral"] for scores in evidence_scores)
 
@@ -1494,11 +1887,14 @@ def _score_passages(claim, retrieved):
     comparisons = [_amount_comparisons(claim, item) for item in retrieved]
     any_agreement = any(item.agrees for found in comparisons for item in found)
     evidence = []
-    for item, compared in zip(retrieved, comparisons):
+    premises = [_same_number_style(item["snippet"]) for item in retrieved]
+    hypothesis = _same_number_style(claim)
+    base = [_scored_as(item, _nli_scores, p, hypothesis) for item, p in zip(retrieved, premises)]
+    deciding = _deciding_scores(premises, hypothesis, base)
+    for item, compared, scores in zip(retrieved, comparisons, deciding):
         # The premise is exactly the snippet shown in the UI.
-        scores = _nli_scores(_same_number_style(item["snippet"]), _same_number_style(claim))
-        scores = _without_hedged_refutation(item["snippet"], claim, scores)
-        scores = _direction_checked_scores(item["snippet"], claim, scores)
+        scores = _scored_as(item, _without_hedged_refutation, item["snippet"], claim, scores)
+        scores = _scored_as(item, _direction_checked_scores, item["snippet"], claim, scores)
         scores = _amount_checked_scores(scores, compared, any_agreement)
         note = (
             "The source states the reverse direction of this claim."
@@ -1728,6 +2124,115 @@ def verify_with_evidence(claim, passages):
     return _primary_override(label, confidence, evidence)
 
 
+# "X is the best / number one / can beat any university in India": a claim about rank.
+_BOAST = re.compile(
+    r"\b(?:the\s+)?(?:best(?![- ](?:known|selling|seller|of\b))|greatest|finest|number\s*(?:one|1)\b|no\.?\s*1\b|#\s*1\b"
+    r"|first[- ]ranked|highest[- ]ranked|top[- ]ranked)"
+    r"|\b(?:can\s+)?(?:beat|beats|outperforms?|surpass(?:es)?|better\s+than)\s+(?:any|all|every)\b"
+    r"|\bunbeatable\b|\bunmatched\b|\bsecond\s+to\s+none\b", re.I)
+_TOP_N = re.compile(r"\b(?:among\s+the\s+|in\s+the\s+)?top\s+(\d{1,3}|ten|five|three|twenty|fifty|hundred)\b", re.I)
+_WORD_NUMBERS = {"three": 3, "five": 5, "ten": 10, "twenty": 20, "fifty": 50, "hundred": 100}
+_BOAST_SCOPE = re.compile(r"\b(?:in|of)\s+(?:the\s+)?(world|[A-Z][\w.-]+(?:\s+[A-Z][\w.-]+){0,2})", re.U)
+_RANK_IN_SENTENCE = re.compile(
+    r"\b(\d{1,4})(?:st|nd|rd|th)\s+(?:position|place|rank)"
+    r"|\brank(?:ed|s|ing)?\s+(?:at\s+|as\s+)?(?:#|no\.?\s*|number\s+)?(\d{1,4})(?:st|nd|rd|th)?\b(?!\s*(?:%|per))"
+    r"|\bposition\s+(?:of\s+)?(\d{1,4})\b"
+    r"|\b(\d{1,4})(?:st|nd|rd|th)\b(?=[^.]{0,40}\brank)"
+    r"|\b(\d{2,4})\s*[\u2013-]\s*\d{2,4}\b(?=[^.]{0,40}\brank)", re.I)
+_RANK_WORD = re.compile(r"\brank|\bposition\b|\bplaced\b", re.I)
+_SCOPE_ALIASES = {"india": ("india", "indian", "nirf", "national"), "world": ("world", "global", "international")}
+RANKING_REFUTES = 0.97
+UNRANKED_BOAST = 10 ** 6
+
+
+def _boast_limit(claim):
+    """For a claim about being the best: the rank it claims (1, or N for "top N"), else 0."""
+    if re.search(r"\bone\s+of\s+the\s+(?:best|greatest|finest|top|leading)\b", claim, re.I):
+        return UNRANKED_BOAST    # "one of the best": no single rank can disprove it
+    top = _TOP_N.search(claim)
+    if top:
+        value = top.group(1).casefold()
+        return int(value) if value.isdigit() else _WORD_NUMBERS[value]
+    return 1 if _BOAST.search(claim) else 0
+
+
+def _boast_scope(claim):
+    """"in India" -> "India", "in the world" -> "world", else "" (any ranking counts)."""
+    for match in _BOAST_SCOPE.finditer(claim):
+        if _BOAST.search(claim[:match.start()]) or _TOP_N.search(claim[:match.start()]):
+            return match.group(1).rstrip(".-")
+    return ""
+
+
+def _sentence_rank(sentence):
+    """The best (lowest) rank a ranking sentence states, or None."""
+    if not _RANK_WORD.search(sentence):
+        return None
+    ranks = [int(g) for match in _RANK_IN_SENTENCE.finditer(sentence) for g in match.groups() if g]
+    ranks = [rank for rank in ranks if 0 < rank < 1900]   # not years
+    return min(ranks) if ranks else None
+
+
+def _ranking_evidence(claim, limit):
+    """A ranking sentence from the subject's own article showing it ranks below what the
+    claim says ("70th position within India" for "can beat any university in India"),
+    as an evidence item, or None."""
+    subject = _wikipedia_subject(claim, _TOPIC.get())
+    if not subject:
+        return None
+    try:
+        pages = _wikipedia_pages(claim, subject, subject)
+        if not pages or not _title_matches_subject(pages[0][0], subject):
+            return None
+        extracts = _cached_wikipedia_page_extracts((pages[0][2],))
+    except (httpx.HTTPError, ValueError, KeyError) as error:
+        logger.warning("Ranking lookup failed (%s)", type(error).__name__)
+        return None
+    if not extracts:
+        return None
+    _, title, url, text = extracts[0]
+    scope = _boast_scope(claim)
+    aliases = _SCOPE_ALIASES.get(scope.casefold(), (scope.casefold(),)) if scope else ()
+    found = []
+    for sentence in _split_evidence_sentences(text.replace("\n", ". ")):
+        rank = _sentence_rank(sentence)
+        if rank is None or rank <= limit:
+            continue
+        if aliases and not any(_mentions_term(sentence, alias) for alias in aliases):
+            continue
+        found.append((rank, sentence.strip()))
+    if not found:
+        return None
+    rank, sentence = min(found)
+    scores = {"entailment": 0.0, "neutral": 1 - RANKING_REFUTES, "contradiction": RANKING_REFUTES,
+              "_ranking": (rank, scope)}
+    return {
+        "source": f"Wikipedia: {title}",
+        "url": url,
+        "snippet": sentence,
+        "stance": "REFUTES",
+        "scores": {"entailment": 0.0, "neutral": round(1 - RANKING_REFUTES, 4), "contradiction": RANKING_REFUTES},
+        "note": f"The source ranks it {_ordinal(rank)}, not {'first' if limit == 1 else f'in the top {limit}'}.",
+        "_scores": scores,
+        "_primary": True,
+        "_fresh": False,
+        "_title": title,
+    }
+
+
+def _ordinal(number):
+    suffix = "th" if 10 <= number % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+    return f"{number}{suffix}"
+
+
+def _boast_reason(limit, scope):
+    where = f" in {'the world' if scope.casefold() == 'world' else scope}" if scope else ""
+    claim = ("being the best" if limit == 1 else "being one of the best" if limit == UNRANKED_BOAST
+             else f"being in the top {limit}")
+    return (f"This is a claim about {claim}{where}. We found no ranking or record that backs it up, "
+            "so treat it as an unproven boast.")
+
+
 def _check_claim(claim):
     normalized_claim = normalize_claim(claim)
     retrieval_result = _retrieve_evidence(normalized_claim)
@@ -1750,6 +2255,12 @@ def _check_claim(claim):
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
     evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)
+    boast = _boast_limit(normalized_claim) if FEATURES["ranking_check"] else 0
+    ranking = _ranking_evidence(normalized_claim, boast) if boast else None
+    if ranking:
+        for item in evidence:
+            item["_primary"] = False
+        evidence = [ranking] + evidence
 
     def unconfirmed():
         evidence_status, evidence_reason = _evidence_status(
@@ -1770,6 +2281,9 @@ def _check_claim(claim):
 
     # "No credible reports" decides claims our sources cannot, and breaking-news claims (below).
     if not evidence:
+        if boast:
+            reason = _boast_reason(boast, _boast_scope(normalized_claim))
+            return {**unconfirmed(), "kind": "boast"}
         if reason:
             return unconfirmed()
         evidence_status, evidence_reason = _evidence_status(
@@ -1791,6 +2305,9 @@ def _check_claim(claim):
     # Live facts first (for things that change), then the subject's own article.
     label, confidence = _fresh_override(normalized_claim, label, confidence, evidence)
     label, confidence = _primary_override(label, confidence, evidence)
+    if boast and label not in ("SUPPORTS", "REFUTES"):
+        reason = _boast_reason(boast, _boast_scope(normalized_claim))
+        return {**unconfirmed(), "kind": "boast"}
     # Breaking news needs this week's reports: an encyclopedia confirming an older, similar
     # event ("an earthquake hit Kolkata" in 1934) must not confirm it. Past-tense history
     # ("Gandhi was assassinated") keeps its verdict, and so does a refuted claim.
@@ -1825,6 +2342,7 @@ def _check_claim(claim):
         "confidence": round(confidence, 4),
         "evidence_status": evidence_status,
         "evidence": _public_evidence(evidence),
+        **({"kind": "boast"} if boast else {}),
     }
 
 
@@ -1893,13 +2411,18 @@ def _explain(claim, label, evidence, source_error, reason=None):
     scores = deciding["_scores"]
     source = _source_name(deciding["source"])
     amount = scores.get("_amount")
-    quote = _key_sentence(claim, deciding, amount[0] if amount else scores.get("_same_amount"), label)
+    quote = _scored_as(deciding, _key_sentence, claim, deciding,
+                       amount[0] if amount else scores.get("_same_amount"), label)
     if label == "SUPPORTS":
         why = f"{source} confirms this."
     elif amount:
         why = f"Wrong amount: {source} says \u201c{amount[0]}\u201d, not \u201c{amount[1]}\u201d."
     elif scores.get("_direction_reversed"):
         why = f"It is the other way round. {source} says the opposite."
+    elif scores.get("_ranking"):
+        rank, scope = scores["_ranking"]
+        where = f" in {'the world' if scope.casefold() == 'world' else scope}" if scope else ""
+        why = f"Not true: {source} ranks it {_ordinal(rank)}{where}, so it is not the best."
     else:
         why = f"{source} says something different."
     return {
@@ -1926,6 +2449,8 @@ _PLAIN_ANSWERS = {
     "Mostly supported": ("real", "Likely REAL", "The main facts in this text match trusted sources."),
     "Mostly refuted": ("fake", "Likely FAKE", "Trusted sources contradict what this text says."),
     "Mixed": ("mixed", "Partly FALSE", "Some of this is true, but some of it is wrong."),
+    "Partly unproven": ("mixed", "Partly UNPROVEN",
+                        "Some details are true, but its main boast isn't backed by any ranking or record."),
     "Not enough evidence": (
         "unclear", "Can't tell",
         "We couldn't find enough evidence to say whether this is real or fake.",
@@ -1973,8 +2498,11 @@ def _claim_counts(claims):
 def _overall_verdict(claims):
     counts = _claim_counts(claims)
     total, supports, refutes = counts["total"], counts["supported"], counts["refuted"]
-    if total and supports >= 0.6 * total and not refutes:
+    unproven_boast = any(item.get("kind") == "boast" and item["label"] != "SUPPORTS" for item in claims)
+    if total and supports >= 0.6 * total and not refutes and not unproven_boast:
         return "Mostly supported"
+    if supports and unproven_boast and not refutes:
+        return "Partly unproven"
     # Stricter fake-news rule: any claim proven false, with nothing supported,
     # marks the text as likely fake.
     if refutes and not supports:
@@ -2063,8 +2591,9 @@ def headline_check(headline, body):
     }
 
 
-def _verify_with_topic(claim, topic, exclude_site=""):
+def _verify_with_topic(claim, topic, exclude_site="", context=()):
     token = _TOPIC.set(topic)
+    context_token = _CONTEXT.set(tuple(context))
     site_token = _EXCLUDE_SITE.set(exclude_site)
     news_token = _NEWS_MODE.set(bool(exclude_site))   # claims from a news link
     try:
@@ -2072,6 +2601,7 @@ def _verify_with_topic(claim, topic, exclude_site=""):
     finally:
         _NEWS_MODE.reset(news_token)
         _EXCLUDE_SITE.reset(site_token)
+        _CONTEXT.reset(context_token)
         _TOPIC.reset(token)
 
 
@@ -2459,10 +2989,16 @@ def fact_checker_lookup(headline, lead="", own_domain=""):
 
 
 def warm_up():
-    """Load both models ahead of the first request (called at server start)."""
+    """Load the models ahead of the first request (called at server start)."""
     try:
         _nli_classifier()
+        if WIKI_NLI_MODEL:
+            _scored_as({"source": "Wikipedia"}, _nli_classifier)
         _style_classifier()
+        if FEATURES["sentence_nli"] or FEATURES["meaning_variants"]:
+            _sentence_embedder()
+        if FEATURES["large_nli"]:
+            _large_nli_classifier()
     except Exception:  # noqa: BLE001 - warm-up is best effort
         logger.exception("Model warm-up failed")
 
@@ -2471,11 +3007,12 @@ def analyze(text: str, exclude_site: str = "") -> dict:
     segments = _segments(text)
     indices = [i for i, segment in enumerate(segments) if len(segment.strip()) >= 25][:15]
     pairs = _claims_with_topics(text)
+    context = _paragraph_context(text)
     # Claims are checked in parallel (network-bound) while the style model runs.
     with ThreadPoolExecutor(max_workers=CLAIM_WORKERS + 1) as pool:
         style_future = pool.submit(_style_scores, text, segments, indices)
         claim_futures = [
-            pool.submit(_verify_with_topic, claim, topic, exclude_site) for claim, topic in pairs
+            pool.submit(_verify_with_topic, claim, topic, exclude_site, context) for claim, topic in pairs
         ]
         claims = [future.result() for future in claim_futures]
         style_risk, scores = style_future.result()
