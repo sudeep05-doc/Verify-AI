@@ -1,5 +1,5 @@
 import time
-from sqlalchemy import JSON, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from db import Base
@@ -69,6 +69,7 @@ class Feedback(Base):
     answer: Mapped[str] = mapped_column(String(60))
     text: Mapped[str] = mapped_column(Text)  # what was checked (first 2,000 characters)
     created: Mapped[float] = mapped_column(Float, default=time.time)
+    reviewed: Mapped[float | None] = mapped_column(Float, nullable=True)  # when an admin marked it reviewed
 
 
 class SharedResult(Base):
@@ -80,3 +81,26 @@ class SharedResult(Base):
     payload: Mapped[dict] = mapped_column(JSONType)
     views: Mapped[int] = mapped_column(Integer, default=0)
     created: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class CheckEvent(Base):
+    """One finished or failed check, for the admin overview. No text, link or image: only what
+    kind of check it was, who (signed in or guest), how long it took and the answer shown."""
+    __tablename__ = "check_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created: Mapped[float] = mapped_column(Float, default=time.time, index=True)
+    kind: Mapped[str] = mapped_column(String(10))           # text | url | image
+    guest: Mapped[bool] = mapped_column(Boolean, default=False)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    ok: Mapped[bool] = mapped_column(Boolean, default=True)  # False: the check failed with an error
+    seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tone: Mapped[str | None] = mapped_column(String(10), nullable=True)  # real | fake | mixed | unclear | ...
+    claims: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class PasswordReset(Base):
+    """A one-time password reset link: only its hash is stored, and it expires after 30 minutes."""
+    __tablename__ = "password_resets"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires: Mapped[float] = mapped_column(Float)

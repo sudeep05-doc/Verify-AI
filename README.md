@@ -107,6 +107,38 @@ that text with the same pipeline as pasted text.
 - Not yet: deciding whether the **picture itself** is real, edited or AI-generated, or whether it is
   an old photo reused out of context. The result says so on every image check.
 
+## Admin page
+
+`/admin` (also in the account menu) shows how the site is used and the answers people marked as wrong:
+
+- **Overview**: checks per day (signed-in vs guest), failed checks, average time, answers shown,
+  what people check (text, links, images), feedback and share counts, and system health
+  (models, image reading, email, disk space, last backup). The counts come from the `check_events`
+  table, which holds no text: only the kind of check, signed-in or guest, time taken and the answer.
+- **Feedback inbox**: every 👎 with the text, our answer, the user's comment and the claim labels.
+  Mark items as reviewed, or **Export as JSONL** to study mistakes or build training data.
+
+Who is an admin: accounts whose email is in `ADMIN_EMAILS` in `backend/.env` (comma separated).
+Restart with `bash scripts/publish.sh` after changing it.
+
+## Password reset emails
+
+"Forgot password?" on the login page emails a one-time link that works for 30 minutes. Only a hash
+of the link is stored, the link carries its secret after `#` (never sent to the server in page
+requests), and using it logs the account out everywhere else.
+
+To send the emails, add an SMTP account to `backend/.env` (see `.env.example`). With Gmail:
+turn on 2-step verification, create an **app password**, then set `SMTP_HOST=smtp.gmail.com`,
+`SMTP_PORT=587`, `SMTP_USER` and `SMTP_FROM` to the Gmail address and `SMTP_PASSWORD` to the app
+password. Until then, reset links are written to `backend/logs/server.log` and the admin page says
+email is off: pass the link to the user yourself.
+
+## Information pages
+
+`/methodology` (how a claim is checked, sources, accuracy, limits), `/privacy` and `/terms`,
+linked from the footer. Update their numbers and dates when the system changes
+(`frontend/src/pages/Info.jsx`).
+
 ## Running the public site from this Mac
 The Mac is the server: `scripts/serve-mac.sh` builds the React site and serves site + API from one backend on
 `127.0.0.1:8080` (no auto-reload, secure HTTPS-only cookies, security headers, visitor addresses taken from the

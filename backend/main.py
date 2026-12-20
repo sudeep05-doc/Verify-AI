@@ -1,5 +1,5 @@
 """Verify AI API: accounts, text and news-link verification, history, stats."""
-import contextvars, hashlib, logging, os, re, secrets, subprocess, threading, time
+import contextvars, hashlib, json, logging, os, re, secrets, shutil, subprocess, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import envfile  # noqa: F401 - loads backend/.env before the settings below are read
@@ -12,15 +12,18 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import article as articles
 import detector
+import mailer
 import ocr
 from auth import check_pw, hash_pw, throttle
-from db import Base, engine, get_db
+from db import Base, add_missing_columns, engine, get_db
 from collections import OrderedDict
 from html import escape
-from sqlalchemy import delete
-from models import Check, CheckInput, Feedback, GuestUsage, SharedResult, User, UserSession
+from sqlalchemy import delete, update
+from models import (Check, CheckEvent, CheckInput, Feedback, GuestUsage, PasswordReset, SharedResult, User,
+                    UserSession)
 
 Base.metadata.create_all(engine)  # add Alembic migrations once the schema stabilises
+add_missing_columns()             # new nullable columns on existing tables (e.g. feedback.reviewed)
 SESSION_SECONDS = 14 * 86400
 SECURE_COOKIE = os.getenv("COOKIE_SECURE") == "1"
 # Visitors without an account get a few free checks (per browser), with a daily cap per IP address
@@ -108,7 +111,16 @@ class ConfirmIn(BaseModel):
     password: str = Field(max_length=128)
 
 
-def user_out(u): return {"id": u.id, "name": u.name, "email": u.email}
+# Admins: accounts whose email is listed in ADMIN_EMAILS (backend/.env), comma separated.
+def _admin_emails():
+    return {email.strip().casefold() for email in (os.getenv("ADMIN_EMAILS") or "").split(",") if email.strip()}
+
+
+def is_admin(u) -> bool:
+    return bool(u) and u.email.casefold() in _admin_emails()
+
+
+def user_out(u): return {"id": u.id, "name": u.name, "email": u.email, "is_admin": is_admin(u)}
 
 
 def start_session(resp: Response, db: Session, uid: int):
@@ -125,6 +137,12 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
         if s and s.expires > time.time():
             return db.get(User, s.user_id)
     raise HTTPException(401, "Please log in.")
+
+
+def admin_user(u: User = Depends(current_user)) -> User:
+    if not is_admin(u):
+        raise HTTPException(403, "This page is for admins only.")
+    return u
 
 
 def optional_user(request: Request, db: Session = Depends(get_db)) -> User | None:
@@ -486,6 +504,8 @@ def delete_account(body: ConfirmIn, resp: Response, u: User = Depends(current_us
         raise HTTPException(403, "Password is incorrect.")
     _forget_checks(db, db.scalars(select(Check.id).where(Check.user_id == u.id)))
     db.execute(delete(Feedback).where(Feedback.user_id == u.id))
+    db.execute(delete(PasswordReset).where(PasswordReset.user_id == u.id))
+    db.execute(update(CheckEvent).where(CheckEvent.user_id == u.id).values(user_id=None))
     db.delete(u); db.commit()
     resp.delete_cookie("sid")
     return {"ok": True}
@@ -518,7 +538,7 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
             inputs = [CheckInput(kind="image", content=content, mime=extra)]   # the text only, never the image
         else:
             inputs = [CheckInput(kind="text", content=content)]
-        _record_timing(result, kind, started, guest=False)
+        _record_timing(db, result, kind, started, guest=False, user_id=u.id)
         c = Check(user_id=u.id, input_type=kind, verdict=result["verdict"], probability=result["probability"],
                   result=result, inputs=inputs)
         db.add(c); db.commit()
@@ -527,6 +547,8 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
         raise
     except Exception as error:
         logging.exception("Unexpected error while verifying text")
+        _log_event(db, kind="url" if body.url else "image" if body.image else "text", guest=u is None,
+                   user_id=u.id if u else None, ok=False)
         try:
             db.rollback()
         except Exception:
@@ -546,13 +568,23 @@ if not _check_log.handlers:   # one line per check in logs/server.log, even thou
     _check_log.propagate = False
 
 
-def _record_timing(result: dict, kind: str, started: float, guest: bool):
-    """Save how long the check took with its result, and log one line for monitoring."""
+def _record_timing(db: Session, result: dict, kind: str, started: float, guest: bool, user_id: int | None = None):
+    """Save how long the check took with its result, log one line, and count it for the admin overview."""
     seconds = round(time.perf_counter() - started, 2)
     result["timing"] = {"seconds": seconds}
-    _check_log.info(
-        "check kind=%s guest=%s seconds=%.2f answer=%s claims=%d",
-        kind, guest, seconds, answer_of(result)[0], len(result.get("claims") or []))
+    answer, tone = answer_of(result)
+    claims = len(result.get("claims") or [])
+    _check_log.info("check kind=%s guest=%s seconds=%.2f answer=%s claims=%d", kind, guest, seconds, answer, claims)
+    _log_event(db, kind=kind, guest=guest, user_id=user_id, ok=True, seconds=seconds, tone=tone, claims=claims)
+
+
+def _log_event(db: Session, **fields):
+    """One anonymous row per check (no text) for the admin overview; never fails a check."""
+    try:
+        db.add(CheckEvent(**fields)); db.commit()
+    except Exception:
+        logging.exception("Could not record a check event")
+        db.rollback()
 
 
 def _analyze(url: str, text: str, image: str = ""):
@@ -589,7 +621,7 @@ def verify_as_guest(url: str, text: str, request: Request, response: Response, d
     throttle(f"verify:guest:{ip}", 6, 60)
     started = time.perf_counter()
     kind, content, result, _ = _analyze(url, text, image)
-    _record_timing(result, kind, started, guest=True)
+    _record_timing(db, result, kind, started, guest=True)
     # Only successful checks count, so a broken link doesn't use up a free check.
     _count_guest_check(db, keys)
     left = status["remaining"] - 1
@@ -742,6 +774,190 @@ def stats(u: User = Depends(current_user), db: Session = Depends(get_db)):
         tones[answer_of(result or {})[1]] += 1
     recent = db.scalars(select(Check).where(Check.user_id == u.id).order_by(Check.id.desc()).limit(5))
     return {"total": sum(tones.values()), **tones, "answers": tones, "recent": [check_out(c) for c in recent]}
+
+
+# ---------- Password reset ----------
+RESET_SECONDS = 30 * 60
+
+
+class ForgotIn(BaseModel):
+    email: str = Field(min_length=3, max_length=120)
+
+
+class ResetIn(BaseModel):
+    token: str = Field(min_length=20, max_length=100)
+    password: str = Field(min_length=8, max_length=128)
+
+
+def _public_url(request: Request) -> str:
+    """The site's public address for links in emails (PUBLIC_URL, else the address the request came to)."""
+    if os.getenv("PUBLIC_URL"):
+        return os.getenv("PUBLIC_URL").rstrip("/")
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "localhost"
+    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
+    return f"{scheme}://{host}"
+
+
+@app.post("/api/password/forgot")
+def forgot_password(body: ForgotIn, request: Request, db: Session = Depends(get_db)):
+    """Email a one-time reset link. The answer is the same whether or not the account exists."""
+    ip = request.client.host if request.client else "unknown"
+    email = body.email.strip().casefold()
+    throttle(f"forgot:{ip}", 5, 900)
+    throttle(f"forgot:{sha(email)}", 3, 3600)
+    u = db.scalar(select(User).where(func.lower(User.email) == email))
+    if u:
+        db.execute(delete(PasswordReset).where(PasswordReset.user_id == u.id))
+        token = secrets.token_urlsafe(32)
+        db.add(PasswordReset(token_hash=sha(token), user_id=u.id, expires=time.time() + RESET_SECONDS))
+        db.commit()
+        # The token goes after # so it never reaches server logs or other sites as a referrer.
+        link = f"{_public_url(request)}/reset#{token}"
+        body_text = (
+            f"Hello {u.name},\n\nSomeone (hopefully you) asked to reset your Verify AI password.\n"
+            f"Open this link within 30 minutes to choose a new one:\n\n{link}\n\n"
+            "If you didn't ask for this, you can ignore this email; your password stays the same.\n\n- Verify AI")
+        if not mailer.send(u.email, "Reset your Verify AI password", body_text):
+            logging.warning("Email is not set up (SMTP_* in backend/.env). Reset link for user %s, "
+                            "valid 30 minutes; send it to them yourself: %s", u.id, link)
+    return {"ok": True}
+
+
+@app.post("/api/password/reset")
+def reset_password(body: ResetIn, request: Request, resp: Response, db: Session = Depends(get_db)):
+    ip = request.client.host if request.client else "unknown"
+    throttle(f"reset:{ip}", 10, 900)
+    row = db.get(PasswordReset, sha(body.token))
+    if row is None or row.expires < time.time():
+        if row:
+            db.delete(row); db.commit()
+        raise HTTPException(400, "This reset link has expired or was already used. Please ask for a new one.")
+    u = db.get(User, row.user_id)
+    u.pw_hash = hash_pw(body.password)
+    db.execute(delete(PasswordReset).where(PasswordReset.user_id == u.id))
+    db.execute(delete(UserSession).where(UserSession.user_id == u.id))   # log out everywhere else
+    db.commit()
+    start_session(resp, db, u.id)
+    return user_out(u)
+
+
+# ---------- Admin ----------
+def _day(t: float) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(t))
+
+
+def _percentile(values, share):
+    values = sorted(values)
+    return round(values[min(len(values) - 1, int(share * len(values)))], 2) if values else None
+
+
+def _system_status():
+    root = Path(__file__).parent
+    disk = shutil.disk_usage(root)
+    db_file = Path(engine.url.database).resolve() if engine.url.drivername.startswith("sqlite") and engine.url.database else None
+    backups = Path(os.getenv("BACKUP_DIR") or Path.home() / "Backups" / "Verify-AI")
+    newest = max(backups.glob("verify-*.db*"), key=lambda f: f.stat().st_mtime, default=None) if backups.is_dir() else None
+    local = detector.wikilocal.get()
+    return {
+        "uptime_seconds": round(time.time() - STARTED),
+        "models_loaded": detector._nli_clf is not None,
+        "trained_wikipedia_model": bool(detector.WIKI_NLI_MODEL),
+        "image_reading": ocr.available(),
+        "web_search": bool(detector.WEB_SEARCH),
+        "email": mailer.configured(),
+        "wikipedia_local": {"snapshot": local.snapshot, "pages": local.pages} if local else None,
+        "disk_free_gb": round(disk.free / 1e9, 1),
+        "database_mb": round(db_file.stat().st_size / 1e6, 1) if db_file and db_file.exists() else None,
+        "last_backup": newest.stat().st_mtime if newest else None,
+    }
+
+
+@app.get("/api/admin/overview")
+def admin_overview(days: int = 30, _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    days = max(1, min(days, 365))
+    since = time.time() - days * 86400
+    events = list(db.scalars(select(CheckEvent).where(CheckEvent.created >= since)))
+    done = [e for e in events if e.ok]
+    per_day = {}
+    for offset in range(days - 1, -1, -1):
+        per_day[_day(time.time() - offset * 86400)] = {"users": 0, "guests": 0, "errors": 0}
+    for e in events:
+        bucket = per_day.setdefault(_day(e.created), {"users": 0, "guests": 0, "errors": 0})
+        bucket["errors" if not e.ok else "guests" if e.guest else "users"] += 1
+    count = lambda rows, key: {value: sum(1 for r in rows if getattr(r, key) == value)
+                               for value in sorted({getattr(r, key) for r in rows if getattr(r, key)})}
+    seconds = [e.seconds for e in done if e.seconds is not None]
+    votes = dict(db.execute(select(Feedback.vote, func.count()).where(Feedback.created >= since).group_by(Feedback.vote)).all())
+    return {
+        "days": days,
+        "checks": {"total": len(events), "ok": len(done), "errors": len(events) - len(done),
+                   "guests": sum(1 for e in done if e.guest), "users": sum(1 for e in done if not e.guest),
+                   "active_users": len({e.user_id for e in done if e.user_id})},
+        "per_day": [{"day": day, **values} for day, values in sorted(per_day.items())][-days:],
+        "kinds": count(done, "kind"),
+        "answers": count(done, "tone"),
+        "seconds": {"average": round(sum(seconds) / len(seconds), 2) if seconds else None,
+                    "p90": _percentile(seconds, 0.9)},
+        "users": {"total": db.scalar(select(func.count()).select_from(User)),
+                  "new": db.scalar(select(func.count()).select_from(User).where(User.created >= since))},
+        "saved_checks": db.scalar(select(func.count()).select_from(Check)),
+        "feedback": {"up": votes.get("up", 0), "down": votes.get("down", 0),
+                     "unreviewed_down": db.scalar(select(func.count()).select_from(Feedback)
+                                                  .where(Feedback.vote == "down", Feedback.reviewed.is_(None)))},
+        "shares": {"links": db.scalar(select(func.count()).select_from(SharedResult)),
+                   "views": db.scalar(select(func.coalesce(func.sum(SharedResult.views), 0)))},
+        "system": _system_status(),
+    }
+
+
+def _feedback_rows(db: Session, status: str, vote: str, limit: int, offset: int):
+    query = select(Feedback).order_by(Feedback.created.desc())
+    if status == "unreviewed":
+        query = query.where(Feedback.reviewed.is_(None))
+    elif status == "reviewed":
+        query = query.where(Feedback.reviewed.is_not(None))
+    if vote in ("up", "down"):
+        query = query.where(Feedback.vote == vote)
+    return list(db.scalars(query.limit(limit).offset(offset)))
+
+
+def _feedback_out(db: Session, f: Feedback):
+    check = db.get(Check, f.check_id) if f.check_id else None
+    claims = [{"claim": c.get("claim", "")[:300], "label": c.get("label")} for c in ((check.result or {}).get("claims") or [])][:12] if check else []
+    return {"id": f.id, "created": f.created, "vote": f.vote, "comment": f.comment, "answer": f.answer,
+            "text": f.text, "kind": check.input_type if check else None, "guest": f.user_id is None,
+            "claims": claims, "reviewed": f.reviewed}
+
+
+@app.get("/api/admin/feedback")
+def admin_feedback(status: str = "unreviewed", vote: str = "down", limit: int = 50, offset: int = 0,
+                   _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    limit, offset = max(1, min(limit, 200)), max(0, offset)
+    return [_feedback_out(db, f) for f in _feedback_rows(db, status, vote, limit, offset)]
+
+
+class ReviewIn(BaseModel):
+    reviewed: bool = True
+
+
+@app.post("/api/admin/feedback/{fid}/review")
+def admin_review(fid: int, body: ReviewIn, _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    f = db.get(Feedback, fid)
+    if f is None:
+        raise HTTPException(404, "Feedback not found.")
+    f.reviewed = time.time() if body.reviewed else None
+    db.commit()
+    return {"ok": True, "reviewed": f.reviewed}
+
+
+@app.get("/api/admin/feedback/export")
+def admin_export(vote: str = "down", _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Feedback as JSON Lines: one example per line, to study mistakes or build training data."""
+    rows = _feedback_rows(db, "all", vote, 100_000, 0)
+    lines = "\n".join(json.dumps({k: v for k, v in _feedback_out(db, f).items() if k != "guest"}, ensure_ascii=False)
+                      for f in rows)
+    return Response(lines + ("\n" if lines else ""), media_type="application/x-ndjson", headers={
+        "Content-Disposition": f'attachment; filename="verify-ai-feedback-{vote}-{_day(time.time())}.jsonl"'})
 
 
 # Built React app: copied in by the Dockerfile, or frontend/dist when the Mac is the server.

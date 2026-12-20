@@ -74,6 +74,7 @@ export default function Auth({ mode }) {
                 </button>
               </span>
             </label>
+            {!su && <p className="-mt-2 text-right text-sm"><Link to="/forgot" className="font-semibold text-brand hover:underline">Forgot password?</Link></p>}
             {su && f.password && (
               <div aria-live="polite">
                 <div className="flex gap-1">{[0, 1, 2, 3].map(i => <span key={i} className={`h-1.5 flex-1 rounded-full transition ${i < s ? STRENGTH[s][1] : 'bg-slate-200'}`} />)}</div>

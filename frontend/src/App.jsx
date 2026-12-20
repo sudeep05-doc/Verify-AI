@@ -8,6 +8,9 @@ import Verify from './pages/Verify.jsx'
 import History from './pages/History.jsx'
 import Profile from './pages/Profile.jsx'
 import Shared from './pages/Shared.jsx'
+import Admin from './pages/Admin.jsx'
+import { Forgot, Reset } from './pages/Reset.jsx'
+import { Methodology, Privacy, Terms } from './pages/Info.jsx'
 import { Footer, Icon, Logo, Navbar, ScrollTop } from './ui.jsx'
 
 function UserMenu() {
@@ -39,6 +42,9 @@ function UserMenu() {
           <Link to="/profile" role="menuitem" className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm hover:bg-white">
             <Icon name="user" className="h-4 w-4" /> Profile & security
           </Link>
+          {user.is_admin && <Link to="/admin" role="menuitem" className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm hover:bg-white">
+            <Icon name="grid" className="h-4 w-4" /> Admin
+          </Link>}
           <button onClick={logout} role="menuitem" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-rose-600 hover:bg-rose-50">
             <Icon name="logout" className="h-4 w-4" /> Log out
           </button>
@@ -98,14 +104,20 @@ export default function App() {
       <Route path="/" element={<Landing />} />
       <Route path="/login" element={<Auth mode="login" />} />
       <Route path="/signup" element={<Auth mode="signup" />} />
+      <Route path="/forgot" element={<Forgot />} />
+      <Route path="/reset" element={<Reset />} />
       <Route element={<Layout />}>
         <Route path="/dashboard" element={<Dashboard />} />
         <Route path="/history" element={<History />} />
         <Route path="/profile" element={<Profile />} />
+        <Route path="/admin" element={<Admin />} />
       </Route>
       <Route element={<Layout guestOk />}>
         <Route path="/verify" element={<Verify />} />
         <Route path="/r/:token" element={<Shared />} />
+        <Route path="/methodology" element={<Methodology />} />
+        <Route path="/privacy" element={<Privacy />} />
+        <Route path="/terms" element={<Terms />} />
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>
