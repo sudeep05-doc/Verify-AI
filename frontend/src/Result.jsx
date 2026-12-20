@@ -215,6 +215,18 @@ const longDate = iso => {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString([], { dateStyle: 'medium' })
 }
 
+function ImageTextCard({ s }) {
+  return (
+    <div className="glass animate-fade-up rounded-3xl p-5 sm:p-6">
+      <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-mut uppercase">
+        <Icon name="image" className="h-4 w-4" /> Text we read from the image
+      </div>
+      <p className="mt-3 max-h-48 overflow-auto rounded-2xl bg-white/70 p-4 text-[15px] leading-7 whitespace-pre-line text-slate-700 ring-1 ring-line">{s.text}</p>
+      <p className="mt-3 flex items-start gap-2 text-xs text-mut"><Icon name="alert" className="mt-0.5 h-3.5 w-3.5 shrink-0" />{s.note} If a word was misread, paste the corrected text in the Text tab.</p>
+    </div>
+  )
+}
+
 function SourceCard({ s }) {
   const meta = [s.site, s.site && s.site !== s.domain ? s.domain : null, s.published ? `Published ${longDate(s.published)}` : null]
     .filter(Boolean)
@@ -317,6 +329,7 @@ export default function Result({ r }) {
   return (
     <section className="mt-8 space-y-5">
       {r.source?.type === 'url' && <SourceCard s={r.source} />}
+      {r.source?.type === 'image' && <ImageTextCard s={r.source} />}
       {r.overall_verdict && (
         <>
           <div className={`relative animate-fade-up overflow-hidden rounded-3xl bg-gradient-to-br ${v.cls} p-6 text-white shadow-xl sm:p-8`}>

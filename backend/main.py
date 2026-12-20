@@ -1,10 +1,10 @@
 """Verify AI API: accounts, text and news-link verification, history, stats."""
-import contextvars, hashlib, logging, os, re, secrets, threading, time
+import contextvars, hashlib, logging, os, re, secrets, subprocess, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import envfile  # noqa: F401 - loads backend/.env before the settings below are read
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import JSONResponse, FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import article as articles
 import detector
+import ocr
 from auth import check_pw, hash_pw, throttle
 from db import Base, engine, get_db
 from collections import OrderedDict
@@ -37,9 +38,16 @@ app = FastAPI(title="Verify AI")
 STARTED = time.time()
 
 
+MAX_BODY_BYTES = 8 * 1024 * 1024   # a 5 MB image as base64, plus room
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     """Basic protections for a public site (served over HTTPS through the tunnel)."""
+    length = request.headers.get("content-length", "")
+    if request.method == "POST" and (not length.isdigit() and "chunked" in request.headers.get("transfer-encoding", "")
+                                     or length.isdigit() and int(length) > MAX_BODY_BYTES):
+        return JSONResponse({"detail": "That upload is too large. Please use an image under 5 MB."}, status_code=413)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
@@ -58,6 +66,7 @@ def health():
         "status": "ok",
         "uptime_seconds": round(time.time() - STARTED),
         "models_loaded": detector._nli_clf is not None,
+        "image_reading": ocr.available(),
         "wikipedia_local": {"snapshot": local.snapshot, "pages": local.pages} if local else None,
         "web_search": detector.WEB_SEARCH,
     }
@@ -83,9 +92,10 @@ MIN_TEXT = 30
 
 
 class VerifyIn(BaseModel):
-    # Either text to check or a link to a news article.
+    # Text to check, a link to a news article, or an image (data URL) whose text is checked.
     text: str | None = Field(default=None, max_length=8000)
     url: str | None = Field(default=None, max_length=2000)
+    image: str | None = Field(default=None, max_length=7_200_000)   # a 5 MB image, base64-encoded
 
 class NameIn(BaseModel):
     name: str = Field(min_length=1, max_length=60)
@@ -173,7 +183,7 @@ def answer_of(result: dict):
 
 
 def check_out(c: Check):
-    text = next((i.content for i in c.inputs if i.kind == "text"), "")
+    text = next((i.content for i in c.inputs if i.kind in ("text", "image")), "")
     if not text:
         # Link checks are listed by the article's headline (or the link itself).
         link = next((i.url for i in c.inputs if i.kind == "url"), "")
@@ -493,19 +503,21 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
     try:
         url = (body.url or "").strip()
         text = (body.text or "").strip()
-        if not url and len(text) < MIN_TEXT:
+        image = body.image or ""
+        if not url and not image and len(text) < MIN_TEXT:
             raise HTTPException(422, f"Please enter at least {MIN_TEXT} characters, or a news link.")
         if u is None:
-            return verify_as_guest(url, text, request, response, db)
+            return verify_as_guest(url, text, request, response, db, image)
         throttle(f"verify:{u.id}", 6, 60)
         # Sync endpoint: runs in a worker thread.
         started = time.perf_counter()
-        if url:
-            page, result = analyze_link(url)
-            kind, inputs = "url", [CheckInput(kind="url", url=page.final_url, content=page.text)]
+        kind, content, result, extra = _analyze(url, text, image)
+        if kind == "url":
+            inputs = [CheckInput(kind="url", url=extra, content=content)]
+        elif kind == "image":
+            inputs = [CheckInput(kind="image", content=content, mime=extra)]   # the text only, never the image
         else:
-            result = analyze_text(text)
-            kind, inputs = "text", [CheckInput(kind="text", content=text)]
+            inputs = [CheckInput(kind="text", content=content)]
         _record_timing(result, kind, started, guest=False)
         c = Check(user_id=u.id, input_type=kind, verdict=result["verdict"], probability=result["probability"],
                   result=result, inputs=inputs)
@@ -543,14 +555,32 @@ def _record_timing(result: dict, kind: str, started: float, guest: bool):
         kind, guest, seconds, answer_of(result)[0], len(result.get("claims") or []))
 
 
-def _analyze(url: str, text: str):
+def _analyze(url: str, text: str, image: str = ""):
+    """(kind, text checked, result, extra): extra is the article's final link or the image type."""
     if url:
         page, result = analyze_link(url)
-        return "url", page.text, result
-    return "text", text, analyze_text(text)
+        return "url", page.text, result, page.final_url
+    if image:
+        found, mime = _image_text(image)
+        result = analyze_text(found)
+        result["source"] = {"type": "image", "text": found,
+                            "note": "We checked the text in this image. We can't yet tell whether "
+                                    "the picture itself is real or edited."}
+        return "image", found, result, mime
+    return "text", text, analyze_text(text), None
 
 
-def verify_as_guest(url: str, text: str, request: Request, response: Response, db: Session):
+def _image_text(image: str):
+    try:
+        return ocr.image_text(image)
+    except ocr.ImageError as error:
+        raise HTTPException(422, str(error)) from error
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        logging.warning("Image reading failed: %s", error)
+        raise HTTPException(503, "We couldn't read images right now. Please paste the text instead.") from error
+
+
+def verify_as_guest(url: str, text: str, request: Request, response: Response, db: Session, image: str = ""):
     """Free checks without an account: not saved to any history, limited per browser and IP."""
     status, keys = guest_status(request, response, db)
     if status["remaining"] <= 0:
@@ -558,12 +588,12 @@ def verify_as_guest(url: str, text: str, request: Request, response: Response, d
     ip = request.client.host if request.client else "unknown"
     throttle(f"verify:guest:{ip}", 6, 60)
     started = time.perf_counter()
-    kind, content, result = _analyze(url, text)
+    kind, content, result, _ = _analyze(url, text, image)
     _record_timing(result, kind, started, guest=True)
     # Only successful checks count, so a broken link doesn't use up a free check.
     _count_guest_check(db, keys)
     left = status["remaining"] - 1
-    shown = content if kind == "text" else (result.get("source") or {}).get("title") or url
+    shown = content if kind in ("text", "image") else (result.get("source") or {}).get("title") or url
     answer, tone = answer_of(result)
     out = {"id": None, "created": time.time(), "input_type": kind, "text": shown, **result,
            "answer": answer, "answer_tone": tone}

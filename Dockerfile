@@ -6,6 +6,9 @@ COPY frontend/ .
 RUN npm run build
 
 FROM python:3.11-slim
+# Tesseract reads the text in uploaded images (image checks).
+RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 1000 user
 USER user
 ENV PATH="/home/user/.local/bin:$PATH" DATABASE_URL=sqlite:////home/user/verify.db COOKIE_SECURE=1

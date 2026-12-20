@@ -89,6 +89,24 @@ and whether the article's own text backs up its headline (NLI). Every link and r
 http(s) on ports 80/443, and never private, local or cloud-metadata addresses. Sites that block automated readers or
 need a login return a message asking the user to paste the text instead.
 
+## Image checks (text in images)
+
+The Verify page has an **Image** tab: upload, drag in or paste a screenshot of a post, a forwarded
+picture with a caption, or a photographed headline. The backend reads its text with the free
+[Tesseract](https://github.com/tesseract-ocr/tesseract) OCR program (`backend/ocr.py`) and checks
+that text with the same pipeline as pasted text.
+
+- Install: `brew install tesseract` (Mac) or `apt-get install tesseract-ocr` (Linux; the Dockerfile does this).
+  `/api/health` reports `"image_reading": true` once it is found.
+- Limits: PNG, JPEG, WebP or GIF, up to 5 MB (large photos are shrunk in the browser first).
+  At most two images are read at a time.
+- Privacy: the image goes to Tesseract in memory and is never written to disk; only the text that
+  was read is saved with the result.
+- English by default. For more languages install the packs (e.g. `brew install tesseract-lang`)
+  and set `OCR_LANGUAGES=eng+hin+ben` in `backend/.env`.
+- Not yet: deciding whether the **picture itself** is real, edited or AI-generated, or whether it is
+  an old photo reused out of context. The result says so on every image check.
+
 ## Running the public site from this Mac
 The Mac is the server: `scripts/serve-mac.sh` builds the React site and serves site + API from one backend on
 `127.0.0.1:8080` (no auto-reload, secure HTTPS-only cookies, security headers, visitor addresses taken from the

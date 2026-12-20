@@ -1405,3 +1405,36 @@ def test_unproven_boast_stops_mostly_supported():
     refuted = [{"label": "REFUTES", "kind": "boast"}, {"label": "SUPPORTS"}, {"label": "SUPPORTS"}]
     assert detector._overall_verdict(refuted) == "Mixed"
     assert detector._overall_verdict([{"label": "REFUTES", "kind": "boast"}]) == "Mostly refuted"
+
+
+def test_work_year_in_article_lead_refutes_a_wrong_year():
+    lead = "The Cincinnati Kid is a 1965 American sports drama film directed by Norman Jewison."
+    item = {"source": "Wikipedia: The Cincinnati Kid", "_title": "The Cincinnati Kid", "snippet": lead}
+    base = {"entailment": 0.01, "neutral": 0.5, "contradiction": 0.49}
+    wrong = detector._year_checked_scores(item, "The Cincinnati Kid was directed by Norman Jewison in 1960.", base)
+    assert wrong["contradiction"] == detector.WORK_YEAR_REFUTES and wrong["_amount"] == ("1965", "1960")
+    for claim in ("The Cincinnati Kid was directed by Norman Jewison in 1965.",
+                  "The Cincinnati Kid was re-released on DVD in 2005.",
+                  "The Cincinnati Kid won an award in 1966.",
+                  "Norman Jewison was born in 1926."):
+        assert detector._year_checked_scores(item, claim, base) == base
+    news = {**item, "source": "BBC News"}
+    assert detector._year_checked_scores(news, "The Cincinnati Kid was directed by Norman Jewison in 1960.", base) == base
+
+
+def test_place_names_are_not_expanded_into_other_places(monkeypatch):
+    monkeypatch.setattr(detector, "_cached_wikipedia_search", lambda mention: [("New Kingston, New York", "", "")])
+    claim = "Syracuse, New York, had a population of 145,170 in 2010."
+    assert detector.normalize_claim(claim) == claim
+
+
+def test_work_year_check_skips_namesakes_rereleases_and_early_writing():
+    base = {"entailment": 0.01, "neutral": 0.5, "contradiction": 0.49}
+    namesake = {"source": "Wikipedia: The Man in the Iron Mask (1923 film)", "_title": "The Man in the Iron Mask (1923 film)",
+                "snippet": "The Man in the Iron Mask is a 1923 German silent adventure film directed by Max Glass."}
+    assert detector._year_checked_scores(namesake, "The Man in the Iron Mask was released in 1998.", base) == base
+    saw = {"source": "Wikipedia: Saw II", "_title": "Saw II", "snippet": "Saw II is a 2005 American horror film directed by Darren Lynn Bousman."}
+    assert detector._year_checked_scores(saw, "Saw II was released in a digital optical disc storage format in 2017.", base) == base
+    southpaw = {"source": "Wikipedia: Southpaw", "_title": "Southpaw", "snippet": "Southpaw is a 2015 American sports drama film."}
+    assert detector._year_checked_scores(southpaw, "Southpaw was written by Kurt Sutter in 2011.", base) == base
+    assert detector._year_checked_scores(southpaw, "Southpaw was released in 2011.", base)["contradiction"] == detector.WORK_YEAR_REFUTES

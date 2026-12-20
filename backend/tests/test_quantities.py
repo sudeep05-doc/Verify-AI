@@ -178,7 +178,34 @@ def test_plain_answer_for_the_whole_text(labels, answer, breakdown):
 def test_thousands_with_decimals_and_areas():
     found = q.find_quantities("measured as 8,848.86 m in 2020")
     assert [(q.kind, q.low) for q in found] == [("length", 8848.86)]
-    assert q.find_quantities("an area of 31,722 km2") == []
+    assert [(x.kind, x.low) for x in q.find_quantities("an area of 31,722 km2")] == [("area", 31_722e6)]
+
+
+def test_areas_in_different_units_are_compared():
+    found = q.compare("Yemen has an area of 250,750 square miles.",
+                      "Covering 455503 km2, with a coastline of approximately 2000 km, Yemen is a country.", "Yemen")
+    assert [(x.agrees, round(x.factor, 2)) for x in found] == [(False, 1.43)]
+    assert q.compare("Yemen covers about 176,000 square miles.", "Covering 455503 km2, Yemen is a country.", "Yemen")[0].agrees
+
+
+def test_exact_source_figures_need_a_close_match():
+    source = "The population was 145,170 at the 2010 census."
+    wrong = q.compare("Syracuse had a population of 50,000 according to the 2010 census.", source, "Syracuse")
+    assert [(x.agrees, round(x.factor, 1)) for x in wrong] == [(False, 2.9)]
+    assert q.compare("Syracuse had a population of 145,000 in the 2010 census.", source, "Syracuse")[0].agrees
+    # A hedged claim keeps the loose rule: "about 100,000" is not called wrong for 145,170.
+    assert all(x.agrees for x in q.compare("Syracuse had a population of about 100,000 in the 2010 census.", source, "Syracuse"))
+    # A rounded or hedged source figure keeps the loose rule too.
+    assert all(x.agrees for x in q.compare("The blue whale weighs 300 tonnes.", "The blue whale can weigh up to 199 tonnes.", "Blue whale"))
+
+
+def test_counts_only_compare_like_with_like():
+    assert q.compare("The firm has 9,000 employees.", "The firm had 45,000 visitors and 9,120 employees.", "Firm")[0].agrees
+    assert not q.compare("The firm has 9,000 employees.", "The firm had 45,310 visitors last year.", "Firm")
+
+
+def test_elevation_counts_as_height():
+    assert q.compare("Mount Everest is 8,849 metres tall.", "Its elevation of 8,848.86 m was set in 2020.", "Mount Everest")
 
 
 def test_measure_synonyms_and_unit_words():
@@ -186,3 +213,8 @@ def test_measure_synonyms_and_unit_words():
     assert q.compare("Mount Everest is 8,849 metres tall.", sentence, "Mount Everest")
     assert q.compare("Lake Baikal is about 1,642 metres deep.",
                               "Lake Baikal is the deepest lake in the world at 1642 m.", "Lake Baikal")
+
+
+def test_a_shared_count_noun_is_not_a_shared_topic():
+    assert not q.compare("The Concert for Bangladesh was attended by 40,000 people of ages ranging from 5-80.",
+                         "From 2008 to 2012, she was one of 21 people in the group.", "Alissa Yagi")
