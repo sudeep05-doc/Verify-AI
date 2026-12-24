@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api, when } from '../api'
+import Report from '../Report.jsx'
 import Result from '../Result.jsx'
 import { Icon } from '../ui.jsx'
 
@@ -38,6 +39,7 @@ export default function Shared() {
         </blockquote>
       )}
       <Result r={r} />
+      <Report r={r} kind={r.source?.type || 'text'} created={r.created} />
     </div>
   )
 }

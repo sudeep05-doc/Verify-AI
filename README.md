@@ -146,7 +146,9 @@ email is off: pass the link to the user yourself.
 
 Every saved check has its own page, `/check/<id>` (from History or the Dashboard). **Check again**
 runs the same text, link or image text again and saves it as a new check, saying whether the answer
-changed. **Download PDF** opens the browser's print dialog with a print layout (choose "Save as PDF").
+changed. **Download PDF** opens the browser's print dialog (choose "Save as PDF") with a separate A4
+report, `frontend/src/Report.jsx` styled by `report.css`: the answer, each statement with its quote,
+numbered sources and page numbers. Shared results and fresh results on Verify print the same report.
 History loads older checks 50 at a time.
 
 ## Information pages

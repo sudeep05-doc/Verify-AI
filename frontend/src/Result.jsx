@@ -13,7 +13,7 @@ const verdictSummary = r => {
 }
 
 // Plain-English answer; older stored results have no `plain`, so fall back to the verdict.
-const plainAnswer = (r, v) => r.plain || {
+export const plainAnswer = (r, v) => r.plain || {
   answer: v.plain, summary: 'Evidence-based verdict across the extracted claims.', breakdown: verdictSummary(r),
 }
 
@@ -23,7 +23,7 @@ const FALLBACK_WHY = {
   CONFLICTING: 'Trusted sources disagree about this, so treat it with caution.',
   UNCONFIRMED: 'We found no credible reports that this happened.',
 }
-const explanationOf = c => c.explanation || {
+export const explanationOf = c => c.explanation || {
   result: c.label === 'SUPPORTS' ? 'true' : c.label === 'REFUTES' ? 'false' : 'unclear',
   why: FALLBACK_WHY[c.label] || "We couldn't find a trusted source that confirms or denies this.",
 }
@@ -34,10 +34,13 @@ const REASON_STYLE = {
 }
 const ORDER = { false: 0, true: 1, unclear: 2 }
 
+// False statements first, then true, then unclear.
+export const claimsInOrder = claims => claims
+  .map((claim, index) => ({ claim, index, e: explanationOf(claim) }))
+  .sort((a, b) => ORDER[a.e.result] - ORDER[b.e.result] || a.index - b.index)
+
 function WhyList({ claims }) {
-  const items = claims
-    .map((claim, index) => ({ claim, index, e: explanationOf(claim) }))
-    .sort((a, b) => ORDER[a.e.result] - ORDER[b.e.result] || a.index - b.index)
+  const items = claimsInOrder(claims)
   return (
     <div className="glass animate-fade-up rounded-3xl p-5 sm:p-6">
       <h3 className="font-display text-xl font-bold">Why?</h3>
@@ -210,7 +213,7 @@ const SIGNAL_STYLE = {
   good: ['check', 'bg-emerald-50 text-emerald-800 ring-emerald-200'],
 }
 
-const longDate = iso => {
+export const longDate = iso => {
   const d = new Date(iso + 'T00:00:00')
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString([], { dateStyle: 'medium' })
 }

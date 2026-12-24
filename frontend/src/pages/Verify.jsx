@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
+import Report from '../Report.jsx'
 import Result from '../Result.jsx'
 import { Icon, Pill } from '../ui.jsx'
 
@@ -302,7 +303,7 @@ export default function Verify() {
         </div>
       )}
 
-      <div ref={resultRef} className="scroll-mt-28">{res && <Result r={res} />}</div>
+      <div ref={resultRef} className="scroll-mt-28">{res && <><Result r={res} /><Report r={res} kind={res.source?.type || 'text'} created={res.created} /></>}</div>
       {res?.guest && res.guest.remaining === 0 && (
         <div className="glass mt-6 flex flex-wrap items-center gap-3 rounded-3xl p-5">
           <span className="min-w-0 flex-1 text-sm"><b>That was your last free check.</b> Create a free account to keep verifying and save your results.</span>
