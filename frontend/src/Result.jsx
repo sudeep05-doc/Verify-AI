@@ -218,14 +218,58 @@ export const longDate = iso => {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString([], { dateStyle: 'medium' })
 }
 
-function ImageTextCard({ s }) {
+// What to say about a library photo that matches: one line for the screen and the PDF.
+export const photoMatchText = m => m.same_story
+  ? `This photo ${m.sure ? 'was' : 'may have been'} fact-checked by ${m.name}`
+  : `This photo ${m.sure ? 'also appears' : 'looks similar to one'} in a fact-check by ${m.name}`
+
+function PhotoCard({ s }) {
+  const { photo, info = {} } = s
+  const matches = photo?.matches || []
   return (
     <div className="glass animate-fade-up rounded-3xl p-5 sm:p-6">
       <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-mut uppercase">
-        <Icon name="image" className="h-4 w-4" /> Text we read from the image
+        <Icon name="search" className="h-4 w-4" /> The photo
       </div>
-      <p className="mt-3 max-h-48 overflow-auto rounded-2xl bg-white/70 p-4 text-[15px] leading-7 whitespace-pre-line text-slate-700 ring-1 ring-line">{s.text}</p>
-      <p className="mt-3 flex items-start gap-2 text-xs text-mut"><Icon name="alert" className="mt-0.5 h-3.5 w-3.5 shrink-0" />{s.note} If a word was misread, paste the corrected text in the Text tab.</p>
+      {matches.length > 0 ? (
+        <ul className="mt-3 space-y-2">
+          {matches.map((m, i) => (
+            <li key={i} className={`flex items-start gap-2.5 rounded-xl px-3 py-2.5 text-sm ring-1 ${m.same_story && m.verdict === 'false' ? SIGNAL_STYLE.bad[1] : SIGNAL_STYLE.warn[1]}`}>
+              <Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="min-w-0"><b>{photoMatchText(m)}:</b>{' '}
+                <a href={m.url} target="_blank" rel="noopener noreferrer nofollow" className="font-semibold underline">{m.title}</a>
+                {m.published && ` (${longDate(m.published)})`}{m.mirrored && '. The picture is mirrored in one of the two'}
+                .{!m.same_story && ' It may be about a different story, so read it to see where the photo comes from.'}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-2 text-[15px] leading-7 text-slate-700">{photo?.searched
+          ? <>We couldn't find this photo in our library of {photo.library.photos.toLocaleString()} fact-checked photos. <b>That doesn't mean it is genuine.</b></>
+          : "We couldn't look for this photo in our library right now."}</p>
+      )}
+      {(info.taken || info.software) && (
+        <p className="mt-3 text-sm text-mut">The file says{info.taken && <> it was taken on <b className="text-ink">{longDate(info.taken)}</b></>}
+          {info.taken && info.software && ' and'}{info.software && <> it was last saved with <b className="text-ink">{info.software}</b></>}. This can be wrong or changed on purpose.</p>
+      )}
+      <p className="mt-3 text-sm text-mut">Look for where else it was used:{' '}
+        <a className="font-semibold text-brand underline" href="https://lens.google.com/" target="_blank" rel="noopener noreferrer">Google Lens</a> or{' '}
+        <a className="font-semibold text-brand underline" href="https://tineye.com/" target="_blank" rel="noopener noreferrer">TinEye</a>. You'll need to upload the photo there yourself.</p>
+    </div>
+  )
+}
+
+function ImageTextCard({ s }) {
+  const words = s.text || !s.caption
+  return (
+    <div className="glass animate-fade-up rounded-3xl p-5 sm:p-6">
+      <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-mut uppercase">
+        <Icon name="image" className="h-4 w-4" /> {s.caption ? 'The post we checked' : 'Text we read from the image'}
+      </div>
+      {s.caption && <p className="mt-3 max-h-48 overflow-auto rounded-2xl bg-white/70 p-4 text-[15px] leading-7 whitespace-pre-line text-slate-700 ring-1 ring-line">{s.caption}</p>}
+      {s.caption && s.text && <p className="mt-3 text-xs font-semibold text-mut">Words in the image</p>}
+      {words && <p className="mt-3 max-h-48 overflow-auto rounded-2xl bg-white/70 p-4 text-[15px] leading-7 whitespace-pre-line text-slate-700 ring-1 ring-line">{s.text || 'No readable words.'}</p>}
+      <p className="mt-3 flex items-start gap-2 text-xs text-mut"><Icon name="alert" className="mt-0.5 h-3.5 w-3.5 shrink-0" />{s.note}{s.text && ' If a word was misread, paste the corrected text in the Text tab.'}</p>
     </div>
   )
 }
@@ -333,6 +377,7 @@ export default function Result({ r }) {
     <section className="mt-8 space-y-5">
       {r.source?.type === 'url' && <SourceCard s={r.source} />}
       {r.source?.type === 'image' && <ImageTextCard s={r.source} />}
+      {r.source?.photo && <PhotoCard s={r.source} />}
       {r.overall_verdict && (
         <>
           <div className={`relative animate-fade-up overflow-hidden rounded-3xl bg-gradient-to-br ${v.cls} p-6 text-white shadow-xl sm:p-8`}>
@@ -340,7 +385,7 @@ export default function Result({ r }) {
             <div className="relative flex flex-wrap items-center gap-6">
               <ClaimRing claims={claims} />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 text-sm font-semibold text-white/85"><Icon name={v.icon} className="h-4 w-4" /> Our answer</div>
+                <div className="flex items-center gap-2 text-sm font-semibold text-white/85"><Icon name={v.icon} className="h-4 w-4" /> {r.source?.photo && !r.source.photo.matches?.some(m => m.same_story) ? 'Our answer about the words' : 'Our answer'}</div>
                 <h2 className="mt-1 font-display text-4xl font-extrabold tracking-tight sm:text-5xl">{plain.answer}</h2>
                 <p className="mt-2 text-lg font-semibold text-white">{plain.summary}</p>
                 {plain.breakdown && <p className="mt-1 font-medium text-white/85">{plain.breakdown}</p>}

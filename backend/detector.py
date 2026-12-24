@@ -3034,7 +3034,7 @@ def _cross_check_articles(result, statements, own_domain, must_share=frozenset()
 FACT_CHECK_FALSE = re.compile(
     r"\b(?:false(?:ly)?|fake|misleading|doctored|morphed|edited|ai[\s-]?(?:edited|generated|made)|deepfake|"
     r"manipulated|fabricated|hoax|debunk\w*|not true|old (?:video|image|photo|clip)|unrelated|"
-    r"misattributed|scripted|satire|no evidence|(?:is|are|isn't|aren't|not) (?:not )?(?:real|genuine|authentic))\b"
+    r"misattributed|scripted|staged|altered|clipped|satire|no evidence|do(?:es)? not show|(?:is|are|isn't|aren't|not) (?:not )?(?:real|genuine|authentic))\b"
     r"|^\s*no,", re.I)
 FACT_CHECK_TRUE = re.compile(r"\b(?:true|correct|genuine|accurate|real)\b|^\s*yes,", re.I)
 FACT_CHECK_MATCH = 0.6   # share of the fact-check's distinctive words the story must contain
@@ -3094,6 +3094,41 @@ def _fact_check_matches(story, title, names_from=""):
     if qualifiers(title) - qualifiers(story):
         return False
     return len(shared) >= 3 and len(shared) / len(theirs) >= FACT_CHECK_MATCH and bool(shared - names)
+
+
+# "Festival video from Pune falsely viral as Asansol mine tragedy": the false story is the second
+# part. "Video shows French troops, not Indian soldiers in Siachen": it follows "not".
+_FALSE_STORY = re.compile(
+    r"\b(?:viral|shared|circulated|linked|related|passed off|peddled)\b(?:\s+[\w-]+){0,2}?\s+(?:as|to)\s+(?P<shared>.+)$"
+    r"|,\s*(?:and\s+)?not\s+(?:from\s+)?(?P<other>.+)$", re.I)
+_ALREADY_DEBUNKING = re.compile(
+    r"\bfact[\s-]?check|\b(?:fake|falsely|misleading|debunked|misinformation)\b|\bold (?:photo|video|image|picture)"
+    r"|\bnot (?:from|real|true)\b", re.I)
+
+
+def same_photo_story(words, title):
+    """(same story?, verdict) for a fact-check that shows the very photo of a post.
+
+    The photo already ties the two together, so fewer shared words are needed than in
+    _fact_check_matches, but they must be words of the *false* story the headline names: a post
+    that tells the photo's true story must not be called false."""
+    title = _without_site_suffix(title)
+    verdict = _fact_check_verdict(title)
+    ours = _claim_words(words)
+    part = _FALSE_STORY.search(title)
+    theirs = _claim_words(part["shared"] or part["other"]) if part else set()
+    if len(theirs) >= 2:
+        verdict, needed, share = "false", 2, FACT_CHECK_MATCH
+    else:
+        theirs, needed, share = _claim_words(title), 3, 0.5
+    shared = theirs & ours
+    # Sharing only a person's or place's name isn't the same story (unless the post is In Title Case,
+    # where names can't be told apart).
+    written = re.findall(r"[^\W\d_]{4,}", words)
+    title_case = sum(word[0].isupper() for word in written) > 0.7 * len(written)
+    names = set() if title_case else {_stem(part) for name in _key_names(words) for part in name.casefold().split()}
+    same = len(shared) >= needed and len(shared) >= share * len(theirs) and bool(shared - names)
+    return same and not _ALREADY_DEBUNKING.search(words), verdict
 
 
 def fact_checker_lookup(headline, lead="", own_domain=""):

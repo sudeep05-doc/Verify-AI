@@ -2,8 +2,7 @@
 
 Uses the free Tesseract OCR program (`brew install tesseract`, or `apt-get install
 tesseract-ocr` on a Linux server). The image bytes go to Tesseract on stdin and are never
-written to disk or stored. Only the text is checked, so this says nothing about whether the
-photo itself is real or edited.
+written to disk or stored. This module only reads words; photos.py looks for the photo itself.
 """
 import base64
 import binascii
@@ -130,12 +129,31 @@ def clean(text):
     return joined[:8000]
 
 
-def image_text(data_url):
-    """Text to check from an uploaded image, with its type. Raises ImageError with a message
-    for the user when there is no usable text."""
-    data, mime = decode(data_url)
-    text = clean(read_text(data))
-    if len(text) < MIN_TEXT:
-        raise ImageError("We couldn't find enough readable text in this image to check. "
-                         "Try a sharper screenshot, or paste the text instead.")
-    return text, mime
+def _words(text):
+    return re.findall(r"[^\W_]{2,}", text.casefold())
+
+
+def _readable(text):
+    """Is this a sentence someone wrote, rather than scraps read from signs and shirts in a photo?"""
+    tokens = text.split()
+    real = [token for token in tokens if re.fullmatch(r"[\"'(\u201c\u2018]?[^\W\d_]{2,}[^\w\s]{0,2}", token)]
+    return len(tokens) >= 6 and len(real) >= 0.6 * len(tokens)
+
+
+def join_caption(caption, found):
+    """The text to check: the caption first, then the words in the image unless they repeat it.
+
+    Without a caption the image's words are used as they are. With one, scraps are left out: a
+    wrong word read from a photo must not become a statement of the post."""
+    if not caption:
+        return found
+    ours, theirs = set(_words(caption)), set(_words(found))
+    if not theirs or not _readable(found):
+        return caption
+    shared = len(ours & theirs)
+    if shared >= 0.8 * len(theirs):
+        return caption
+    if ours and shared >= 0.8 * len(ours):
+        return found
+    end = "" if caption[-1] in ".!?\u201d\"" else "."
+    return f"{caption}{end}\n\n{found}"[:8000]

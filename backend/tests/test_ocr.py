@@ -33,16 +33,15 @@ def test_clean_drops_app_buttons_and_joins_lines():
         "A long word split across lines: misinformation spreads."
 
 
-def test_too_little_text_is_a_user_error(monkeypatch):
+def test_too_little_text_is_a_user_error(client, monkeypatch):
     monkeypatch.setattr(ocr, "read_text", lambda data: "Share\n1.2K likes\n")
-    with pytest.raises(ocr.ImageError, match="enough readable text"):
-        ocr.image_text(_data_url(FIXTURE.read_bytes()))
+    r = client.post("/api/verify", json={"image": _data_url(FIXTURE.read_bytes())})
+    assert r.status_code == 422 and "enough readable text" in r.json()["detail"]
 
 
 @pytest.mark.skipif(not ocr.available(), reason="Tesseract is not installed")
 def test_reads_a_real_screenshot():
-    text, mime = ocr.image_text(_data_url(FIXTURE.read_bytes()))
-    assert mime == "image/png"
+    text = ocr.clean(ocr.read_text(FIXTURE.read_bytes()))
     assert "Eiffel Tower" in text and "Berlin" in text and "likes" not in text
 
 

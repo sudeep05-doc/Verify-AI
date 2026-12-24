@@ -75,8 +75,12 @@ export function Methodology() {
       <Section title="Links and images">
         <p><b>News links:</b> we read the article, check its claims (headline first), see whether the headline matches the article's own text,
           and note things like the website, the publication date, satire sites and existing fact-checks.</p>
-        <p><b>Images:</b> we read the text in the image with the free Tesseract OCR program and check that text. We can't yet tell whether
-          the picture itself is real, edited or AI-made.</p>
+        <p><b>Images:</b> we check the caption you type and the text in the image, which we read with the free Tesseract OCR program.
+          We also look for the photo in our own library of photos from fact-checkers' articles (Alt News, BOOM, Factly, Newschecker, Vishvas News,
+          Snopes and FactCheck.org), updated daily. It can find a photo that was cropped, stamped, mirrored or put in a screenshot.</p>
+        <p>In our tests it found about <b>8 in 10</b> changed copies of library photos, and wrongly matched about 1 in 800 unrelated ones.
+          We made those copies ourselves, so real forwarded photos may do worse. A fact-check changes the answer only when it is about the same story.
+          Not finding a photo doesn't mean it is genuine: new photos usually have no fact-check yet. We can't yet tell whether a picture is real, edited or AI-made.</p>
       </Section>
 
       <Section title="How accurate is it?">
@@ -111,7 +115,9 @@ export function Privacy() {
         <ul>
           <li><b>Your account</b>: name, email and your password, stored only as a salted scrypt hash (we can never see it).</li>
           <li><b>Your saved checks</b>: the text or link you checked and the result, so you can see them in History. They stay until you delete them or your account.</li>
-          <li><b>Images</b>: never stored. Only the text we read from the image is saved with the result.</li>
+          <li><b>Images</b>: never stored. We save your caption, the text we read, any matching fact-checks and, if the photo's hidden data has them,
+            the day it was taken and the program that saved it. We never read the photo's location. If you share a result, the day and program are left out.</li>
+          <li><b>Our photo library</b> holds photos' measurements from public fact-check articles, not the pictures, and nothing from your uploads.</li>
           <li><b>Feedback</b>: your 👍/👎, any comment, and the text of that check, so we can find and fix wrong answers.</li>
           <li><b>Share links</b>: if you share a result, a copy of that result is public to anyone with the link.</li>
           <li><b>Contact messages</b>: your name, email and message, used only to answer you.</li>
