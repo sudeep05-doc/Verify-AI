@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
+import { photoInfo } from '../photoInfo.js'
 import Report from '../Report.jsx'
 import Result from '../Result.jsx'
 import { Icon, Pill } from '../ui.jsx'
@@ -16,7 +17,8 @@ const EXAMPLES = [
   { label: 'Space', text: 'Mars has two moons, Phobos and Deimos. Jupiter is the largest planet in the Solar System.' },
 ]
 const READ_STAGE = { icon: 'news', label: 'Reading the article' }
-const OCR_STAGE = { icon: 'image', label: 'Reading the text in the image' }
+const OCR_STAGE = { icon: 'image', label: 'Reading the image and looking for the photo' }
+const MAX_CAPTION = 2000
 const MAX_IMAGE = 5 * 1024 * 1024
 const MAX_SIDE = 2400
 
@@ -53,7 +55,10 @@ function ImagePicker({ image, setImage, busy, setErr }) {
   const take = async file => {
     if (!file) return
     setErr('')
-    try { setImage(await loadImage(file)) } catch (x) { setErr(x.message) }
+    try {
+      const picture = await loadImage(file)
+      setImage(picture, photoInfo(await file.arrayBuffer()))   // before shrinking, which removes the hidden data
+    } catch (x) { setErr(x.message) }
   }
   useEffect(() => {
     const onPaste = e => {
@@ -78,7 +83,7 @@ function ImagePicker({ image, setImage, busy, setErr }) {
       className={`flex min-h-52 w-full flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed p-6 text-center transition ${over ? 'border-indigo-400 bg-indigo-50/70' : 'border-slate-300 bg-white/60 hover:border-indigo-300'}`}>
       <span className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-brand text-white"><Icon name="image" className="h-6 w-6" /></span>
       <span className="font-semibold">Choose an image, drop it here, or paste it</span>
-      <span className="text-sm text-mut">A screenshot of a post, a forwarded picture with text, a headline. PNG, JPEG or WebP, up to 5 MB.</span>
+      <span className="text-sm text-mut">A forwarded photo, a screenshot of a post, a headline. PNG, JPEG or WebP, up to 5 MB.</span>
       <input ref={input} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden"
         onChange={e => { take(e.target.files?.[0]); e.target.value = '' }} />
     </button>
@@ -150,7 +155,8 @@ function SignUpPrompt({ limit, onClose }) {
 export default function Verify() {
   const { user, setUser } = useAuth()
   const [guest, setGuest] = useState(null), [prompt, setPrompt] = useState(false)
-  const [mode, setMode] = useState('text'), [url, setUrl] = useState(''), [image, setImage] = useState('')
+  const [mode, setMode] = useState('text'), [url, setUrl] = useState('')
+  const [image, setImage] = useState(''), [info, setInfo] = useState({}), [caption, setCaption] = useState('')
   const [text, setText] = useState(''), [res, setRes] = useState(null)
   const [err, setErr] = useState(''), [busy, setBusy] = useState(false), [stage, setStage] = useState(0)
   const resultRef = useRef(null)
@@ -176,7 +182,7 @@ export default function Verify() {
     if (mode === 'image' && !image) return setErr('Please choose an image first.')
     setBusy(true); setRes(null)
     try {
-      const out = await api('/verify', 'POST', mode === 'url' ? { url: url.trim() } : mode === 'image' ? { image } : { text })
+      const out = await api('/verify', 'POST', mode === 'url' ? { url: url.trim() } : mode === 'image' ? { image, caption: caption.trim() || null, photo_info: info } : { text })
       setRes(out)
       if (out.guest) setGuest(out.guest)
     } catch (x) {
@@ -197,7 +203,7 @@ export default function Verify() {
       <p className="mt-1 text-mut">{mode === 'url'
         ? 'Paste a link to a news article. We read it, check its claims and look at the headline, the website and the date.'
         : mode === 'image'
-          ? 'Upload a screenshot or picture with text in it. We read the text and check its claims.'
+          ? 'Upload a photo or screenshot and add what the post says. We check the words, and whether fact-checkers have already seen the photo.'
           : 'Paste a headline, social post or article. English works best.'}</p>
 
       {!user && guest && <GuestBanner guest={guest} />}
@@ -214,9 +220,15 @@ export default function Verify() {
 
       {mode === 'image' ? (
         <div className="glass mt-4 rounded-3xl p-4 sm:p-5">
-          <ImagePicker image={image} setImage={setImage} busy={busy} setErr={setErr} />
+          <ImagePicker image={image} setImage={(picture, about) => { setImage(picture); setInfo(about || {}); setRes(null) }} busy={busy} setErr={setErr} />
+          <label className="mt-4 block">
+            <span className="text-sm font-semibold">What does the post say? <span className="font-normal text-mut">(optional, but it helps)</span></span>
+            <textarea className="field mt-1.5 min-h-24 resize-y !rounded-2xl text-[15px] leading-7" value={caption} maxLength={MAX_CAPTION}
+              onChange={e => setCaption(e.target.value)} onKeyDown={onKey} disabled={busy}
+              placeholder="Type or paste the caption or message that came with the photo, for example: Huge flood in Chennai this morning" />
+          </label>
           <div className="mt-3 flex flex-wrap items-center gap-3">
-            <p className="min-w-0 flex-1 text-xs text-mut">We check the <b>text</b> in the image (English). We can't yet tell whether the picture itself is real or edited. The image isn't stored; only the text we read is saved with your result.</p>
+            <p className="min-w-0 flex-1 text-xs text-mut">We check the <b>words</b> (English) and look for the photo in our library of fact-checked photos. We can't yet tell whether a picture is real, edited or AI-made. The image isn't stored; only the words are saved with your result.</p>
             <button onClick={run} disabled={busy || !image} className="btn-primary">
               {busy ? <><span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" /> Checking…</> : <><Icon name="shield" className="h-4 w-4" /> Check image</>}
             </button>

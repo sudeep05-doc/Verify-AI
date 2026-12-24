@@ -89,23 +89,40 @@ and whether the article's own text backs up its headline (NLI). Every link and r
 http(s) on ports 80/443, and never private, local or cloud-metadata addresses. Sites that block automated readers or
 need a login return a message asking the user to paste the text instead.
 
-## Image checks (text in images)
+## Image checks (caption, text and photo)
 
-The Verify page has an **Image** tab: upload, drag in or paste a screenshot of a post, a forwarded
-picture with a caption, or a photographed headline. The backend reads its text with the free
-[Tesseract](https://github.com/tesseract-ocr/tesseract) OCR program (`backend/ocr.py`) and checks
-that text with the same pipeline as pasted text.
+The Verify page has an **Image** tab: upload, drag in or paste a forwarded photo or a screenshot, and
+add what the post says. Three things happen (`analyze_image` in `backend/main.py`):
 
-- Install: `brew install tesseract` (Mac) or `apt-get install tesseract-ocr` (Linux; the Dockerfile does this).
-  `/api/health` reports `"image_reading": true` once it is found.
-- Limits: PNG, JPEG, WebP or GIF, up to 5 MB (large photos are shrunk in the browser first).
-  At most two images are read at a time.
-- Privacy: the image goes to Tesseract in memory and is never written to disk; only the text that
-  was read is saved with the result.
+1. **The words.** The caption and the text in the image, read with the free
+   [Tesseract](https://github.com/tesseract-ocr/tesseract) OCR program (`backend/ocr.py`), are checked
+   with the same pipeline as pasted text. Scraps read from signs in a photo are ignored when there is a caption.
+2. **The photo.** It is looked up in our library of photos from fact-checkers' articles
+   (`backend/photos.py`), also when it was cropped, shrunk, stamped, mirrored or put in a screenshot.
+   A fact-check changes the answer only when it is about the same story as the words.
+3. **Hidden data.** The browser reads the day the photo was taken and the program that saved it, before
+   shrinking the photo. It is shown as a note only and left out of shared results. The location is never read.
+
+**Photo library**
+- Sources: the feeds of Alt News, BOOM, Factly, Newschecker, Vishvas News, Snopes and FactCheck.org,
+  following each site's `robots.txt` with pauses between requests.
+- It stores descriptions of small details (SIFT) with the article's link, title and date, never the pictures.
+- The server updates it once a day in a separate process. By hand, from `backend/`: `python photos.py update`.
+  The admin page (System) shows its size, the last update and what each site gave.
+- Settings: `PHOTO_LIBRARY` (file, default `backend/.cache/photo-library.sqlite`), `PHOTO_LIBRARY_MAX`
+  (photos kept, newest first, default 1500: up to about 0.4 GB of memory), `PHOTO_LIBRARY_HOURS` (default 24), `PHOTO_LIBRARY_UPDATE=0` (off).
+- Trial result: about 83% of altered copies found (840 copies we made ourselves from 140 library photos),
+  1 of 842 unrelated pictures wrongly matched. Real forwarded photos may do worse.
+
+**Setup and limits**
+- Install: `brew install tesseract` (Mac) or `apt-get install tesseract-ocr` (Linux; the Dockerfile does this);
+  OpenCV and Pillow come with `requirements.txt`. `/api/health` reports `image_reading` and `photo_library`.
+- PNG, JPEG, WebP or GIF, up to 5 MB (large photos are shrunk in the browser first).
+- Privacy: the image is handled in memory and never written to disk.
 - English by default. For more languages install the packs (e.g. `brew install tesseract-lang`)
   and set `OCR_LANGUAGES=eng+hin+ben` in `backend/.env`.
-- Not yet: deciding whether the **picture itself** is real, edited or AI-generated, or whether it is
-  an old photo reused out of context. The result says so on every image check.
+- Not yet: deciding whether the **picture itself** is real, edited or AI-generated. Not finding a photo
+  in the library does not mean it is genuine, and the result says so.
 
 ## Admin page
 

@@ -1,13 +1,13 @@
 import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { pct, when } from './api'
-import { claimsInOrder, longDate, plainAnswer } from './Result.jsx'
+import { claimsInOrder, longDate, photoMatchText, plainAnswer } from './Result.jsx'
 import { verdictStyle } from './ui.jsx'
 
 // The printed / "Save as PDF" version of a result. It is never shown on screen: when it is on the
 // page, the print styles in report.css hide the app and print only this.
 
-const KIND = { text: 'Text', url: 'News link', image: 'Text read from an image' }
+const KIND = { text: 'Text', url: 'News link', image: 'Image' }
 const MARK = { true: 'True', false: 'False', unclear: 'Unclear' }
 const TONE = {
   'Mostly supported': 'real', 'Mostly refuted': 'fake', Mixed: 'mixed', 'Partly unproven': 'mixed',
@@ -35,7 +35,7 @@ const Cite = ({ n }) => n ? <sup className="rp-cite">[{n}]</sup> : null
 
 export default function Report({ r, kind, link, created }) {
   const claims = claimsInOrder(r.claims || [])
-  const text = (r.source?.type === 'image' ? r.source.text : r.text || '').trim()
+  const text = (r.source?.type === 'image' ? [r.source.caption, r.source.text].filter(Boolean).join('\n\n') || r.text : r.text || '').trim()
   const article = r.source?.type === 'url' ? r.source : null
   const title = fileName(article?.title || text)
 
@@ -58,6 +58,8 @@ export default function Report({ r, kind, link, created }) {
   const rows = claims.map(({ claim, e }) => ({ claim, e, n: e.quote ? sources.cite(e.source, e.url) : null }))
   const checks = (r.fact_checks || []).filter(f => f.url && f.title).slice(0, 4)
     .map(f => ({ ...f, n: sources.cite(`${f.name}: ${f.title}`, f.url) }))
+  const photo = r.source?.photo
+  const photos = (photo?.matches || []).map(m => ({ ...m, n: sources.cite(`${m.name}: ${m.title}`, m.url) }))
   const outlets = (article?.cross_check?.reporting || []).slice(0, 5)
   // The outlets are listed in their own section, so the "Also reported by…" note would repeat them.
   const signals = (article?.signals || []).filter(s => !outlets.length || !/^Also reported by/.test(s.text))
@@ -90,7 +92,7 @@ export default function Report({ r, kind, link, created }) {
 
       <div className={`rp-verdict rp-v-${tone}`}>
         <div className="rp-verdict-main">
-          <div className="rp-label">Our answer</div>
+          <div className="rp-label">{photo && !photo.matches?.some(m => m.same_story) ? 'Our answer about the words' : 'Our answer'}</div>
           <div className="rp-answer">{plain.answer}</div>
           <p>{plain.summary}</p>
         </div>
@@ -103,6 +105,15 @@ export default function Report({ r, kind, link, created }) {
 
       <p className="rp-note">Checked automatically, so it can contain mistakes, and facts can change after the date above.
         For important decisions, read the sources yourself. Made with Verify AI ({window.location.host}).</p>
+
+      {photo && (
+        <section>
+          <h2>The photo</h2>
+          {photos.length > 0
+            ? <ul className="rp-list">{photos.map((m, i) => <li key={i}>{photoMatchText(m)}: {m.title}<Cite n={m.n} /></li>)}</ul>
+            : <p>{photo.searched ? "Not found in our library of fact-checked photos. That doesn't mean it is genuine." : "We couldn't look for the photo when this was checked."}</p>}
+        </section>
+      )}
 
       {signals.length > 0 && (
         <section>

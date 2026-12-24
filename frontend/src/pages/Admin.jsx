@@ -146,8 +146,9 @@ function SystemTab() {
   const items = [
     ['Models loaded', s.models_loaded], ['Trained Wikipedia model', s.trained_wikipedia_model],
     ['Image reading (Tesseract)', s.image_reading], ['Live web search', s.web_search],
-    ['Email for password resets', s.email],
+    ['Photo library', s.photo_library.photos > 0], ['Email for password resets', s.email],
   ]
+  const photosOld = !s.photo_library.updated || Date.now() / 1000 - s.photo_library.updated > 2 * 86400
   const backupOld = !s.last_backup || Date.now() / 1000 - s.last_backup > 2 * 86400
   return (
     <div className="mt-6 grid gap-6 md:grid-cols-2">
@@ -164,6 +165,10 @@ function SystemTab() {
           <li>Up for <b>{Math.floor(s.uptime_seconds / 3600)} h {Math.floor(s.uptime_seconds % 3600 / 60)} min</b></li>
           <li>Wikipedia copy: <b>{s.wikipedia_local ? `${(s.wikipedia_local.pages / 1e6).toFixed(2)}M pages (${s.wikipedia_local.snapshot})` : 'not found'}</b></li>
           <li>Free disk space: <b>{s.disk_free_gb} GB</b> · Database: <b>{s.database_mb ?? '–'} MB</b></li>
+          <li>Fact-checked photos: <b>{s.photo_library.photos.toLocaleString()}</b> from <b>{s.photo_library.articles.toLocaleString()}</b> articles, updated{' '}
+            <b className={photosOld ? 'text-amber-700' : ''}>{ago(s.photo_library.updated)}</b>
+            {Object.keys(s.photo_library.sites).length > 0 && <details className="mt-1 text-xs text-mut"><summary className="cursor-pointer">Last update by site</summary>
+              <ul className="mt-1 space-y-0.5 pl-3">{Object.entries(s.photo_library.sites).map(([name, note]) => <li key={name}>{name}: {note}</li>)}</ul></details>}</li>
           <li className={backupOld ? 'font-semibold text-amber-700' : ''}>Last backup: <b>{ago(s.last_backup)}</b></li>
           <li className="break-all">Standard model: <b>{s.models.standard}</b></li>
           <li>Wikipedia model: <b>{s.models.wikipedia || 'standard model'}</b></li>

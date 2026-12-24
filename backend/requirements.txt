@@ -8,3 +8,5 @@ httpx
 sentencepiece
 pytest
 trafilatura
+opencv-python-headless
+pillow

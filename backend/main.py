@@ -14,6 +14,7 @@ import article as articles
 import detector
 import mailer
 import ocr
+import photos
 from auth import check_pw, hash_pw, throttle
 from db import Base, SessionLocal, add_missing_columns, engine, get_db
 from collections import OrderedDict
@@ -83,6 +84,7 @@ def health():
         "uptime_seconds": round(time.time() - STARTED),
         "models_loaded": detector._nli_clf is not None,
         "image_reading": ocr.available(),
+        "photo_library": photos.status()["photos"],
         "wikipedia_local": {"snapshot": local.snapshot, "pages": local.pages} if local else None,
         "web_search": detector.WEB_SEARCH,
     }
@@ -98,6 +100,7 @@ def warm_models():
     # Load the NLI and style models in the background so the first check is not slow.
     if os.getenv("FACTCHECK_WARMUP", "1") != "0":
         threading.Thread(target=detector.warm_up, daemon=True).start()
+        photos.start_updates()     # new fact-check photos, once a day
 
 
 class SignupIn(BaseModel):
@@ -112,11 +115,20 @@ class LoginIn(BaseModel):
 MIN_TEXT = 30
 
 
+class PhotoInfoIn(BaseModel):
+    """What the photo's own hidden data says, read in the browser. Never its location."""
+    taken: str | None = Field(default=None, max_length=10, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    software: str | None = Field(default=None, max_length=60)
+
+
 class VerifyIn(BaseModel):
-    # Text to check, a link to a news article, or an image (data URL) whose text is checked.
+    # Text to check, a link to a news article, or an image (data URL): its text, the caption
+    # that came with it, and whether the photo was in a fact-check.
     text: str | None = Field(default=None, max_length=8000)
     url: str | None = Field(default=None, max_length=2000)
     image: str | None = Field(default=None, max_length=7_200_000)   # a 5 MB image, base64-encoded
+    caption: str | None = Field(default=None, max_length=2000)
+    photo_info: PhotoInfoIn | None = None
 
 class NameIn(BaseModel):
     name: str = Field(min_length=1, max_length=60)
@@ -546,11 +558,11 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
         if not url and not image and len(text) < MIN_TEXT:
             raise HTTPException(422, f"Please enter at least {MIN_TEXT} characters, or a news link.")
         if u is None:
-            return verify_as_guest(url, text, request, response, db, image)
+            return verify_as_guest(url, text, request, response, db, image, body.caption, body.photo_info)
         throttle(f"verify:{u.id}", 6, 60)
         # Sync endpoint: runs in a worker thread.
         started = time.perf_counter()
-        kind, content, result, extra = _analyze(url, text, image)
+        kind, content, result, extra = _analyze(url, text, image, body.caption, body.photo_info)
         return check_out(_save_check(db, u, kind, content, result, extra, started))
     except HTTPException:
         raise
@@ -611,32 +623,120 @@ def _log_event(db: Session, **fields):
         db.rollback()
 
 
-def _analyze(url: str, text: str, image: str = ""):
+def _analyze(url: str, text: str, image: str = "", caption: str | None = None, info: PhotoInfoIn | None = None):
     """(kind, text checked, result, extra): extra is the article's final link or the image type."""
     if url:
         page, result = analyze_link(url)
         return "url", page.text, result, page.final_url
     if image:
-        found, mime = _image_text(image)
-        result = analyze_text(found)
-        result["source"] = {"type": "image", "text": found,
-                            "note": "We checked the text in this image. We can't yet tell whether "
-                                    "the picture itself is real or edited."}
-        return "image", found, result, mime
+        return analyze_image(image, caption or "", info)
     return "text", text, analyze_text(text), None
 
 
-def _image_text(image: str):
+IMAGE_NOTE = ("We checked the words, and whether the photo is in our library of fact-checked photos. "
+              "We can't yet tell whether the picture itself is real, edited or AI-made.")
+NO_WORDS = ("We couldn't find enough readable text in this image. Add what the post says in the box "
+            "below the image, and we'll check that.")
+
+
+def analyze_image(image: str, caption: str, info: PhotoInfoIn | None = None):
+    """Check a post: the caption typed by the user, the words in the image, and the photo itself."""
     try:
-        return ocr.image_text(image)
+        data, mime = ocr.decode(image)
     except ocr.ImageError as error:
+        raise HTTPException(422, str(error)) from error
+    caption = re.sub(r"[ \t]+", " ", caption).strip()
+    with ThreadPoolExecutor(max_workers=2) as pool:      # reading and photo search at the same time
+        reading, looking = pool.submit(_image_text, data, bool(caption)), pool.submit(_photo_search, data)
+        found, matches = reading.result(), looking.result()
+    words = ocr.join_caption(caption, found)
+    if len(words) >= MIN_TEXT:
+        result = analyze_text(words)
+    elif matches:
+        result = _photo_only_result()    # nothing to check but the photo is known: still worth showing
+    else:
+        raise HTTPException(422, NO_WORDS if not caption else
+                            f"Please write at least {MIN_TEXT} characters about what the post says.")
+    result["source"] = {"type": "image", "text": found, "caption": caption, "note": IMAGE_NOTE,
+                        "info": info.model_dump(exclude_none=True) if info else {}}
+    _apply_photo(result, words, matches)
+    return "image", words or f"Photo from: {matches[0]['title']}", result, mime
+
+
+def _image_text(data: bytes, optional: bool) -> str:
+    """The words in the image. With a caption to check, failing to read the image isn't an error."""
+    try:
+        return ocr.clean(ocr.read_text(data))
+    except ocr.ImageError as error:
+        if optional:
+            return ""
         raise HTTPException(422, str(error)) from error
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         logging.warning("Image reading failed: %s", error)
+        if optional:
+            return ""
         raise HTTPException(503, "We couldn't read images right now. Please paste the text instead.") from error
 
 
-def verify_as_guest(url: str, text: str, request: Request, response: Response, db: Session, image: str = ""):
+def _photo_search(data: bytes):
+    """Fact-checks showing this photo, or None when we couldn't look. Never fails the check."""
+    try:
+        return photos.search(data)
+    except Exception:
+        logging.exception("The photo search failed")
+        return None
+
+
+def _photo_only_result():
+    return {"verdict": "Uncertain", "probability": 0.0, "claims": [], "overall_verdict": "Not enough evidence",
+            "verdict_summary": "No factual claims found", "fact_checks": [],
+            "plain": {"tone": "unclear", "answer": "Can't tell", "breakdown": "",
+                      "summary": "There were no words to check, but this photo is in a fact-check. "
+                                 "Add what the post says to get an answer."}}
+
+
+def _apply_photo(result, words, matches):
+    """Add the fact-checks that show this photo. Only one about the same story may change the
+    answer: the same photo can be used in many posts, and some of them are true."""
+    found = []
+    for match in matches or []:
+        same_story, verdict = detector.same_photo_story(words, match["title"])
+        found.append({key: match[key] for key in ("name", "url", "published", "sure", "mirrored")} | {
+            "title": detector._without_site_suffix(match["title"]), "verdict": verdict, "same_story": same_story})
+    library = photos.status()
+    result["source"]["photo"] = {"searched": matches is not None, "matches": found,
+                                 "library": {"photos": library["photos"], "articles": library["articles"]}}
+    about_this = [m for m in found if m["same_story"] and m["sure"]]
+    known = {item.get("url") for item in result.get("fact_checks") or []}
+    new = [{key: m[key] for key in ("name", "title", "url", "published", "verdict")}
+           for m in about_this if m["url"] not in known]
+    if new:
+        result["fact_checks"] = [*new, *(result.get("fact_checks") or [])]
+    false = [m for m in about_this if m["verdict"] == "false"]
+    labels = [claim.get("label") for claim in result.get("claims", [])]
+    if false and result.get("plain"):
+        # The event may well be real and only the photo wrong: then the post is partly false.
+        found_by = f"{_fact_check_names(false[:1])}: \u201c{false[0]['title']}\u201d"
+        if labels and all(label == "SUPPORTS" for label in labels):
+            result["overall_verdict"] = "Mixed"
+            result["plain"].update(tone="mixed", answer="Partly FALSE",
+                                   summary="The words match trusted sources, but fact-checkers have debunked "
+                                           f"this photo with this story. {found_by}")
+        else:
+            result["overall_verdict"] = "Mostly refuted"
+            result["plain"].update(tone="fake", answer="Likely FAKE",
+                                   summary=f"Fact-checkers have already debunked this photo with this story. {found_by}")
+    elif new:
+        _apply_fact_checks(result, new, 0)
+    elsewhere = [m for m in found if m["sure"] and not m["same_story"]]
+    plain = result.get("plain") or {}
+    if elsewhere and result.get("claims") and plain.get("tone") == "real":
+        plain["summary"] += (f" But be careful with the photo: it also appears in a fact-check by "
+                             f"{_fact_check_names(elsewhere[:1])}.")
+
+
+def verify_as_guest(url: str, text: str, request: Request, response: Response, db: Session, image: str = "",
+                    caption: str | None = None, info: PhotoInfoIn | None = None):
     """Free checks without an account: not saved to any history, limited per browser and IP."""
     status, keys = guest_status(request, response, db)
     if status["remaining"] <= 0:
@@ -644,7 +744,7 @@ def verify_as_guest(url: str, text: str, request: Request, response: Response, d
     ip = request.client.host if request.client else "unknown"
     throttle(f"verify:guest:{ip}", 6, 60)
     started = time.perf_counter()
-    kind, content, result, _ = _analyze(url, text, image)
+    kind, content, result, _ = _analyze(url, text, image, caption, info)
     _record_timing(db, result, kind, started, guest=True)
     # Only successful checks count, so a broken link doesn't use up a free check.
     _count_guest_check(db, keys)
@@ -750,9 +850,11 @@ def share(body: ShareIn, request: Request, u: User | None = Depends(optional_use
     else:
         row = db.scalar(select(SharedResult).where(SharedResult.result_key == body.result_key))
     if row is None:
+        payload = {k: v for k, v in out.items() if k not in _PRIVATE_FIELDS}
+        if (payload.get("source") or {}).get("info"):   # when a photo was taken stays with its owner
+            payload["source"] = {k: v for k, v in payload["source"].items() if k != "info"}
         row = SharedResult(token=secrets.token_urlsafe(12), check_id=c.id if c else None,
-                           result_key=None if c else body.result_key,
-                           payload={k: v for k, v in out.items() if k not in _PRIVATE_FIELDS})
+                           result_key=None if c else body.result_key, payload=payload)
         db.add(row); db.commit()
     return {"token": row.token, "path": f"/r/{row.token}"}
 
@@ -820,10 +922,7 @@ def recheck(cid: int, u: User = Depends(current_user), db: Session = Depends(get
         if first.kind == "url":
             kind, content, result, extra = _analyze(first.url, "", "")
         elif first.kind == "image":
-            result = analyze_text(first.content)
-            result["source"] = {"type": "image", "text": first.content,
-                                "note": "We re-checked the text read from your image (the image itself is not kept)."}
-            kind, content, extra = "image", first.content, first.mime
+            kind, content, result, extra = _recheck_image(c, first)
         else:
             kind, content, result, extra = _analyze("", first.content, "")
     except HTTPException:
@@ -833,6 +932,23 @@ def recheck(cid: int, u: User = Depends(current_user), db: Session = Depends(get
         _log_event(db, kind=first.kind, guest=False, user_id=u.id, ok=False)
         raise HTTPException(503, "Verification is temporarily unavailable. Please try again later.") from error
     return check_out(_save_check(db, u, kind, content, result, extra, started))
+
+
+def _recheck_image(c: Check, first: CheckInput):
+    """The image isn't kept, so its words are checked again and the photo matches are carried over."""
+    old = (c.result or {}).get("source") or {}
+    photo = old.get("photo") or {}
+    if not (c.result or {}).get("claims") and photo.get("matches"):
+        raise HTTPException(422, "This image had no words to check, and we don't keep images. "
+                                 "Upload it again to look for the photo.")
+    result = analyze_text(first.content)
+    result["source"] = {"type": "image", "text": old.get("text", first.content), "caption": old.get("caption", ""),
+                        "info": old.get("info") or {},
+                        "note": "We re-checked the words from your image. The image itself is not kept, "
+                                "so the photo was not searched again."}
+    if photo:
+        _apply_photo(result, first.content, photo.get("matches") if photo.get("searched") else None)
+    return "image", first.content, result, first.mime
 
 
 @app.delete("/api/history/{cid}")
@@ -941,6 +1057,7 @@ def _system_status():
         "models_loaded": detector._nli_clf is not None,
         "trained_wikipedia_model": bool(detector.WIKI_NLI_MODEL),
         "image_reading": ocr.available(),
+        "photo_library": photos.status(),
         "web_search": bool(detector.WEB_SEARCH),
         "email": mailer.configured(),
         "wikipedia_local": {"snapshot": local.snapshot, "pages": local.pages} if local else None,

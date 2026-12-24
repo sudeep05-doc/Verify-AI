@@ -17,6 +17,16 @@ def _no_local_wikipedia(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _own_photo_library(monkeypatch, tmp_path):
+    # Tests never read or change the real photo library, and never fetch new articles.
+    import photos
+    monkeypatch.setattr(photos, "LIBRARY", tmp_path / "photo-library.sqlite")
+    monkeypatch.setattr(photos, "_index", None)
+    monkeypatch.setenv("PHOTO_LIBRARY_UPDATE", "0")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_wikidata_disk_cache(monkeypatch):
     # Tests never read or write the real Wikidata cache on disk.
     import websearch

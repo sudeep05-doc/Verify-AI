@@ -41,6 +41,11 @@ cat > "$PLIST" <<PLIST
 </plist>
 PLIST
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+# The old service needs a few seconds to stop; starting the new one before that fails.
+for _ in $(seq 1 60); do
+    launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break
+    sleep 1
+done
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo "Verify AI service installed. It runs on http://127.0.0.1:8080 and starts at every login."
 echo "Log: $LOGS/server.log   Status: curl -s http://127.0.0.1:8080/api/health"
