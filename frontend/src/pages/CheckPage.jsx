@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { api, when } from '../api'
+import Report from '../Report.jsx'
 import Result from '../Result.jsx'
 import { AnswerChip, Icon } from '../ui.jsx'
 
@@ -50,7 +51,6 @@ export default function CheckPage() {
         </div>
       </div>
 
-      <div className="print-only mb-4 text-sm text-slate-500">Verify AI · evidence-based claim verification · {window.location.origin}</div>
       <div className="mt-4 flex flex-wrap items-center gap-2 text-sm text-mut">
         <span className="inline-flex items-center gap-1.5 rounded-full bg-white/80 px-2.5 py-1 font-semibold text-slate-600 ring-1 ring-line"><Icon name={icon} className="h-3.5 w-3.5" /> {kind}</span>
         <span>Checked {when(c.created)}</span>
@@ -64,6 +64,7 @@ export default function CheckPage() {
         Checked again: the answer is still <b>{c.answer}</b>.</p>}
       {err && <p role="alert" className="no-print mt-3 rounded-xl bg-rose-50 px-3 py-2 text-sm text-rose-700 ring-1 ring-rose-200">{err}</p>}
       <div className="mt-6"><Result r={c} /></div>
+      <Report r={c} kind={c.input_type} link={c.link} created={c.created} />
     </div>
   )
 }
