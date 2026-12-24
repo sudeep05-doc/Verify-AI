@@ -619,6 +619,56 @@ def _resolve_leading_pronoun(sentence, topic):
     return f"{replacement}{match.group('rest')}"
 
 
+# Clauses that open with their verb ("was designed by ...") have lost the sentence's subject.
+_VERB_FIRST = re.compile(rf"{_CLAUSE_PREDICATE.pattern}\b", re.I)
+# In "Rajnath Singh, born in Varanasi, is ..." the clause needs "was" as well as the name.
+_BARE_PARTICIPLE = re.compile(
+    r"^(?:born|located|completed|designed|built|founded|created|constructed|invented|produced|opened)\b"
+    r"(?P<passive>\s+(?:by|in|on|at|near|between)\b)?", re.I)
+_REPORTING_VERB = re.compile(r"^(?:announced|reported|states?|shows?|found|named)$", re.I)
+_OPENING_PHRASE = re.compile(r"^(?:in|on|at|by|after|before|during|since|from|until)\b[^,]*,\s*", re.I)
+_NOT_A_SUBJECT = re.compile(
+    r"^(?:in|on|at|by|after|before|during|since|from|until|if|when|while|although|because|as|there|where)\b", re.I)
+MAX_SUBJECT_WORDS = 10
+_LEADING_NAME = re.compile(
+    r"^(?:the\s+|a\s+|an\s+)?[A-Z0-9][\w.'’&-]*(?:\s+(?:(?:of|the|and|de|van|du|la|for|in)\s+){0,2}[A-Z0-9][\w.'’&-]*)*\s*",
+    re.U)
+_VERB_LIKE = re.compile(
+    r"^(?:[a-z]{3,}(?:s|ed)|came|made|went|took|gave|ran|said|told|got|began|grew|led|wrote|beat|held|kept|"
+    r"left|met|put|sang|spoke|taught|thought|fought|sold|drew|flew|rose|fell|show)$")
+
+
+def _grammatical_subject(clause):
+    """The words before the main verb of a sentence's first clause: "The tower in Paris" for
+    "The tower in Paris was built in 1889". Empty when it can't be told."""
+    text = _OPENING_PHRASE.sub("", clause.strip(" ,;"))
+    if not text or _NOT_A_SUBJECT.match(text):
+        return ""
+    verb = next((m for m in _FACTUAL_VERB.finditer(text)
+                 if m.start() and m.group().islower() and not _REPORTING_VERB.match(m.group())), None)
+    subject = (text[:verb.start()] if verb else text).strip(" ,;.")
+    words = subject.split()
+    # A comma is fine in a list ("Bank of Baroda, HDFC and ICICI"), not in "Modi, the leader".
+    if not words or ("," in subject and " and " not in subject):
+        return ""
+    # A verb we don't list may still be in there: "Issa Rae features various content created ...",
+    # "The Endless River came out". Straight after a name, it ends the subject.
+    name = _LEADING_NAME.match(subject)
+    after = subject[name.end():].split() if name else []
+    if after and _VERB_LIKE.match(after[0]) and not _REPORTING_VERB.match(after[0]):
+        # "US officials were", "Indian forces in Delhi have": a plural noun, not a verb.
+        noun = after[0].endswith("s") and verb and (
+            len(after) == 1 or verb.group() in ("are", "were", "have"))
+        if not noun:
+            subject = name.group().strip()
+            return "" if subject.split()[-1].casefold() in _TITLE_JOINERS else subject
+    elif any(re.fullmatch(r"[a-z]{3,}ed", word) and not _REPORTING_VERB.match(word) for word in words):
+        return ""
+    if len(words) > MAX_SUBJECT_WORDS or (not verb and (after or not name)):
+        return ""       # with no verb at all, only a plain name can be the subject
+    return subject[0].upper() + subject[1:]
+
+
 def _split_atomic_claims(sentence):
     subject = _build_entity_only_query(sentence)
     alias = _SUBJECT_ALIAS.match(sentence)
@@ -644,18 +694,31 @@ def _split_atomic_claims(sentence):
                 detail = f"{subject} {detail}"
         atomic.append(_complete_claim_clause(detail, sentence))
 
-    for clause in _CLAUSE_SPLIT.split(main_sentence):
-        clause = re.sub(r"^(?:and|or)\s+", "", clause.strip(), flags=re.I)
-        if not clause:
-            continue
-        if subject and not _entity_mentions(clause):
+    clauses = [re.sub(r"^(?:and|or)\s+", "", part.strip(), flags=re.I)
+               for part in _CLAUSE_SPLIT.split(main_sentence)]
+    clauses = [clause for clause in clauses if clause.strip(" ,;.")]
+    sentence_subject = _grammatical_subject(clauses[0]) if len(clauses) > 1 else ""
+    # "Rajnath Singh, born in Varanasi, is ...": the first part is only the name, not a claim.
+    only_a_name = bool(sentence_subject) and clauses[0].strip(" ,;.").casefold() == sentence_subject.casefold()
+    if only_a_name:
+        clauses = clauses[1:]
+    elif not sentence_subject and clauses and subject and re.match(
+            rf"(?:the\s+|an?\s+)?{re.escape(subject)}\b", clauses[0], re.I):
+        sentence_subject = subject      # the sentence opens with this name; any other is a guess
+
+    for index, clause in enumerate(clauses):
+        if sentence_subject and (index or only_a_name) and _VERB_FIRST.match(clause):
+            participle = _BARE_PARTICIPLE.match(clause)
+            linking = "was " if participle and (only_a_name or participle.group("passive")) else ""
+            clause = f"{sentence_subject} {linking}{clause}"
+        elif subject and not _entity_mentions(clause):
             if _CLAUSE_PREDICATE.match(clause):
                 clause = f"{subject} {clause}"
             elif (_NUMBER_OR_DATE.search(clause) and not _FACTUAL_VERB.search(clause)
                   and articles.strip_dateline(clause)):   # never "West Bengal is December 16, 2026."
                 clause = f"{subject} is {clause}"
         atomic.append(_complete_claim_clause(clause, sentence))
-    return [claim.replace("\x00", ",") for claim in atomic]
+    return [re.sub(r"\s+", " ", claim.replace("\x00", ",")) for claim in atomic]
 
 
 @lru_cache(maxsize=256)
@@ -727,6 +790,8 @@ def normalize_claim(claim):
         local = wikilocal.get()
         if (last and title.casefold().split()[-1:] == [last] and title.casefold() != core.casefold()
                 and len(title.split()) <= len(core.split()) + 2
+                # "Nobel Prizes" must not become "1992 Nobel Prizes": a year is a new fact.
+                and set(re.findall(r"\d+", title)) <= set(re.findall(r"\d+", core))
                 and title.casefold() not in normalized.casefold()   # no "The The Bassoon King"
                 # "New York" is a name of its own, not short for "New Kingston, New York".
                 and ", " not in title and not (local and len(core.split()) > 1 and local.has_title(core))):
@@ -2100,6 +2165,11 @@ def _key_names(text):
     return names
 
 
+# Words that go with place names; sharing them doesn't put a page on the same story.
+_PLACE_WORDS = {"county", "city", "town", "village", "district", "state", "province", "region", "country",
+                "north", "south", "east", "west", "northern", "southern", "eastern", "western", "one", "two"}
+
+
 def _about_story(claim, item):
     """News mode: is this background source (an encyclopedia article, a Wikidata fact) about
     the claim's own story, or only about a word in it ("Dairy" for a trade-deal story)?"""
@@ -2108,7 +2178,14 @@ def _about_story(claim, item):
     words = set(re.findall(r"[a-z0-9]+", text.casefold()))
     shared_names = {name for name in names if all(part in words for part in re.findall(r"[a-z0-9]+", name))}
     ours = _content_words(claim)
-    overlap = len(ours & _content_words(text)) / len(ours) if ours else 0.0
+    theirs = _content_words(text)
+    overlap = len(ours & theirs) / len(ours) if ours else 0.0
+    # Being about the same place isn't enough: "In one North Carolina county, a dog is helping
+    # out" shares only the place with an article on a cinema in a North Carolina county.
+    name_words = {part for name in names for part in re.findall(r"[a-z0-9]+", name)}
+    subject_words = ours - name_words - _PLACE_WORDS
+    if subject_words and not _stems(" ".join(subject_words)) & _stems(text):
+        return False
     return bool(names) and len(shared_names) >= min(2, len(names)) and overlap >= NEWS_TOPIC_OVERLAP
 
 
