@@ -15,7 +15,7 @@ import threading
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MIN_TEXT = 30
 OCR_TIMEOUT = 40
-OCR_LANGUAGES = os.getenv("OCR_LANGUAGES") or "eng"
+OCR_LANGUAGE = "eng"      # Verify AI checks English only (see language.py)
 _slots = threading.BoundedSemaphore(2)   # OCR is CPU-heavy: at most two images at a time
 
 _SIGNATURES = (
@@ -75,7 +75,7 @@ def read_text(data):
         raise RuntimeError("Tesseract is not installed")
     with _slots:
         done = subprocess.run(
-            [program, "stdin", "stdout", "-l", OCR_LANGUAGES, "--psm", "3"],
+            [program, "stdin", "stdout", "-l", OCR_LANGUAGE, "--psm", "3"],
             input=data, capture_output=True, timeout=OCR_TIMEOUT, check=False,
         )
     if done.returncode != 0:

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 import article as articles
 import detector
 import mailer
+import language
 import ocr
 import photos
 from auth import check_pw, hash_pw, throttle
@@ -259,6 +260,9 @@ def analyze_link(url: str):
         page = articles.fetch_article(url)
     except articles.ArticleError as error:
         raise HTTPException(422, str(error)) from error
+    if language.uses_other_alphabet(f"{page.title} {page.text}"):
+        raise HTTPException(422, f"{language.ENGLISH_ONLY} This article is in another language. "
+                                 "Please paste a link to an English report of the same news.")
     headline_text = articles.headline_for_checks(page.title)   # without "LIVE updates"
     title = headline_text
     if title and title[-1] not in ".!?":
@@ -557,6 +561,12 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
         image = body.image or ""
         if not url and not image and len(text) < MIN_TEXT:
             raise HTTPException(422, f"Please enter at least {MIN_TEXT} characters, or a news link.")
+        # Before the free-check count and the request limit: this uses up nothing.
+        if not url and not image and language.uses_other_alphabet(text):
+            raise HTTPException(422, f"{language.ENGLISH_ONLY} Please paste the English version of this news.")
+        if image and language.uses_other_alphabet(body.caption):
+            raise HTTPException(422, f"{language.ENGLISH_ONLY} Please write the caption in English, "
+                                     "or leave it empty to look for the photo only.")
         if u is None:
             return verify_as_guest(url, text, request, response, db, image, body.caption, body.photo_info)
         throttle(f"verify:{u.id}", 6, 60)
@@ -635,7 +645,7 @@ def _analyze(url: str, text: str, image: str = "", caption: str | None = None, i
 
 IMAGE_NOTE = ("We checked the words, and whether the photo is in our library of fact-checked photos. "
               "We can't yet tell whether the picture itself is real, edited or AI-made.")
-NO_WORDS = ("We couldn't find enough readable text in this image. Add what the post says in the box "
+NO_WORDS = ("We couldn't find enough readable English text in this image. Add what the post says in the box "
             "below the image, and we'll check that.")
 
 
@@ -664,9 +674,11 @@ def analyze_image(image: str, caption: str, info: PhotoInfoIn | None = None):
 
 
 def _image_text(data: bytes, optional: bool) -> str:
-    """The words in the image. With a caption to check, failing to read the image isn't an error."""
+    """The English words in the image. With a caption to check, failing to read the image isn't an error."""
     try:
-        return ocr.clean(ocr.read_text(data))
+        found = ocr.clean(ocr.read_text(data))
+        # Other languages come out as nonsense, which must not be checked as if someone wrote it.
+        return found if language.reads_as_english(found) else ""
     except ocr.ImageError as error:
         if optional:
             return ""
