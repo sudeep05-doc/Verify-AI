@@ -36,7 +36,7 @@ def test_clean_drops_app_buttons_and_joins_lines():
 def test_too_little_text_is_a_user_error(client, monkeypatch):
     monkeypatch.setattr(ocr, "read_text", lambda data: "Share\n1.2K likes\n")
     r = client.post("/api/verify", json={"image": _data_url(FIXTURE.read_bytes())})
-    assert r.status_code == 422 and "enough readable text" in r.json()["detail"]
+    assert r.status_code == 422 and "enough readable English text" in r.json()["detail"]
 
 
 @pytest.mark.skipif(not ocr.available(), reason="Tesseract is not installed")

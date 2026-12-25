@@ -93,7 +93,7 @@ export function Methodology() {
 
       <Section title="Limits to keep in mind">
         <ul>
-          <li>English works best. Other languages aren't supported yet.</li>
+          <li>Verify AI checks news and posts in English only.</li>
           <li>Very recent news may not be in Wikipedia yet; then we rely on news headlines, which carry less detail.</li>
           <li>Opinions, predictions and jokes can't be fact-checked.</li>
           <li>The answer is a helpful first check, not a final ruling. Always look at the linked evidence.</li>

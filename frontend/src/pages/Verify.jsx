@@ -201,10 +201,10 @@ export default function Verify() {
       <Pill><Icon name="sparkles" className="h-3.5 w-3.5" /> Claim verification</Pill>
       <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Verify <span className="text-gradient">{mode === 'url' ? 'a news link' : mode === 'image' ? 'an image' : 'text'}</span></h1>
       <p className="mt-1 text-mut">{mode === 'url'
-        ? 'Paste a link to a news article. We read it, check its claims and look at the headline, the website and the date.'
+        ? 'Paste a link to an English news article. We read it, check its claims and look at the headline, the website and the date.'
         : mode === 'image'
           ? 'Upload a photo or screenshot and add what the post says. We check the words, and whether fact-checkers have already seen the photo.'
-          : 'Paste a headline, social post or article. English works best.'}</p>
+          : 'Paste a headline, social post or article in English.'}</p>
 
       {!user && guest && <GuestBanner guest={guest} />}
 
@@ -249,7 +249,7 @@ export default function Verify() {
               {busy ? <><span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" /> Checking…</> : <><Icon name="shield" className="h-4 w-4" /> Check link</>}
             </button>
           </div>
-          <p className="mt-3 text-xs text-mut">Works with most news websites. Pages behind a login or paywall can't be read; paste the text instead.</p>
+          <p className="mt-3 text-xs text-mut">Works with most English news websites. Pages behind a login or paywall can't be read; paste the text instead.</p>
           {err && <p role="alert" className="mt-3 flex items-center gap-2 rounded-xl bg-rose-50 px-3 py-2.5 text-sm text-rose-700 ring-1 ring-rose-200">
             <Icon name="alert" className="h-4 w-4 shrink-0" />{err}</p>}
         </div>

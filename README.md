@@ -119,8 +119,9 @@ add what the post says. Three things happen (`analyze_image` in `backend/main.py
   OpenCV and Pillow come with `requirements.txt`. `/api/health` reports `image_reading` and `photo_library`.
 - PNG, JPEG, WebP or GIF, up to 5 MB (large photos are shrunk in the browser first).
 - Privacy: the image is handled in memory and never written to disk.
-- English by default. For more languages install the packs (e.g. `brew install tesseract-lang`)
-  and set `OCR_LANGUAGES=eng+hin+ben` in `backend/.env`.
+- English only (`backend/language.py`). Text, captions and articles written mostly in another alphabet get a
+  clear message and don't use up a free check. Pictures with other languages come out of Tesseract as nonsense,
+  which is recognised and left out. Other languages typed in English letters are not recognised.
 - Not yet: deciding whether the **picture itself** is real, edited or AI-generated. Not finding a photo
   in the library does not mean it is genuine, and the result says so.
 
