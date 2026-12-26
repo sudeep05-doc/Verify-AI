@@ -250,6 +250,22 @@ word their headlines differently still count (the quote is shown). Two or more c
 REAL"; satire sites answer "SATIRE: not real news"; fact-check sites answer with their own finding. Brave requests
 are spaced about a second apart (free-plan rate) and paused for 5 minutes after HTTP 429.
 
+An outlet counts as reporting the story when it is on the trusted list or on the wider `NEWSROOM_DOMAINS` list in
+`backend/websearch.py`, and its report is within 45 days of the article's date. A fact-check never counts as a report.
+
+**Fake websites.** Two checks don't need a list of bad sites:
+- *Copycat sites* (for example a copy of a newspaper at another address) keep the real site's menus. A page with at
+  least 10 links to a website of the same name at a different address gets "Likely FAKE: copycat website", unless
+  the other website links back (then both belong to one organisation, like hackaday.com and hackaday.io).
+- *Satire in small print.* If the page, or the site's own About or Disclaimer page, says its stories are satire or
+  fictional, the answer is "SATIRE: not real news". This opens one extra page on sites we don't know.
+
+**How good is it?** `backend/link_benchmark/` holds 208 labelled real and fake links and the script that scores them.
+On the 105 links kept for the final measurement (26 December 2026), 69.5% of answers were right, none were wrong and
+30.5% were "Can't tell" or "Disputed" (macro F1 0.803, 95% interval by website 0.709-0.884). For fakes that no
+fact-checker has covered yet it is weaker: 10 of 22 right, 11 "Can't tell", 1 wrongly called real. Details and limits
+are in [its README](backend/link_benchmark/README.md).
+
 ## Local Wikipedia copy (no rate limits)
 Wikipedia's online API limits how many requests one server can send. `python build_wikipedia_dump.py` builds a
 local, searchable copy of the complete English Wikipedia (about 6.8 million articles) from Wikimedia's official

@@ -1,5 +1,6 @@
 """Claim verification using free public evidence sources and a writing-style model."""
 import contextvars
+from datetime import datetime
 from collections import Counter
 from contextlib import contextmanager
 import json
@@ -2895,11 +2896,32 @@ def _same_story_topic(names, topic, headline):
     return len(shared_names) >= 2 and bool(words & set(topic))
 
 
-def cross_check(headline, own_domain, lead="", text=""):
+STORY_DAYS = 45   # other outlets' reports of the same event appear within this many days of the article
+
+
+def _same_time(published, other):
+    """Could two reports be about the same event? Unknown dates count as yes."""
+    try:
+        days = (datetime.fromisoformat(published) - datetime.fromisoformat(other)).days
+    except (TypeError, ValueError):
+        return True
+    return abs(days) <= STORY_DAYS
+
+
+def story_lead(headline, text):
+    """The article's first real sentence: not a place name, a menu line or a teaser."""
+    segments = [segment.strip() for segment in _segments(text or "")[:12] if segment.strip()]
+    full = [segment for segment in segments if len(_content_words(segment)) >= 5]
+    about = _stems(headline or "")
+    return next((segment for segment in full if _stems(segment) & about), (full or segments or [""])[0])
+
+
+def cross_check(headline, own_domain, lead="", text="", published=""):
     """Do other trusted news outlets report the same story as this article's headline?
 
     text: the article's text, for the story's names (places, people) that another outlet's
-    headline must share. Returns {"searched", "reporting": [...], "disputing": [...]} where each outlet is
+    headline must share. published: the article's date; news from another time is another story.
+    Returns {"searched", "reporting": [...], "disputing": [...]} where each outlet is
     {name, title, url, published}. The article's own site is never counted.
     """
     result = {"searched": False, "reporting": [], "disputing": []}
@@ -2922,7 +2944,7 @@ def cross_check(headline, own_domain, lead="", text=""):
 
     def search(query):
         try:
-            return websearch.news_headlines(query, limit=CROSS_CHECK_LIMIT, exclude=own_domain)
+            return websearch.news_headlines(query, limit=CROSS_CHECK_LIMIT, exclude=own_domain, reports=True)
         except (httpx.HTTPError, ValueError, KeyError) as error:
             logger.warning("Cross-check news search failed (%s)", type(error).__name__)
             return None
@@ -2938,7 +2960,8 @@ def cross_check(headline, own_domain, lead="", text=""):
                 seen.add(websearch.site_key(item["_domain"]))
                 items.append(item)
     # No place or name of ours: a different story with similar words ("seven bodies ... Oklahoma").
-    items = [item for item in items if shares_story_name(must_share, item["snippet"])]
+    items = [item for item in items if shares_story_name(must_share, item["snippet"])
+             and _same_time(published, item.get("_published"))]
     for item in items[:CROSS_CHECK_LIMIT]:
         their_title = _expand_abbreviations(item["snippet"])
         theirs = _stems(their_title)
@@ -3058,8 +3081,13 @@ def _claim_words(text):
     return {_stem(word) for word in _content_words(text)} - _FACT_CHECK_GENERIC
 
 
+# "Fact Check: Al Gore Did NOT Receive ..." / "Fact check: Trump did not say ...": the claim is denied.
+_FACT_CHECK_DENIES = re.compile(
+    r"\b(?:NOT|NO)\b|(?i:^\s*fact[\s-]?check\b.*\b(?:did|does|do|was|were|is|are|has|have|had|will)(?:n['\u2019]t| not)\b)|(?i:\bnot named\b)")
+
+
 def _fact_check_verdict(title):
-    if FACT_CHECK_FALSE.search(title):
+    if FACT_CHECK_FALSE.search(title) or _FACT_CHECK_DENIES.search(title):
         return "false"
     if FACT_CHECK_TRUE.search(title):
         return "true"
@@ -3070,7 +3098,41 @@ def _without_site_suffix(title):
     return re.sub(r"\s+[|\-\u2013\u2014]\s+[^|\-\u2013\u2014]{2,30}$", "", title).strip()
 
 
+_NEGATION = r"(?i)\b(?:not|no|never|denie[sd]|deny|denying|\w+n['\u2019]t)\b"
 _QUALIFIERS = r"\b(only|first|last|every|all|always|never|ever|entire|whole|completely)\b"
+
+
+def _checked_claim(title):
+    """The claim part of a fact-check headline: "Fact Check: X Did NOT Do Y -- Made-Up Story" -> X ... Y."""
+    return re.split(r"\s+(?:--|\u2014|\u2013)\s+", _without_site_suffix(title))[0]
+
+
+# "Page Six Did NOT Report ...", "FAKE Interview NOT Published by ...": how the claim was spread.
+_SPREAD_WORDS = {_stem(word) for word in (
+    "report", "reported", "publish", "published", "article", "story", "website", "site", "announce", "announced",
+    "says", "said", "page", "bbc", "quote", "statement")}
+
+
+def _fact_check_is_about(headline, text, title, names_from=""):
+    """Is this fact-check about the article's own story, told in its headline and opening text?
+
+    Headlines of fake stories are often vague ("McKinsey has a new favorite in France"), so the
+    fact-check may use words of the opening; its headline words must still meet the article's
+    headline in at least two of them."""
+    claim = _checked_claim(title)
+    if re.search(_NEGATION, headline or ""):
+        return False   # our article denies something itself
+    theirs = _claim_words(claim) - _SPREAD_WORDS
+    ours = _claim_words(f"{headline} {text[:INTRO_CHARS]}")
+    if len(theirs) < 3:
+        return False
+    qualifiers = lambda part: set(re.findall(_QUALIFIERS, part.casefold()))
+    if qualifiers(claim) - qualifiers(f"{headline} {text[:INTRO_CHARS]}"):
+        return False
+    shared = theirs & ours
+    names = {_stem(name) for name in _key_names(names_from or text[:INTRO_CHARS])}
+    return (len(shared) >= 3 and len(shared) / len(theirs) >= FACT_CHECK_MATCH
+            and len(theirs & _claim_words(headline)) >= 2 and bool(shared - names))
 
 
 def _fact_check_matches(story, title, names_from=""):
@@ -3131,11 +3193,12 @@ def same_photo_story(words, title):
     return same and not _ALREADY_DEBUNKING.search(words), verdict
 
 
-def fact_checker_lookup(headline, lead="", own_domain=""):
+def fact_checker_lookup(headline, lead="", own_domain="", text=""):
     """Fact-checkers (Alt News, BOOM, Factly, Snopes ...) that have checked this story's claim.
 
     Returns [{name, title, url, published, verdict}] with verdict "false", "true" or "unclear",
     read from the fact-check's headline. The story's own website never counts.
+    text: the article's text, when a link is checked.
     """
     story = f"{headline or ''} {lead or ''}".strip()
     if not WEB_SEARCH or len(_claim_words(story)) < 3:
@@ -3148,7 +3211,8 @@ def fact_checker_lookup(headline, lead="", own_domain=""):
         return []
     matches = []
     for item in found:
-        if _fact_check_matches(story, item["title"], lead or headline):
+        if (_fact_check_matches(story, item["title"], lead or headline)
+                or text and _fact_check_is_about(headline, text, item["title"], lead)):
             item = {key: value for key, value in item.items() if not key.startswith("_")}
             item["title"] = _without_site_suffix(item["title"])
             matches.append({**item, "verdict": _fact_check_verdict(item["title"])})

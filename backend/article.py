@@ -8,8 +8,10 @@ import ipaddress
 import json
 import re
 import socket
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
@@ -60,6 +62,7 @@ class Article:
     text: str = ""
     extractor: str = ""
     signals: list = field(default_factory=list)
+    about_url: str = ""     # the site's own "About" or "Disclaimer" page
 
     def to_dict(self):
         return {
@@ -72,6 +75,113 @@ class Article:
             "published": self.published,
             "signals": self.signals,
         }
+
+
+# ---------------------------------------------------------------- what a site says about itself
+
+# Satire and hoax sites usually admit it in small print, on the page or on their "About" page.
+# On an article page only a clear statement counts: real news also mentions "a satirical magazine".
+_SATIRE_ON_PAGE = re.compile(
+    r"\bthis (?:article|story|post|site|website|page) is (?:a |an |purely |pure |entirely )?(?:work of )?"
+    r"(?:satir\w*|parody|fiction\w*|a joke)\b|\bsatirical content notice\b|\breal fake news\b"
+    r"|\bis a (?:satir\w+|parody|spoof)(?: (?:and|or|&) \w+)? (?:site|website|news \w+)\b.{0,200}\bnone of this is real\b", re.I)
+# "the satirical newspaper" is somebody else: The A.V. Club's page says it began inside one.
+_SATIRE_ON_ABOUT = re.compile(
+    r"(?<!\bthe )\b(?:satir\w*|parod(?:y|ies)|spoof)\b[^.!?]{0,40}\b(?:site|website|publication|news|newspaper|outlet|network|"
+    r"organi[sz]ation|articles|stories|content)\b"
+    r"|\b(?:site|website|publication|newspaper|outlet|network|articles|stories|content)\b[^.!?]{0,40}"
+    r"\b(?:satire|satirical|parody|fictitious|fictional)\b"
+    r"|\b(?:for|as) entertainment purposes only\b|\breal fake news\b|\bthis is satire\b", re.I)
+_ABOUT_LINK = re.compile(r"<a\b[^>]*href=[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", re.I | re.S)
+_ABOUT_PATH = re.compile(r"disclaimer|about|who-we-are", re.I)
+# Menu entries ("Satire" as a section of a newspaper): links of one to five words.
+_MENUS = re.compile(r"<nav\b.*?</nav>|<a\b[^>]*>(?:\s|<[^>]+>)*(?:[^\s<]+(?:\s|<[^>]+>)*){1,5}</a>", re.I | re.S)
+
+
+def _visible_text(html):
+    html = re.sub(r"<(script|style|noscript)\b.*?</\1>", " ", html, flags=re.S | re.I)
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", html)))
+
+
+def _satire_signal(domain):
+    return {"kind": "satire", "tone": "bad",
+            "text": f"{domain} says on its own pages that it publishes satire or made-up stories, not real news."}
+
+
+def _about_link(html, url):
+    """The site's own About or Disclaimer page, when the article links to one."""
+    host, found = urlsplit(url).hostname or "", []
+    for match in _ABOUT_LINK.finditer(html):
+        try:
+            link = urljoin(url, unescape(match[1]).strip())
+            parts = urlsplit(link)
+        except ValueError:
+            continue
+        label = re.sub(r"<[^>]+>|\s+", " ", match[2]).strip()
+        if (_domain(parts.hostname or "") == _domain(host) and len(parts.path) < 45 and parts.path.count("-") < 4
+                and (_ABOUT_PATH.search(parts.path) or re.fullmatch(r"(?:about(?: us)?|disclaimer)", label, re.I))):
+            found.append(link)
+    # A disclaimer says it most plainly; otherwise the shortest address is the general About page.
+    return min(found, key=lambda link: (not re.search("disclaimer", link, re.I), len(link)), default="")
+
+
+@lru_cache(maxsize=512)
+def _about_text(about_url):
+    try:
+        return _visible_text(_MENUS.sub(" ", fetch_html(about_url)[1]))
+    except ArticleError:
+        return ""
+
+
+def admits_satire(page):
+    """Does the site's About page say its stories are made up? Returns a signal or None."""
+    about = page.about_url or f"https://{urlsplit(page.final_url).hostname}/about/"
+    return _satire_signal(page.domain) if _SATIRE_ON_ABOUT.search(_about_text(about)) else None
+
+
+# Real outlets that run two addresses with nearly the same name.
+_SISTER_SITES = {"the-sun.com", "thesun.co.uk", "themirror.com", "mirror.co.uk", "the-express.com", "express.co.uk",
+                 "irishmirror.ie", "dailystar.co.uk", "abcnews.com", "indiatimes.com"}
+COPIED_LINKS = 10   # menus copied from the real site leave dozens of links to it
+
+
+def copied_outlet(html, domain):
+    """The website this page imitates ("kyivindependent.com" for a page on kyivindependent.eu), or "".
+
+    Copycat sites take a news outlet's design with its menus, so the page is full of links to the
+    real address, which has the same name with another ending or a small change."""
+    import websearch   # imports this module
+    if websearch.is_newsroom(domain) or _matches(domain, _SISTER_SITES):
+        return ""
+    name = lambda site: re.sub(r"^the|-", "", websearch.site_key(site))
+    own, others = name(domain), Counter()
+    for link in re.findall(r"""(?:href|src)=["'](https?://[^"'\s]+)""", html):
+        try:
+            other = websearch.domain_of(unescape(link))
+        except ValueError:
+            continue
+        # events.spectator.co.uk belongs to spectator.co.uk
+        other = other[other.rfind(websearch.site_key(other) + "."):] if other else ""
+        if other and not _matches(other, {domain}) and not _matches(domain, {other}) and name(other) == own:
+            others[other] += 1
+    if sum(others.values()) < COPIED_LINKS or _matches(others.most_common(1)[0][0], _SISTER_SITES):
+        return ""
+    original = others.most_common(1)[0][0]
+    return "" if _links_back(original, domain) else original
+
+
+@lru_cache(maxsize=512)
+def _links_back(original, domain):
+    """Two addresses of one organisation link to each other (hackaday.io and hackaday.com); a real
+    newspaper never links to its copy. When its home page can't be read, only a known newsroom counts
+    as copied, so that nobody is accused on a guess."""
+    import websearch
+    try:
+        final_url, html = fetch_html(f"https://{original}/")
+    except ArticleError:
+        return not websearch.is_newsroom(original)
+    return (_matches(_domain(urlsplit(final_url).hostname or ""), {domain})
+            or re.search(rf"//(?:[\w-]+\.)*{re.escape(domain)}(?![\w.-])", html) is not None)
 
 
 # ---------------------------------------------------------------- link safety
@@ -485,6 +595,15 @@ def fetch_article(url, client=None, resolve=socket.getaddrinfo, today=None):
     text = fields["text"]
     if len(text) > MAX_TEXT_CHARS:
         text = text[:MAX_TEXT_CHARS].rsplit(" ", 1)[0]
+    signals = source_signals(domain, fields["date"], today)
+    kinds = {signal["kind"] for signal in signals}
+    if not kinds & {"satire", "fact_checker"} and _SATIRE_ON_PAGE.search(_visible_text(html)):
+        signals.insert(0, _satire_signal(domain))
+    original = copied_outlet(html, domain)
+    if original:
+        signals.insert(0, {"kind": "copycat", "tone": "bad", "original": original,
+                           "text": f"{domain} looks like a copy of {original}, but it is a different website. "
+                                   "Copycat sites are used to spread made-up stories under a trusted name."})
     return Article(
         url=clean_url,
         final_url=final_url,
@@ -494,5 +613,6 @@ def fetch_article(url, client=None, resolve=socket.getaddrinfo, today=None):
         published=fields["date"],
         text=text,
         extractor=fields["extractor"],
-        signals=source_signals(domain, fields["date"], today),
+        signals=signals,
+        about_url=_about_link(html, final_url),
     )

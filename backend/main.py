@@ -267,9 +267,15 @@ def analyze_link(url: str):
     title = headline_text
     if title and title[-1] not in ".!?":
         title += "."
-    is_satire = any(signal["kind"] == "satire" for signal in page.signals)
-    is_fact_check_page = any(signal["kind"] == "fact_checker" for signal in page.signals)
-    lead = detector._segments(page.text)[0] if page.text else ""
+    kinds = {signal["kind"] for signal in page.signals}
+    if not kinds & {"satire", "fact_checker", "copycat"} and not detector.websearch.is_newsroom(page.domain):
+        admitted = articles.admits_satire(page)   # small print on the site's own About page
+        if admitted:
+            page.signals.insert(0, admitted)
+            kinds.add("satire")
+    is_satire = "satire" in kinds
+    is_fact_check_page = "fact_checker" in kinds
+    lead = detector.story_lead(page.title, page.text)
     # The four checks don't depend on each other, so they run at the same time: the
     # slowest one sets the waiting time instead of all four added up.
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -280,9 +286,11 @@ def analyze_link(url: str):
         statements = start(detector.analyze, f"{title}\n\n{page.text}" if title else page.text,
                            exclude_site=page.domain)
         headline_job = start(detector.headline_check, headline_text, page.text)
-        cross_job = None if is_satire else start(detector.cross_check, headline_text, page.domain, lead, page.text)
+        cross_job = None if is_satire else start(
+            detector.cross_check, headline_text, page.domain, lead, page.text, page.published)
         checks_job = (None if is_satire or is_fact_check_page
-                      else start(detector.fact_checker_lookup, headline_text, lead, page.domain))
+                      else start(detector.fact_checker_lookup, headline_text, lead, page.domain,
+                                 f"{page.site}\n{page.text}"))
         result, headline = statements.result(), headline_job.result()
         cross = cross_job.result() if cross_job else {"searched": False, "reporting": [], "disputing": []}
         fact_checks = checks_job.result() if checks_job else []
@@ -308,6 +316,8 @@ def _add_headline_support(result, cross, page, headline=None, lead=""):
     headline names a place or person of the story, as the cross-check requires."""
     headline = page.title if headline is None else headline
     title = (headline or "").strip().rstrip(".").casefold()
+    if not detector._same_time(getattr(page, "published", ""), time.strftime("%Y-%m-%d")):
+        return   # an old article: today's headlines are about something newer
     names = detector.story_names(headline, lead, getattr(page, "text", "") or "")
     if not title:
         return
@@ -321,6 +331,7 @@ def _add_headline_support(result, cross, page, headline=None, lead=""):
     for item in (item for claim in headline_claims for item in claim.get("evidence", [])):
         name = item["source"].partition(": ")[2]
         if (item["source"].startswith("News:") and item.get("stance") == "SUPPORTS"
+                and not re.search(r"\bfact[\s-]?check", f"{name} {item['snippet']}", re.I)
                 and name and name.casefold() not in known and detector.shares_story_name(names, item["snippet"])):
             cross["reporting"].append({"name": name, "title": item["snippet"], "url": item["url"], "published": ""})
             known.add(name.casefold())
@@ -427,10 +438,17 @@ def _link_answer(result, page, headline, cross):
     if plain is None or "overall_verdict" not in result:
         return
     site = page.site or page.domain
+    copycat = next((signal for signal in page.signals if signal["kind"] == "copycat"), None)
+    if copycat:
+        result["overall_verdict"] = "Mostly refuted"
+        plain.update(tone="fake", answer="Likely FAKE: copycat website",
+                     summary=f"{page.domain} copies the look of {copycat['original']} but is not that website. "
+                             f"Look for the story on {copycat['original']} itself, and don't share this link.")
+        return
     if "satire" in kinds:
         result["overall_verdict"] = "Mostly refuted"
         plain.update(tone="fake", answer="SATIRE: not real news",
-                     summary=f"{site} is a comedy website. Its stories are made up as jokes, so don't share them as news.")
+                     summary=f"{site} is a satire website. Its stories are made up, so don't share them as news.")
         return
     if "fact_checker" in kinds:
         title = page.title or ""
@@ -455,7 +473,8 @@ def _link_answer(result, page, headline, cross):
     )
     if (
         (len(reporting) >= 2 or one_is_enough)
-        and headline.get("result") != "contradicts"
+        # Three or more outlets outweigh our reading of whether the headline fits its own text.
+        and (headline.get("result") != "contradicts" or len(reporting) >= 3)
         and len(reporting) > len(cross.get("disputing", []))
         and (result["overall_verdict"] == "Not enough evidence" or refuted <= 1)
     ):
