@@ -56,6 +56,62 @@ TRUSTED_DOMAINS = article.FACT_CHECK_DOMAINS | {
     "who.int", "un.org", "worldbank.org", "imf.org", "nasa.gov", "esa.int", "nih.gov", "cdc.gov",
     "noaa.gov", "isro.gov.in", "wikipedia.org",
 }
+# Established newsrooms whose reports count when we look for other outlets covering the same story
+# (cross-check only). Wider than TRUSTED_DOMAINS: national news agencies, public broadcasters and
+# well-known newspapers around the world, in English where they have an English edition.
+NEWSROOM_DOMAINS = {
+    # News agencies and public broadcasters
+    "aap.com.au", "aa.com.tr", "ansa.it", "efe.com", "yna.co.kr", "kyodonews.net", "ptinews.com", "aninews.in",
+    "ianslive.in", "uniindia.com", "upi.com", "interfax.com.ua", "ukrinform.net", "bernama.com", "antaranews.com",
+    "swissinfo.ch", "yle.fi", "nhk.or.jp", "err.ee", "lrt.lt", "rte.ie", "rnz.co.nz", "sbs.com.au", "euronews.com",
+    "rferl.org", "voanews.com",
+    # United Kingdom and Ireland
+    "news.sky.com", "itv.com", "channel4.com", "thetimes.com", "thetimes.co.uk", "standard.co.uk", "inews.co.uk",
+    "scotsman.com", "heraldscotland.com", "walesonline.co.uk", "belfasttelegraph.co.uk", "irishtimes.com",
+    "independent.ie", "irishexaminer.com", "thejournal.ie",
+    # United States and Canada
+    "thehill.com", "cnbc.com", "newsnationnow.com", "propublica.org", "csmonitor.com", "bostonglobe.com",
+    "chicagotribune.com", "sfchronicle.com", "seattletimes.com", "miamiherald.com", "dallasnews.com",
+    "houstonchronicle.com", "texastribune.org", "startribune.com", "denverpost.com", "inquirer.com", "ajc.com",
+    "marketwatch.com", "fortune.com", "businessinsider.com", "semafor.com", "statnews.com", "stripes.com",
+    "militarytimes.com", "ctvnews.ca", "globalnews.ca", "theglobeandmail.com", "thestar.com", "nationalpost.com",
+    "washingtonexaminer.com", "washingtontimes.com", "nypost.com", "foxnews.com", "newsweek.com", "welt.de",
+    "sueddeutsche.de", "lefigaro.fr", "leparisien.fr",
+    # Australia and New Zealand
+    "smh.com.au", "theage.com.au", "theaustralian.com.au", "news.com.au", "9news.com.au", "7news.com.au", "afr.com",
+    "brisbanetimes.com.au", "nzherald.co.nz", "stuff.co.nz",
+    # Europe and the Middle East
+    "lemonde.fr", "spiegel.de", "elpais.com", "euractiv.com", "brusselstimes.com", "kyivindependent.com",
+    "kyivpost.com", "themoscowtimes.com", "notesfrompoland.com", "ekathimerini.com", "haaretz.com",
+    "timesofisrael.com", "jpost.com", "thenationalnews.com", "arabnews.com", "gulfnews.com", "khaleejtimes.com",
+    "aawsat.com", "middleeasteye.net", "hurriyetdailynews.com",
+    # Asia
+    "channelnewsasia.com", "todayonline.com", "thestar.com.my", "malaymail.com", "bangkokpost.com",
+    "nationthailand.com", "thejakartapost.com", "rappler.com", "inquirer.net", "philstar.com", "koreaherald.com",
+    "koreatimes.co.kr", "asahi.com", "mainichi.jp", "asia.nikkei.com", "taipeitimes.com", "focustaiwan.tw",
+    "hongkongfp.com", "vnexpress.net", "dawn.com", "tribune.com.pk", "geo.tv", "thenews.com.pk", "thedailystar.net",
+    "bdnews24.com", "dhakatribune.com", "newagebd.net", "kathmandupost.com", "myrepublica.nagariknetwork.com",
+    "dailymirror.lk",
+    # India
+    "newindianexpress.com", "thewire.in", "thenewsminute.com", "theweek.in", "outlookindia.com", "news18.com",
+    "firstpost.com", "moneycontrol.com", "financialexpress.com", "thehindubusinessline.com", "freepressjournal.in",
+    "mid-day.com", "indiatvnews.com", "wionews.com", "dtnext.in", "onmanorama.com", "mathrubhumi.com",
+    "assamtribune.com", "sentinelassam.com", "thequint.com", "businesstoday.in", "cnbctv18.com", "dnaindia.com",
+    "barandbench.com", "livelaw.in", "downtoearth.org.in", "telanganatoday.com", "thehansindia.com",
+    "greaterkashmir.com", "timesnownews.com", "zeenews.india.com", "deccanchronicle.com", "indiaspend.com",
+    "millenniumpost.in", "etvbharat.com",
+    # Africa and Latin America
+    "punchng.com", "vanguardngr.com", "guardian.ng", "premiumtimesng.com", "dailytrust.com", "thisdaylive.com",
+    "thecable.ng", "channelstv.com", "thenationonlineng.net", "businessday.ng", "tribuneonlineng.com",
+    "dailymaverick.co.za", "news24.com", "mg.co.za", "timeslive.co.za", "nation.africa", "theeastafrican.co.ke",
+    "the-star.co.ke", "standardmedia.co.ke", "monitor.co.ug", "myjoyonline.com", "graphic.com.gh", "ahram.org.eg",
+    "batimes.com.ar", "mercopress.com", "ticotimes.net",
+    # Science, technology, sport and entertainment
+    "phys.org", "medicalxpress.com", "livescience.com", "space.com", "sciencenews.org", "arstechnica.com",
+    "technologyreview.com", "smithsonianmag.com", "theconversation.com", "healthday.com", "wired.com",
+    "techcrunch.com", "theverge.com", "espn.com", "espncricinfo.com", "skysports.com", "variety.com",
+    "hollywoodreporter.com", "deadline.com", "rollingstone.com", "billboard.com",
+}
 # Any government or university site (gov.uk, india.gov.in, nic.in, *.edu, ac.uk/ac.in).
 _TRUSTED_SUFFIXES = (".gov", ".gov.uk", ".gov.in", ".nic.in", ".edu", ".ac.uk", ".ac.in", ".gc.ca", ".gov.au", ".europa.eu")
 
@@ -91,6 +147,12 @@ def is_trusted(domain):
         or domain.endswith(_TRUSTED_SUFFIXES)
         or domain in {suffix.lstrip(".") for suffix in _TRUSTED_SUFFIXES}
     )
+
+
+def is_newsroom(domain):
+    """An outlet whose report counts as other coverage of a story."""
+    domain = domain.lower().removeprefix("www.")
+    return is_trusted(domain) or any(domain == item or domain.endswith("." + item) for item in NEWSROOM_DOMAINS)
 
 
 def _time_bucket():
@@ -401,9 +463,11 @@ def _is_fact_check(domain, title):
 
 def fact_check_headlines(query, limit=8, exclude=""):
     """Fact-checkers' articles about the query: their headlines usually state the claim and verdict."""
-    sites = " OR ".join(f"site:{site}" for site in FACT_CHECK_SITES[:12])
+    # Google handles about a dozen "site:" terms per search, so the sites are asked in groups.
+    groups = [" OR ".join(f"site:{site}" for site in FACT_CHECK_SITES[start:start + 10])
+              for start in range(0, len(FACT_CHECK_SITES), 10)]
     found, seen = [], set()
-    searches = (f"{query[:150]} ({sites})", f"{query[:150]} fact check")
+    searches = (*(f"{query[:150]} ({sites})" for sites in groups), f"{query[:150]} fact check")
     bucket = _time_bucket()
     with ThreadPoolExecutor(max_workers=len(searches)) as pool:   # both searches at once
         results = list(pool.map(lambda search: _google_news(search, bucket), searches))
@@ -417,20 +481,26 @@ def fact_check_headlines(query, limit=8, exclude=""):
             except (TypeError, ValueError):
                 day = ""
             found.append({"name": name or domain, "title": title, "url": link, "published": day, "_domain": domain})
-        if len(found) >= limit:
-            break
+    # The closest headlines first, whichever search found them.
+    wanted = set(re.findall(r"[a-z0-9]{3,}", query.casefold()))
+    found.sort(key=lambda item: -len(wanted & set(re.findall(r"[a-z0-9]{3,}", item["title"].casefold()))))
     return found[:limit]
 
 
-def news_headlines(query, limit=MAX_NEWS, exclude=""):
+def news_headlines(query, limit=MAX_NEWS, exclude="", reports=False):
     """Recent headlines about the query from trusted outlets (newest results first).
+
+    reports: look for other outlets' coverage of a story: any established newsroom counts, and
+    fact-checks don't (a debunk of a story is not a report of it).
 
     `exclude` is the domain of an article being checked: it never counts as evidence for itself.
     """
     evidence = []
     seen = set()
     for title, link, domain, name, published in _google_news(query, _time_bucket()):
-        if not title or not is_trusted(domain) or same_site(domain, exclude) or site_key(domain) in seen:
+        if not title or same_site(domain, exclude) or site_key(domain) in seen:
+            continue
+        if not is_newsroom(domain) or _is_fact_check(domain, title) if reports else not is_trusted(domain):
             continue
         seen.add(site_key(domain))
         try:
