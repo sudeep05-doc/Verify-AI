@@ -101,7 +101,7 @@ function GuestBanner({ guest }) {
   return (
     <div className="mt-5 flex flex-wrap items-center gap-3 rounded-2xl bg-indigo-50/80 px-4 py-3 text-sm ring-1 ring-indigo-100">
       <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-gradient-brand text-white"><Icon name="sparkles" className="h-4 w-4" /></span>
-      <span className="min-w-0 flex-1 text-slate-700">
+      <span className="min-w-0 grow basis-56 text-slate-700">
         <b className="text-ink">Guest mode:</b>{' '}
         {guest.paused
           ? <>Free guest checks are paused right now. Create a free account or log in to verify.</>
@@ -109,7 +109,7 @@ function GuestBanner({ guest }) {
           ? <>{left} of {guest.limit} free checks left. Create a free account for unlimited checks and a saved history.</>
           : <>You've used your {guest.limit} free checks. Create a free account or log in to keep verifying.</>}
       </span>
-      <span className="flex gap-2">
+      <span className="flex gap-2 max-sm:w-full max-sm:*:flex-1 max-sm:*:justify-center max-sm:*:text-center">
         <Link to="/login?next=/verify" className="rounded-lg px-3 py-1.5 font-semibold text-slate-700 hover:bg-white">Log in</Link>
         <Link to="/signup?next=/verify" className="btn-primary !px-3 !py-1.5 text-sm">Sign up free</Link>
       </span>

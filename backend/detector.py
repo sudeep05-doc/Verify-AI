@@ -48,6 +48,9 @@ WIKIPEDIA_CONTACT = os.getenv("WIKIPEDIA_CONTACT", "")
 # With a local Wikipedia copy (wikilocal.py) the online API is only a fallback for pages the
 # copy lacks; WIKIPEDIA_ONLINE=0 turns that fallback off (fully offline, reproducible runs).
 WIKIPEDIA_ONLINE = os.getenv("WIKIPEDIA_ONLINE", "1") != "0"
+# Ask Wikipedia for the new title of a page the local copy lacks ("Meghan Markle" is now
+# "Meghan, Duchess of Sussex"). One small request per unknown name, kept in the disk cache.
+WIKIPEDIA_RENAMES = WIKIPEDIA_ONLINE
 # Third step (websearch.py): live Wikidata facts, news headlines and (with BRAVE_API_KEY) web
 # pages, used when Wikipedia cannot decide or the claim is about something that changes.
 WEB_SEARCH = os.getenv("WEB_SEARCH", "1") != "0"
@@ -204,6 +207,9 @@ FEATURES = {
     "amount_check": True,      # numbers and units compared with the source
     "primary_override": True,  # the subject's own article settles conflicts
     "title_spans": True,       # exact article titles written in the claim pick the subject
+    "opening_title": True,     # the name a claim opens with is its subject ("Uranium's symbol is U")
+    "kind_variants": True,     # "Tool is a band" also reads "Tool (band)"
+    "other_subject": True,     # an article about someone else ("Amy Carlson") cannot decide
     "paragraph_context": True, # namesake pages outside the paragraph's places/names dropped
     "ranking_check": True,     # "the best / beats any X in India" checked against rankings
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
@@ -670,8 +676,22 @@ def _grammatical_subject(clause):
     return subject[0].upper() + subject[1:]
 
 
+# The bracket of an article title: "Brick (film)", "The Raven (2012 film)", "Psych (season 2)".
+_TITLE_BRACKET = re.compile(
+    r"\(((?:[\w.'&-]+\s+){0,3}(?:film|movie|series|season \d+|album|song|single|band|group|singer|rapper|musician|"
+    r"actor|actress|director|producer|writer|author|politician|footballer|wrestler|boxer|cricketer|"
+    r"character|novel|book|play|musical|comics?|magazine|newspaper|video game|game|company|brand|franchise|"
+    r"city|town|state|river|island|mythology|god|goddess|planet|element|disambiguation))\)", re.I)
+
+
+def _keep_title_brackets(sentence):
+    """Mark brackets that belong to a name, so they are not split off as a separate fact."""
+    return _TITLE_BRACKET.sub(lambda m: f"\x01{m.group(1)}\x02", sentence)
+
+
 def _split_atomic_claims(sentence):
     subject = _build_entity_only_query(sentence)
+    sentence = _keep_title_brackets(sentence)
     alias = _SUBJECT_ALIAS.match(sentence)
     if alias:
         # Keep "DNA is a molecule ..." instead of the fragment "DNA, or deoxyribonucleic acid".
@@ -719,7 +739,8 @@ def _split_atomic_claims(sentence):
                   and articles.strip_dateline(clause)):   # never "West Bengal is December 16, 2026."
                 clause = f"{subject} is {clause}"
         atomic.append(_complete_claim_clause(clause, sentence))
-    return [re.sub(r"\s+", " ", claim.replace("\x00", ",")) for claim in atomic]
+    return [re.sub(r"\s+", " ", claim.replace("\x00", ",").replace("\x01", "(").replace("\x02", ")"))
+            for claim in atomic]
 
 
 @lru_cache(maxsize=256)
@@ -791,6 +812,10 @@ def normalize_claim(claim):
         local = wikilocal.get()
         if (last and title.casefold().split()[-1:] == [last] and title.casefold() != core.casefold()
                 and len(title.split()) <= len(core.split()) + 2
+                # A fuller form keeps every word: "Team Fortress" is not "Severin Fortress".
+                and {w.casefold() for w in core.split()} - _NON_ENTITY_WORDS <= {w.casefold() for w in title.split()}
+                # "Portrait of Meghan Markle" is about something else.
+                and not ({w.casefold() for w in title.split()} - {w.casefold() for w in core.split()}) & _TITLE_JOINERS
                 # "Nobel Prizes" must not become "1992 Nobel Prizes": a year is a new fact.
                 and set(re.findall(r"\d+", title)) <= set(re.findall(r"\d+", core))
                 and title.casefold() not in normalized.casefold()   # no "The The Bassoon King"
@@ -1041,6 +1066,8 @@ def _singular(text):
 
 
 def _title_matches_subject(title, subject):
+    if subject and title.strip().casefold() == subject.strip().casefold():
+        return True   # "Brick (film)"
     base = re.sub(r"\s*\([^)]*\)$", "", title).strip().casefold()
     return bool(subject) and _singular(base) == _singular(subject)
 
@@ -1362,6 +1389,9 @@ def _in_context(pages, subject, context):
     for page in pages[1:]:
         title_words = {w.casefold() for w in _query_terms(page[0])}
         namesake = bool(title_words & subject_words)
+        if page[0].casefold() == subject.casefold():
+            kept.append(page)
+            continue
         if namesake and not any(_mentions_term(extracts.get(page[2], ""), t) for t in terms):
             logger.info("Dropped namesake page %r: not about this paragraph's context", page[0])
             continue
@@ -1404,7 +1434,176 @@ def _titled_span(claim):
     return ""
 
 
+_TIME_OPENING = re.compile(
+    r"^(?:in|on|by|during|since|after|before|as\s+of)\s+(?:the\s+)?(?:early\s+|late\s+|mid-?\s*)?"
+    r"(?:[A-Z][a-z]+\s+)?(?:\d{1,2},?\s+)?\d{4}s?,?\s+", re.I)
+_KIND_OPENING = re.compile(
+    r"^(?:the\s+)?(?:film|movie|band|song|album|novel|book|musical|show|series|actor|actress|singer|rapper)\s+(?=[A-Z])", re.I)
+_VERB_AFTER_NAME = re.compile(
+    r"(?:[a-z]{2,}ed|began|came|made|went|took|gave|ran|said|told|got|grew|led|wrote|beat|held|kept|left|met|put|sang|"
+    r"spoke|taught|fought|sold|drew|flew|rose|fell|became|had|did|may|might|must|could|would|should|cannot|"
+    r"never|also|only|still|currently|originally|once|always|often|barely|not)", re.I)
+_OPENING_PREPOSITION = {"inside", "outside", "within", "without", "beyond", "above", "below", "under", "near", "behind",
+                        "beside", "between", "among", "across", "along", "through", "throughout", "against", "despite",
+                        "before", "after", "until", "since", "like", "unlike", "besides", "following", "including"}
+_PREPOSITION = {"in", "on", "at", "of", "from", "by", "with", "around", "during"}
+
+
+def _is_verb(token, following=""):
+    """Whether the word after a name is (probably) the sentence's verb."""
+    token = token.strip(".,;:")
+    if not token.islower():
+        return False
+    if _VERB_AFTER_NAME.fullmatch(token) or _FACTUAL_VERB.fullmatch(token) or _CLAUSE_PREDICATE.fullmatch(token):
+        return True
+    # "stars", "avoids": a verb, unless another verb follows ("American films grossed ...").
+    return bool(re.fullmatch(r"[a-z]{3,}s", token)) and not (following and _is_verb(following))
+
+
+def _opening_words(claim):
+    """The claim's words from its subject on: "In the 1980s Ice-T began" starts at "Ice-T"."""
+    return _KIND_OPENING.sub("", _TIME_OPENING.sub("", claim.strip())).split()
+
+
+def _name_forms(words):
+    """Ways the name may be written as a title: with or without "The", a final "." or "'s"."""
+    last = re.sub(r"[,;:!?\"”]+$", "", words[-1])
+    lasts = dict.fromkeys((re.sub(r"['’]s?$", "", last), last, last.rstrip(".")))
+    capitalised = all(w[:1].isupper() or w[:1].isdigit() for w in words[1:])
+    for last in lasts:
+        full = words[:-1] + [last]
+        short = full[1:] if full[0].casefold() in ("the", "a", "an") else []
+        for form in ((full, short) if capitalised else (short, full)):   # "The Raven", but "horse" for "The horse"
+            if form and form[-1]:
+                yield " ".join(form)
+
+
+def _bracketed_titles(name):
+    """Articles titled `name (something)`, as (title, url, page id)."""
+    local = wikilocal.get()
+    if local is None or not name or not hasattr(local, "variants"):
+        return []
+    return [item for item in local.variants(name, 200)
+            if re.search(r"\([^()]*\)$", item[0]) and not _DISAMBIGUATION.search(item[0])]
+
+
+def _opening_title(claim):
+    """The article title a claim opens with, longest first, or "": "Paramore" in "Paramore formed
+    in Tennessee", "Greek language" in "The Greek language is spoken ...", "Chris Benoit" in
+    "Chris Benoit's maiden name". A name the local copy lacks is looked up as a renamed page."""
+    local = wikilocal.get()
+    if local is None:
+        return ""
+    words = _opening_words(claim)
+    if not words or not (words[0][:1].isupper() or words[0][:1].isdigit()) or (
+            words[0].casefold() in _NON_TOPIC_STARTS | {"i", "he", "she", "we", "you"}):
+        return ""
+    bracketed = ""
+    for end in range(min(len(words) - 1, 10), 0, -1):
+        name, after = words[:end], words[end]
+        core = name[1:] if name[0].casefold() in ("the", "a", "an") else name
+        if not core or core[-1].casefold().strip(".,") in _SPAN_LAST_BAD:
+            continue
+        ends_here = bool(re.search(r"['’]s?$", name[-1])) or _is_verb(after, words[end + 1] if end + 1 < len(words) else "")
+        proper = len(core) > 1 and all(w[:1].isupper() or w[:1].isdigit() or w.startswith("(")
+                                       or w.casefold() in _TITLE_JOINERS or w.endswith(")") for w in core)
+        if len(core) == 1 and core[0].casefold().strip(".,") in _NON_ENTITY_WORDS | _COMMON_SENTENCE_STARTS:
+            continue
+        if len(name) == 1 and name[0].casefold() in _OPENING_PREPOSITION and after.casefold() not in ("is", "was", "has"):
+            continue    # "Inside specialized cells ..." is not about the album "Inside"
+        if not (ends_here or proper or (len(core) > 1 and after in _PREPOSITION)):
+            continue
+        if _NEWS_MODE.get() and not any(w[:1].isupper() for w in core):
+            continue    # "The police said ...": a general article is no evidence about today's story
+        if name[0].casefold() in ("a", "an") and not proper and _entity_mentions(claim):
+            continue    # "A song is on Overexposed" is about Overexposed
+        for form in _name_forms(name):
+            if local.has_title(form):
+                return form
+            # "Halsey" has no article of its own, only "Halsey (singer)" and others.
+            if not bracketed and form[:1].isupper() and _bracketed_titles(form):
+                bracketed = form
+    # Not a current title: up to the verb, it may be an old one ("Juventus F.C.", "Meghan Markle").
+    for end in range(1, min(len(words), 9)):
+        if re.search(r"['’]s?$", words[end - 1]) or _is_verb(words[end], words[end + 1] if end + 1 < len(words) else ""):
+            core = words[1:end] if words[0].casefold() in ("the", "a", "an") else words[:end]
+            if core and any(w[:1].isupper() for w in core):
+                return _renamed_title(tuple(dict.fromkeys(_name_forms(words[:end])))) or bracketed
+            break
+    return bracketed
+
+
+def _renamed_title(names):
+    """Today's title of a page known under one of these older or alternative names, or ""."""
+    if not WIKIPEDIA_RENAMES or not names:
+        return ""
+    local = wikilocal.get()
+    try:
+        # Answers are kept in the disk cache; a failed request is tried again next time.
+        query = _wikipedia_get({
+            "action": "query", "titles": "|".join(names[:5]), "redirects": 1, "format": "json",
+        }, "entity resolution").get("query", {})
+    except (httpx.HTTPError, ValueError, KeyError) as error:
+        logger.warning("Wikipedia title lookup failed (%s)", type(error).__name__)
+        return ""
+    steps = {item["from"]: item["to"] for part in ("normalized", "redirects") for item in query.get(part, [])}
+    for name in names:
+        title = steps.get(name, name)
+        title = steps.get(title, title)
+        if title != name and not _DISAMBIGUATION.search(title) and local and local.has_title(title):
+            return title
+    return ""
+
+
+# Words in a claim that tell which kind of thing its subject is, as written in title brackets.
+_KIND_WORDS = (
+    (re.compile(r"\b(?:films?|movies?|directed|starring|stars|screenplay|cinemas?)\b", re.I), {"film"}),
+    (re.compile(r"\b(?:episodes?|seasons?|aired|airs|sitcom|television|tv|cast)\b", re.I), {"tv", "series"}),
+    (re.compile(r"\b(?:albums?|tracklist)\b", re.I), {"album", "ep"}),
+    (re.compile(r"\b(?:songs?|singles?|lyrics)\b", re.I), {"song"}),
+    (re.compile(r"\b(?:bands?|musicians?|guitarist|drummer)\b", re.I), {"band", "group", "musician"}),
+    (re.compile(r"\b(?:sings|singer|recording contract|rapper)\b", re.I), {"singer", "rapper", "musician"}),
+    (re.compile(r"\b(?:acted|actor|actress|acting)\b", re.I), {"actor", "actress"}),
+    (re.compile(r"\b(?:writer|director|producer)\b", re.I), {"filmmaker", "director", "writer", "producer"}),
+    (re.compile(r"\b(?:novels?|books?)\b", re.I), {"novel", "book"}),
+    (re.compile(r"\b(?:nintendo|playstation|xbox|gameplay|video\s+game)\b", re.I), {"game"}),
+)
+KIND_VARIANTS = 2
+
+
+def _kind_variants(claim, subject):
+    """Articles named like the subject whose bracket fits the claim: "Tool (band)" for "Tool is a
+    band", "Chinatown (1974 film)" for "Chinatown is a film". Best first."""
+    local = wikilocal.get()
+    if local is None or not subject or subject.endswith(")"):
+        return []
+    own_article = local.has_title(subject)
+    wanted = {_singular(word) for word in _query_terms(claim)} - {_singular(w) for w in _query_terms(subject)}
+    kinds = set().union(*(words for pattern, words in _KIND_WORDS if pattern.search(claim)))
+    found = []
+    for name in dict.fromkeys((subject, _clean_entity(subject))):
+        for title, url, page_id in _bracketed_titles(name):
+            bracket = re.search(r"\(([^()]*)\)$", title)
+            if page_id in {item[2] for _, item in found}:
+                continue
+            words = {_singular(word) for word in re.findall(r"\w+", bracket.group(1))}
+            score = 2 * len(words & wanted) + 2 * bool(words & kinds)
+            if score or not own_article:
+                found.append((score, (title, url, page_id)))
+    found.sort(key=lambda item: -item[0])
+    if len(found) > KIND_VARIANTS:   # several films of that name: the one whose opening fits best
+        def fit(entry):
+            page = local.page(entry[1][2])
+            return entry[0], _keyword_overlap_score(claim, page[3][:600], "") if page else 0
+        found = sorted(found[:15], key=fit, reverse=True)
+    return [page for _, page in found[:KIND_VARIANTS]]
+
+
 def _wikipedia_subject(claim, topic):
+    # The name the claim opens with, unless it only points back ("These plates ...").
+    opening = _opening_title(claim) if FEATURES["opening_title"] else ""
+    if opening:
+        return opening
     titled = _titled_span(claim) if FEATURES["title_spans"] else ""
     # Prefer the paragraph's topic when the claim is about it, unless the claim names a
     # fuller article title containing it ("The Bassoon King" for the topic "Bassoon King").
@@ -1436,6 +1635,11 @@ def _cached_wikipedia_for_topic(claim, topic, context=()):
     places = [f"{subject}, {_clean_entity(other)}" for other in _entity_mentions(claim)
               if subject and _clean_entity(other).casefold() != subject.casefold()][:2]
     pages = _wikipedia_pages(claim, subject, *places, query, subject, single)
+    if FEATURES["kind_variants"] and (variants := _kind_variants(claim, subject)):
+        ids = {page[2] for page in variants}
+        others = [page for page in pages if page[2] not in ids]
+        # A plain "Tool" is another thing; "Tool (band)" is the claim's subject, so it leads.
+        pages = (variants + others)[:MAX_EVIDENCE_PAGES]
     if FEATURES["meaning_variants"]:
         variants = _meaning_variants(claim, subject)
         if variants:
@@ -1814,14 +2018,23 @@ def _direction_checked_scores(premise, claim, scores):
     swapped = _swapped_claim(claim) if FEATURES["direction_check"] else None
     if not swapped:
         return scores
-    for sentence in _split_evidence_sentences(premise) or [premise]:
-        original = _nli_scores(sentence, claim)
-        reverse = _nli_scores(sentence, swapped)
-        if (
-            reverse["entailment"] >= STRONG_STANCE
-            and original["entailment"] < BLOCKING_STANCE
-            and reverse["entailment"] - original["entailment"] >= DIRECTION_MARGIN
-        ):
+    # The model trained on Wikipedia claims often accepts both directions, so the standard one decides.
+    token = _WIKI_EVIDENCE.set(False)
+    try:
+        pairs = [(_nli_scores(sentence, claim), _nli_scores(sentence, swapped))
+                 for sentence in _split_evidence_sentences(premise) or [premise]]
+        whole = _nli_scores(premise, claim)
+    finally:
+        _WIKI_EVIDENCE.reset(token)
+
+    def one_way(yes, no):
+        return yes["entailment"] >= STRONG_STANCE and yes["entailment"] - no["entailment"] >= DIRECTION_MARGIN
+
+    if any(one_way(original, reverse) for original, reverse in pairs):
+        # An article on motors also says what a generator does: then the whole passage decides.
+        return whole if any(one_way(reverse, original) for original, reverse in pairs) else scores
+    for original, reverse in pairs:
+        if one_way(reverse, original) and original["entailment"] < BLOCKING_STANCE:
             contradiction = max(reverse["entailment"], original["contradiction"])
             return {
                 "entailment": original["entailment"],
@@ -2002,6 +2215,20 @@ def _without_hedged_refutation(premise, claim, scores):
     return rescored if rescored["contradiction"] < scores["contradiction"] else scores
 
 
+def _about_other_subject(claim, item):
+    """True for a Wikipedia passage that never names what the claim is about: "Amy Carlson" for
+    "Shawn Carlson was born in Spain". Full names must match; a shared surname is not enough."""
+    if not FEATURES["other_subject"] or not _is_wikipedia(item) or item.get("_primary"):
+        return False
+    names = [_clean_entity(name) for name in _entity_mentions(claim)]
+    names = [name for name in names if " " in name] or names
+    subject = _wikipedia_subject(claim, _TOPIC.get())
+    if subject:
+        names.append(re.sub(r"\s*\([^)]*\)$", "", subject))
+    text = f"{item.get('_title', '')} {item['snippet']}"
+    return bool(names) and not any(_mentions_term(text, name) for name in names if name)
+
+
 def _score_passages(claim, retrieved):
     """NLI scores (with the direction and amount checks) for each retrieved passage."""
     comparisons = [_amount_comparisons(claim, item) for item in retrieved]
@@ -2017,6 +2244,9 @@ def _score_passages(claim, retrieved):
         scores = _scored_as(item, _direction_checked_scores, item["snippet"], claim, scores)
         scores = _amount_checked_scores(scores, compared, any_agreement)
         scores = _year_checked_scores(item, claim, scores)
+        if _about_other_subject(claim, item) and max(scores["entailment"], scores["contradiction"]) >= BLOCKING_STANCE:
+            scores = {"entailment": 0.0, "neutral": 1.0, "contradiction": 0.0,
+                      "_note": "This article is about a different subject."}
         note = (
             "The source states the reverse direction of this claim."
             if scores.get("_direction_reversed") else scores.get("_note")

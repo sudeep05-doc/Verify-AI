@@ -122,6 +122,8 @@ class LocalWikipedia:
         if not terms or len(results) >= limit:
             return tuple(results)
         counts = {term: self._doc_count(term) for term in terms}
+        if results and len(terms) == 1 and counts[terms[0]] >= COMMON_TERM:
+            return tuple(results)  # "government": the article itself; ranking every mention takes a second
         terms = sorted((term for term in terms if counts[term] > 0), key=counts.get)
         useful = [term for term in terms if counts[term] < COMMON_TERM] or terms[:1]
         if not useful:
