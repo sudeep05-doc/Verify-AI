@@ -1,4 +1,4 @@
-"""Fine-tune Verify AI's NLI model on pairs from build_nli_pairs.py (run on a free GPU).
+"""Fine-tune Verify AI's NLI model on pairs from build_nli_pairs.py or build_mixed_pairs.py (run on a free GPU).
 
 Starts from the model the site already uses (DeBERTa-v3-base, trained on MNLI/FEVER/ANLI)
 and teaches it the kind of passages our retriever actually finds. A low learning rate and
@@ -7,14 +7,16 @@ two epochs keep what it already knows; the gold FEVER evidence pairs anchor it.
 Works on Google Colab (Runtime > Change runtime type > T4 GPU) or a Kaggle notebook with a
 GPU and internet on. Upload pairs.jsonl, then:
     python train_nli.py --pairs pairs.jsonl --out verify-ai-nli
-About 45-75 minutes on a T4 for ~40k pairs. The result is a folder (about 700 MB) that the
+About 35 minutes on a T4 for ~40k pairs, 1.5 to 2 hours for ~100k. The result is a folder (about 700 MB) that the
 backend loads with NLI_MODEL=<path to the folder>.
 """
 import argparse
 import collections
 import json
+import os
 import random
 
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")   # one GPU, also on Kaggle's "T4 x2"
 import numpy as np
 import torch
 from torch.utils.data import Dataset
@@ -27,6 +29,8 @@ OUR_TO_NLI = {"SUPPORTS": "entailment", "NOT ENOUGH INFO": "neutral", "REFUTES":
 
 def load_pairs(path, seed, val_share=0.05, max_nei_ratio=1.3):
     rows = [json.loads(line) for line in open(path)]
+    for row in rows:
+        row["claim_id"] = str(row["claim_id"])
     claims = sorted({row["claim_id"] for row in rows})
     random.Random(seed).shuffle(claims)
     val_claims = set(claims[: int(len(claims) * val_share)])   # split by claim: no leakage
@@ -68,6 +72,7 @@ def main():
     parser.add_argument("--max-length", type=int, default=320)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-steps", type=int, default=-1, help="for a quick smoke test")
+    parser.add_argument("--eval-steps", type=int, default=500)
     parser.add_argument("--no-fp16", action="store_true", help="if the loss turns into nan on the GPU")
     parser.add_argument("--limit", type=int, default=0, help="use only this many pairs (smoke test)")
     args = parser.parse_args()
@@ -103,13 +108,22 @@ def main():
                 "macro_f1": float(np.mean(list(per_label.values()))),
                 **{f"f1_{name}": value for name, value in per_label.items()}}
 
+    def by_source(trainer):
+        """Accuracy on the validation pairs of each source (some have only one or two labels)."""
+        for kind in sorted({row["kind"] for row in val_rows}):
+            rows = [row for row in val_rows if row["kind"] == kind]
+            scores = metrics(trainer.predict(Pairs(rows, tokenizer, label2id, args.max_length)))
+            print(f"   {kind:12} {len(rows):5} pairs  accuracy {scores['accuracy']:.3f}", flush=True)
+
     def evaluate_base():
         """Score the untouched model on the same validation pairs, for comparison."""
         trainer = Trainer(model=model, args=TrainingArguments(output_dir="tmp_eval", report_to=[],
                           per_device_eval_batch_size=args.batch * 2, use_cpu=use_cpu,
                           fp16=fp16),
                           eval_dataset=val_set, processing_class=tokenizer, compute_metrics=metrics)
-        return trainer.evaluate()
+        result = trainer.evaluate()
+        by_source(trainer)
+        return result
 
     print("before training:", evaluate_base())
     total_steps = args.max_steps if args.max_steps > 0 else int(len(train_set) / args.batch * args.epochs)
@@ -117,7 +131,7 @@ def main():
         output_dir="checkpoints", num_train_epochs=args.epochs, learning_rate=args.lr,
         per_device_train_batch_size=args.batch, per_device_eval_batch_size=args.batch * 2,
         warmup_steps=max(1, total_steps // 10), weight_decay=0.01, lr_scheduler_type="linear",
-        eval_strategy="steps", eval_steps=500, save_strategy="steps", save_steps=500,
+        eval_strategy="steps", eval_steps=args.eval_steps, save_strategy="steps", save_steps=args.eval_steps,
         save_total_limit=2, load_best_model_at_end=True, metric_for_best_model="macro_f1",
         logging_steps=100, max_steps=args.max_steps, use_cpu=use_cpu, fp16=fp16, report_to=[], seed=args.seed,
     )
@@ -125,6 +139,7 @@ def main():
                       processing_class=tokenizer, compute_metrics=metrics)
     trainer.train()
     print("after training:", trainer.evaluate())
+    by_source(trainer)
     trainer.save_model(args.out)
     tokenizer.save_pretrained(args.out)
     print("saved to", args.out)
