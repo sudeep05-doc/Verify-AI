@@ -89,3 +89,51 @@ Held-out test, 500 claims per dataset, measured once, macro F1 (right-when-answe
 | FEVER | 0.620 (67%) | **0.660 (82%)** |
 | FEVER-numeric | 0.598 (66%) | **0.613 (72%)** |
 | QuanTemp | 0.176 (39%) | 0.176 (39%), unchanged |
+
+## Tried and not used: a decision model (December 2026)
+
+`collect_decisions.py` keeps the evidence scores for 3,000 FEVER dev claims (never the held-out test
+claims) and `train_decision.py` trains a small network (`decision.py`) to turn them into an answer in
+place of the fixed rules. Cross-validated on 2,956 claims, at the same share of clear answers:
+
+| | Right | Right when clear |
+|---|---|---|
+| Fixed rules | 68.9% | 80.6% |
+| Decision model | 68.8% | 80.8% |
+
+It fixed 116 answers and broke 117, so the website keeps the rules. On claims FEVER labels true or
+false, the rules' clear answers are 94.7% right; most other errors are clear answers to claims
+labelled "not enough info", and 370 of the 609 undecided true or false claims had no passage in which
+either model saw a signal.
+
+## Next training run: our pairs plus public datasets (prepared 27 Dec 2026, not trained yet)
+
+`build_mixed_pairs.py` cleans five public sources and adds them to our own pairs:
+
+```bash
+cd backend
+python -I training/build_mixed_pairs.py --ours pairs.jsonl --data .cache/training-data \
+    --fever-dev .cache/eval/fever_shared_task_dev.jsonl --out pairs-mixed.jsonl
+```
+
+| Source | Supported | Refuted | Not enough info | Licence |
+|---|---|---|---|---|
+| Our own pairs | 10,012 | 11,613 | 21,557 | FEVER, CC BY-SA 3.0 |
+| VitaminC | 14,000 | 14,000 | 9,000 (made by us) | CC BY-SA 3.0 |
+| FEVEROUS | 5,000 | 5,000 | 1,500 | CC BY-SA 3.0 |
+| FoolMeTwice | 3,209 | 3,319 | | Apache 2.0 |
+| PAWS | 1,821 | | | free for any use |
+| Swapped statements (made by us) | 931 | 1,132 | | from the sources above |
+
+Total 102,094. The top of the script says what is left out and why. Claims that also appear in FEVER
+dev are removed, so the tuning and test claims stay unseen. AVeriTeC (news claims, non-commercial
+licence) isn't used here, because this model judges Wikipedia passages only.
+
+Train with `Verify_AI_train_NLI.ipynb` on Kaggle (steps at its top). Use the new model only if it
+beats the current one on practice claims it hasn't seen.
+
+## Evidence sentences (27 Dec 2026)
+
+Sentences are no longer cut at "Jr." or "U.S.", and scraps are picked less often. On 400 unseen FEVER
+dev claims this fixed 2 answers and broke none (67.0% to 67.5% right). On the 103 development links
+nothing got worse: 68.9% right, 0 wrong.

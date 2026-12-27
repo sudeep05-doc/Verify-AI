@@ -209,6 +209,8 @@ FEATURES = {
     "title_spans": True,       # exact article titles written in the claim pick the subject
     "opening_title": True,     # the name a claim opens with is its subject ("Uranium's symbol is U")
     "kind_variants": True,     # "Tool is a band" also reads "Tool (band)"
+    "whole_sentences": True,   # "Rourke Jr. (born 1952) is ..." is one sentence, not two
+    "real_sentences": True,    # book-list scraps ("Tatum O'Neal (2005).") lose to real sentences
     "other_subject": True,     # an article about someone else ("Amy Carlson") cannot decide
     "paragraph_context": True, # namesake pages outside the paragraph's places/names dropped
     "ranking_check": True,     # "the best / beats any X in India" checked against rankings
@@ -475,6 +477,14 @@ def _too_thin(claim):
     return stripped.endswith(("...", "\u2026")) or len(_content_words(stripped)) < 2
 
 
+def _plain_fact(words):
+    """"An electric motor converts electrical energy ...": a statement about a kind of thing,
+    with no name, number or usual verb in it."""
+    return (len(words) >= 4 and words[0].casefold() in ("a", "an", "the", "most", "all", "every", "each", "some", "many")
+            and any(_is_verb(word, words[i + 1]) or re.fullmatch(r"[a-z]{3,}(?:s|ed)", word)
+                    for i, word in enumerate(words[:-1]) if i))
+
+
 def extract_claims(text):
     """Return up to five factual-looking statements, excluding opinions and questions."""
     return [claim for claim, _topic in _claims_with_topics(text)]
@@ -518,7 +528,8 @@ def _claims_with_topics(text):
             ) or any(re.fullmatch(r"[A-Z][a-z]+[,.]?", word) for word in words[1:])
             if first_word.lower() not in _COMMON_SENTENCE_STARTS:
                 has_entity = has_entity or bool(re.fullmatch(r"[A-Z][a-z]+", first_word))
-            if _NUMBER_OR_DATE.search(claim) or has_entity or _FACTUAL_VERB.search(claim):
+            if (_NUMBER_OR_DATE.search(claim) or has_entity or _FACTUAL_VERB.search(claim)
+                    or _plain_fact(words)):
                 claims.append((claim, topic))
                 if len(claims) == MAX_CLAIMS:
                     return claims
@@ -1020,17 +1031,48 @@ def _cached_wikipedia_page_extracts(page_ids):
     return tuple(extracts)
 
 
-def _split_evidence_sentences(text):
-    """Split an extract into whole sentences; drop a trailing sentence that was cut off."""
+# A full stop after these never ends a sentence ("Dr. Watson", "J. K. Rowling", "world No. 1") ...
+_INNER_STOP = re.compile(r"(?:^|[\s(\"'“‘])(?:Dr|Mr|Mrs|Ms|St|Mt|Ft|Prof|Gen|Col|Lt|Sgt|Capt|Gov|Sen|Rep|Rev|Hon|vs|v|"
+                         r"No|Nos|Vol|pp|ca|c|approx|e\.g|i\.e|[A-Z]|[A-Z]\.[A-Z])\.$")
+# ... and after these only when a new sentence clearly starts ("Rourke Jr. (born 1952)", "the U.S. Army").
+_MAYBE_STOP = re.compile(r"(?:\b(?:Jr|Sr|Inc|Ltd|Co|Corp|Bros|etc|Ph\.D|a\.m|p\.m)|\b[A-Z]\.(?:[A-Z]\.)*[A-Z])\.$")
+_NEW_SENTENCE = re.compile(r"[\"'“‘(]?(?:The|A|An|He|She|It|They|We|His|Her|Its|Their|This|These|That|Those|There|In|On|At|By|"
+                           r"For|From|After|Before|During|Since|While|When|As|Although|However|But|And|Both|Some|Many|"
+                           r"Most|According|With|Following|Despite|If|One|Two)\b")
+
+
+def _sentence_pieces(text):
+    for line in re.split(r"\n+", text):
+        piece = ""
+        for part in re.split(r"(?<=[.!?])\s+", line):
+            initials = bool(re.search(r"(?:^|\s)[A-Z]\.[A-Z]\.$", piece))
+            inner = _INNER_STOP.search(piece) and not (initials and _NEW_SENTENCE.match(part))
+            if piece and (inner or (_MAYBE_STOP.search(piece) and not _NEW_SENTENCE.match(part))):
+                piece += " " + part
+                continue
+            if piece:
+                yield piece
+            piece = part
+        if piece:
+            yield piece
+
+
+@lru_cache(maxsize=256)
+def _split_evidence_sentences_cached(text, joined):
     sentences = []
-    for item in re.split(r"(?<=[.!?])\s+|\n+", text):
+    for item in _sentence_pieces(text) if joined else re.split(r"(?<=[.!?])\s+|\n+", text):
         sentence = re.sub(r"\s+", " ", item).strip()
         if len(sentence) < 20 or len(sentence) > 600 or "may refer to" in sentence:
             continue
         if sentence.endswith(("...", "…")) or not re.search(r"[.!?][\"')\]]*$", sentence):
             continue
         sentences.append(sentence)
-    return sentences
+    return tuple(sentences)
+
+
+def _split_evidence_sentences(text):
+    """Split an extract into whole sentences; drop a trailing sentence that was cut off."""
+    return list(_split_evidence_sentences_cached(text, FEATURES["whole_sentences"]))
 
 
 def _keyword_overlap_score(claim, passage, title):
@@ -1242,6 +1284,8 @@ def _best_page_passage(claim, title, extract):
     for position, sentence in enumerate(_split_evidence_sentences(extract)):
         lead = position < LEAD_SENTENCES
         score = _keyword_overlap_score(claim, sentence, title if lead else "")
+        if FEATURES["real_sentences"] and len(re.findall(r"[a-z]{2,}", sentence)) < 4:
+            score *= 0.3    # hardly any ordinary words: a title, a species name, a reference
         if lead and score:
             score *= 1.75 if position == 0 else 1.25  # the first sentence defines the subject
         # A sentence giving the same kind of amount about the same thing (a rate,
