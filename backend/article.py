@@ -95,7 +95,15 @@ _SATIRE_ON_ABOUT = re.compile(
 _ABOUT_LINK = re.compile(r"<a\b[^>]*href=[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", re.I | re.S)
 _ABOUT_PATH = re.compile(r"disclaimer|about|who-we-are", re.I)
 # Menu entries ("Satire" as a section of a newspaper): links of one to five words.
-_MENUS = re.compile(r"<nav\b.*?</nav>|<a\b[^>]*>(?:\s|<[^>]+>)*(?:[^\s<]+(?:\s|<[^>]+>)*){1,5}</a>", re.I | re.S)
+_MENUS = re.compile(r"<nav\b.*?</nav>|<a\b[^>]*>((?:(?!<a\b).)*?)</a>", re.I | re.S)
+
+
+def _without_menus(html):
+    """The page without its navigation and short links (up to five words)."""
+    def keep(match):
+        words = re.sub(r"<[^>]+>", " ", match[1] or "").split()
+        return match[0] if len(words) > 5 else " "
+    return _MENUS.sub(keep, html)
 
 
 def _visible_text(html):
@@ -128,7 +136,7 @@ def _about_link(html, url):
 @lru_cache(maxsize=512)
 def _about_text(about_url):
     try:
-        return _visible_text(_MENUS.sub(" ", fetch_html(about_url)[1]))
+        return _visible_text(_without_menus(fetch_html(about_url)[1]))
     except ArticleError:
         return ""
 

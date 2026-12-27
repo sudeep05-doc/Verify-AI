@@ -384,7 +384,7 @@ export default function Result({ r }) {
             <div className="absolute -top-12 -right-12 h-48 w-48 rounded-full bg-white/10" />
             <div className="relative flex flex-wrap items-center gap-6">
               <ClaimRing claims={claims} />
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 grow basis-64 max-sm:order-first sm:basis-0">
                 <div className="flex items-center gap-2 text-sm font-semibold text-white/85"><Icon name={v.icon} className="h-4 w-4" /> {r.source?.photo && !r.source.photo.matches?.some(m => m.same_story) ? 'Our answer about the words' : 'Our answer'}</div>
                 <h2 className="mt-1 font-display text-4xl font-extrabold tracking-tight sm:text-5xl">{plain.answer}</h2>
                 <p className="mt-2 text-lg font-semibold text-white">{plain.summary}</p>
