@@ -311,6 +311,10 @@ On 600 practice claims that nothing was tuned on (28 December 2026, local Wikipe
 to 69.8% (26 gained, 8 lost, p = 0.003); answers given were right 81.9% of the time (82.8% before). It takes about 0.6
 seconds. `SECOND_LOOK=0` turns it off. These are practice claims: the held-out score is measured once, at the end.
 
+The subject's own article may call a claim false with a single shared word ("Born in New Orleans ..." for "Anne Rice was
+born in Japan") when both models are at least 97% and 95% sure and no sentence leans the other way. On 1,200 further
+practice claims (28 December 2026) this corrected 15 answers and lost 4 (p = 0.02); no true claim was called false.
+
 ## Live web evidence (third step)
 Evidence is gathered in three steps: the local Wikipedia copy, then online Wikipedia, then `backend/websearch.py`:
 live **Wikidata** facts (heads of government, capitals, populations, dates, positions held with start/end dates),

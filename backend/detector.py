@@ -221,6 +221,7 @@ FEATURES = {
     "paragraph_context": True, # namesake pages outside the paragraph's places/names dropped
     "ranking_check": True,     # "the best / beats any X in India" checked against rankings
     "second_look": os.getenv("SECOND_LOOK", "1") == "1",  # undecided claims: more pages, read sentence by sentence
+    "own_page_refute": True,   # the subject's own article may say "no" with one shared word when both models are sure
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
     "sentence_nli": os.getenv("SENTENCE_NLI", "0") == "1",       # the 8 best sentences per page scored one by one
     "meaning_variants": os.getenv("MEANING_VARIANTS", "0") == "1",  # "Soul Food (film)" vs "Soul food"
@@ -2657,6 +2658,11 @@ def _score_passages(claim, retrieved):
 # near these gave the same gain. "False" needs more: a sentence about something else often sounds like a "no".
 LOOK_CONFIRM, LOOK_CONFIRM_SECOND = 0.8, 0.5
 LOOK_REFUTE, LOOK_REFUTE_SECOND, LOOK_REFUTE_WORDS = 0.98, 0.5, 2
+# On the subject's own article one shared word is enough when both models are this sure: "Born in New Orleans, Rice ..."
+# for "Anne Rice was born in Japan". Of 408 undecided practice claims it settled 34: 25 rightly, 9 labelled "not enough
+# info", no true claim called false.
+LOOK_OWN_REFUTE, LOOK_OWN_REFUTE_SECOND, LOOK_OWN_REFUTE_WORDS = 0.97, 0.95, 0.5
+LOOK_LEANING = 0.5      # and no sentence that both models read as a "yes", even a weak one
 
 
 def _year_elsewhere(claim, sentence):
@@ -2694,11 +2700,13 @@ def _second_look(claim, evidence):
     hypothesis = _same_number_style(claim)
     first = _scored_as(rows[0][1], _nli_batch, [_same_number_style(item["snippet"]) for _, item in rows], hypothesis)
     strong = [row for row, scores in zip(rows, first) if scores["entailment"] >= LOOK_CONFIRM
-              or (scores["contradiction"] >= LOOK_REFUTE and row[0] >= LOOK_REFUTE_WORDS)]
+              or (scores["contradiction"] >= LOOK_REFUTE and row[0] >= LOOK_REFUTE_WORDS)
+              or (FEATURES["own_page_refute"] and row[1]["_primary"] and scores["contradiction"] >= LOOK_OWN_REFUTE
+                  and row[0] >= LOOK_OWN_REFUTE_WORDS)]
     if not strong:
         return evidence
     second = _nli_batch([_same_number_style(item["snippet"]) for _, item in strong], hypothesis)    # the other model
-    confirming, refuting = [], []
+    confirming, refuting, own_refuting = [], [], []
     for (shared, _), other, item in zip(strong, second, _score_passages(claim, [item for _, item in strong])):
         scores = item["_scores"]
         if (scores["entailment"] >= LOOK_CONFIRM and other["entailment"] >= LOOK_CONFIRM_SECOND
@@ -2707,6 +2715,13 @@ def _second_look(claim, evidence):
         elif (scores["contradiction"] >= LOOK_REFUTE and other["contradiction"] >= LOOK_REFUTE_SECOND
                 and shared >= LOOK_REFUTE_WORDS):
             refuting.append((scores["contradiction"], item))
+        elif (FEATURES["own_page_refute"] and item["_primary"] and scores["contradiction"] >= LOOK_OWN_REFUTE
+                and other["contradiction"] >= LOOK_OWN_REFUTE_SECOND):
+            own_refuting.append((scores["contradiction"], item))
+    if own_refuting and not confirming and not refuting:
+        leaning = [_same_number_style(row[1]["snippet"]) for row, scores in zip(rows, first) if scores["entailment"] >= LOOK_LEANING]
+        if not any(scores["entailment"] >= LOOK_LEANING for scores in (_nli_batch(leaning, hypothesis) if leaning else [])):
+            refuting = own_refuting
     if bool(confirming) == bool(refuting):
         return evidence
     _, best = max(confirming or refuting, key=lambda pair: pair[0])
