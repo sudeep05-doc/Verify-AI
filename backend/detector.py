@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import contextmanager
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -219,6 +220,7 @@ FEATURES = {
     "other_subject": True,     # an article about someone else ("Amy Carlson") cannot decide
     "paragraph_context": True, # namesake pages outside the paragraph's places/names dropped
     "ranking_check": True,     # "the best / beats any X in India" checked against rankings
+    "second_look": os.getenv("SECOND_LOOK", "1") == "1",  # undecided claims: more pages, read sentence by sentence
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
     "sentence_nli": os.getenv("SENTENCE_NLI", "0") == "1",       # the 8 best sentences per page scored one by one
     "meaning_variants": os.getenv("MEANING_VARIANTS", "0") == "1",  # "Soul Food (film)" vs "Soul food"
@@ -1780,6 +1782,107 @@ def _kind_variants(claim, subject):
     return [page for _, page in found[:KIND_VARIANTS]]
 
 
+_TITLE_LINKS = _TITLE_JOINERS | {"&", "for", "in", "at", "on", "to", "with", "by", "from", "la", "le", "de", "du", "von", "van", "ka"}
+SECOND_LOOK_PAGES = 5
+SECOND_LOOK_SENTENCES = 10
+
+
+def _title_at(tokens, start, local):
+    """(name, words used): the longest article title or ambiguous name that starts at this word."""
+    first = tokens[start].lstrip("(\"“'")
+    if not (first[:1].isupper() or first[:1].isdigit()):
+        return "", 0
+    for end in range(min(len(tokens), start + 12), start, -1):
+        words = [first, *tokens[start + 1:end]]
+        words[-1] = re.sub(r"(?:['’]s?|[,;:!?\"”.]+)$", "", words[-1])
+        if not words[-1] or words[-1].casefold() in _SPAN_LAST_BAD | _TITLE_LINKS or not all(
+                w[:1].isupper() or w[:1].isdigit() or w.startswith("(") or w.endswith(")") or w.casefold() in _TITLE_LINKS
+                for w in words):
+            continue
+        if len(words) == 1 and (words[0].isdigit() or words[0].casefold() in
+                                _NON_ENTITY_WORDS | _COMMON_SENTENCE_STARTS | _QUERY_STOPWORDS):
+            continue
+        name = re.sub(r"\s\((season|series) (\d+)\)$", r" \1 \2", " ".join(words))   # Wikipedia dropped these brackets
+        if local.has_title(name) or _bracketed_titles(name):
+            return name, end - start
+    return "", 0
+
+
+def _titles_in_claim(claim, limit=6):
+    """The article titles written in the claim, longest first at each place, with "The" or brackets when they
+    belong to it: "The Fly", "World Trade Center", "Selena Gomez & the Scene", "Fargo season 3"."""
+    local = wikilocal.get()
+    if local is None:
+        return []
+    tokens, found, start = claim.split(), [], 0
+    while start < len(tokens) and len(found) < limit:
+        name, used = _title_at(tokens, start, local)
+        if tokens[start].casefold() in ("the", "a", "an") and start + 1 < len(tokens):
+            inner, inner_used = _title_at(tokens, start + 1, local)
+            if inner_used >= used:      # "The World" + "Trade Center" loses to "World Trade Center"
+                found += [name] if name else []
+                name, used = inner, inner_used + 1
+        if name:
+            found.append(name)
+        start += max(used, 1)
+    return found
+
+
+def _best_variants(claim, name, rows):
+    """Of the articles "Scream (1996 film)", "Scream (album)" ..., the ones the claim most likely means: those
+    that share its words, and the well-known ones, which have the longest articles."""
+    fits = []
+    for row in rows[:80]:
+        page = wikilocal.get().page(row[2])
+        text = page[3] if page else ""
+        bracket = row[0].rsplit("(", 1)[-1]
+        fits.append((_keyword_overlap_score(claim, f"{bracket} {text[:600]}", name)
+                     + 0.12 * math.log2(1 + len(text) / 1000), row))
+    return [row for _, row in sorted(fits, key=lambda item: -item[0])]
+
+
+def _second_look_pages(claim, evidence):
+    """[(title, url, page id)] worth reading when the first pages settled nothing: the articles named in the
+    claim, the likeliest "Name (something)" articles for its subject, then the pages already found."""
+    local = wikilocal.get()
+    if local is None:
+        return []
+    pages, later = [], []
+    names = list(dict.fromkeys(_titles_in_claim(claim)))
+    for number, name in enumerate(names):
+        rows = [row for row in local.variants(name, 200) if not _DISAMBIGUATION.search(row[0])]
+        plain = [row for row in rows if row[0].casefold() == name.casefold()]
+        others = [row for row in rows if row not in plain]
+        pages += plain[:1]
+        if others and (number == 0 or not plain):
+            best = _best_variants(claim, name, others)
+            pages += best[:2]
+            later += best[2:3]
+    for name in _entity_mentions(claim):    # "United Nations Charter" -> "Charter of the United Nations"
+        if len(name.split()) > 1 and name not in names:
+            pages += [row for row in map(_search_result_parts, local.search(name, 1)) if _title_matches_subject(row[0], name)]
+    for title in dict.fromkeys(item["_title"] for item in evidence if item.get("_title")):
+        pages += [page for page in [_page_titled(title)] if page]
+    return list({page[2]: page for page in pages + later}.values())[:SECOND_LOOK_PAGES]
+
+
+def _second_look_sentences(claim, title, text):
+    """The sentences of a page that share most with the claim, each readable on its own."""
+    named = {_stem(word) for word in _content_words(title)}
+    wanted = {_stem(word) for word in _content_words(claim)} - named
+    ranked = []
+    for position, sentence in enumerate(_split_evidence_sentences(text)):
+        words = {_stem(word) for word in _content_words(sentence)}
+        if len(re.findall(r"[a-z]{2,}", sentence)) < 4:
+            continue
+        ranked.append((-(len(words & wanted) + (0.5 if position == 0 else 0) - 0.004 * len(words)), position, sentence))
+    chosen = []
+    for score, position, sentence in sorted(ranked)[:SECOND_LOOK_SENTENCES]:
+        lead = position < LEAD_SENTENCES
+        chosen.append((-score, _resolve_lead_pronouns(sentence, title) if lead else f"{title}: {sentence}"))
+    return chosen
+
+
 def _wikipedia_subject(claim, topic):
     # The name the claim opens with, unless it only points back ("These plates ...").
     opening = _opening_title(claim) if FEATURES["opening_title"] else ""
@@ -2532,6 +2635,72 @@ def _score_passages(claim, retrieved):
     return evidence
 
 
+# One sentence settles a claim only when both models agree. Chosen on 480 practice claims, where every setting
+# near these gave the same gain. "False" needs more: a sentence about something else often sounds like a "no".
+LOOK_CONFIRM, LOOK_CONFIRM_SECOND = 0.8, 0.5
+LOOK_REFUTE, LOOK_REFUTE_SECOND, LOOK_REFUTE_WORDS = 0.98, 0.5, 2
+
+
+def _year_elsewhere(claim, sentence):
+    """For "The Titanic was launched in 1912": True unless the sentence says the launch and 1912 together.
+    "... 29 steamers by 1912 and, at the time of their launch, ..." does not, nor does "On 15 April 1912
+    the lifeboats were lowered". Lives are often dated without a verb: "Kesha (March 1, 1987) is a singer"."""
+    years, ours = set(_YEAR.findall(claim)), _events(claim)
+    if len(years) != 1 or len(ours) != 1 or re.search(r"\b(?:before|after|since|until|by|between)\b[^.]*\b[12]\d{3}\b", claim, re.I):
+        return False
+    if not ours & _events(sentence):
+        return not ours & {"birth", "death"}
+    parts = re.split(r"[,;:()]|\band\b|\bbut\b|\bwhile\b", sentence)
+    return not any(years & set(_YEAR.findall(part)) and ours & _events(part) for part in parts)
+
+
+def _second_look(claim, evidence):
+    """Read more pages, one sentence at a time, for a claim the first passages left open. Returns the evidence,
+    with the deciding sentence in it when there is one and nothing found here says the opposite."""
+    if (not FEATURES["second_look"] or wikilocal.get() is None or _NEWS_MODE.get() or _TIME_SENSITIVE.search(claim)
+            or _is_breaking(claim) or _extraordinary_events(claim)
+            or _aggregate_stance([item["_scores"] for item in evidence])[0] in ("SUPPORTS", "REFUTES")):
+        return evidence
+    subject, context = _wikipedia_subject(claim, _TOPIC.get()), _context_terms(claim)
+    pages = _second_look_pages(claim, evidence)
+    if FEATURES["paragraph_context"] and context and pages and subject and _title_matches_subject(pages[0][0], subject):
+        pages = _in_context(pages, subject, context)
+    rows = []
+    for title, url, page_id in pages:
+        page = wikilocal.get().page(page_id)
+        for shared, text in _second_look_sentences(claim, title, page[3] if page else ""):
+            rows.append((shared, {"source": f"Wikipedia: {title}", "url": url, "snippet": text, "_title": title, "_claim": "",
+                                  "_rating": "", "_primary": _title_matches_subject(title, subject)}))
+    if not rows:
+        return evidence
+    hypothesis = _same_number_style(claim)
+    first = _scored_as(rows[0][1], _nli_batch, [_same_number_style(item["snippet"]) for _, item in rows], hypothesis)
+    strong = [row for row, scores in zip(rows, first) if scores["entailment"] >= LOOK_CONFIRM
+              or (scores["contradiction"] >= LOOK_REFUTE and row[0] >= LOOK_REFUTE_WORDS)]
+    if not strong:
+        return evidence
+    second = _nli_batch([_same_number_style(item["snippet"]) for _, item in strong], hypothesis)    # the other model
+    confirming, refuting = [], []
+    for (shared, _), other, item in zip(strong, second, _score_passages(claim, [item for _, item in strong])):
+        scores = item["_scores"]
+        if (scores["entailment"] >= LOOK_CONFIRM and other["entailment"] >= LOOK_CONFIRM_SECOND
+                and not _year_elsewhere(claim, item["snippet"])):
+            confirming.append((scores["entailment"], item))
+        elif (scores["contradiction"] >= LOOK_REFUTE and other["contradiction"] >= LOOK_REFUTE_SECOND
+                and shared >= LOOK_REFUTE_WORDS):
+            refuting.append((scores["contradiction"], item))
+    if bool(confirming) == bool(refuting):
+        return evidence
+    _, best = max(confirming or refuting, key=lambda pair: pair[0])
+    if best["snippet"].startswith(f"{best['_title']}: "):
+        best["snippet"] = best["snippet"][len(best["_title"]) + 2:]
+    # The first passages were weak or contradicted each other; the clear sentence replaces them where it decides.
+    # Only Wikipedia pages give way (usually a namesake): a fact-checker's or a news report's verdict stays.
+    kept = [item for item in evidence if item["url"] != best["url"] and (
+        not _is_wikipedia(item) or max(item["_scores"]["entailment"], item["_scores"]["contradiction"]) < BLOCKING_STANCE)]
+    return [best] + kept
+
+
 def _web_subjects(claim):
     subjects = [_wikipedia_subject(claim, _TOPIC.get())]
     for mention in _entity_mentions(claim):
@@ -2945,6 +3114,7 @@ def _check_claim(claim):
 
     retrieved = _without_own_site(retrieved)
     evidence = _story_gate(normalized_claim, _score_passages(normalized_claim, retrieved))
+    evidence = _second_look(normalized_claim, evidence)
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
     evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)

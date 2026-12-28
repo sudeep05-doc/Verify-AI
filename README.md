@@ -300,6 +300,17 @@ against the copy only, so results are reproducible. Delete the file to free the 
 
 A short, name-like search with no article of exactly that title (an article newer than the dump, or one the older Hugging Face copy lacks) is sent to the online API. Searches order their words rarest first and leave out words found in 200,000+ articles, which keeps every search to milliseconds.
 
+## Second look (when the first passages settle nothing)
+
+`detector._second_look` runs only for claims Wikipedia left undecided. It opens up to 5 better-fitting articles (titles
+written in the claim, and the best-known "Name (film)" for an ambiguous name) and reads the 10 closest sentences of each,
+one at a time. A sentence decides only when both NLI models agree; calling a claim false needs near-certainty. It never
+runs for news links, breaking news, or facts that change ("current president"), and never overrides a fact-checker.
+
+On 600 practice claims that nothing was tuned on (28 December 2026, local Wikipedia only), right answers rose from 66.8%
+to 69.8% (26 gained, 8 lost, p = 0.003); answers given were right 81.9% of the time (82.8% before). It takes about 0.6
+seconds. `SECOND_LOOK=0` turns it off. These are practice claims: the held-out score is measured once, at the end.
+
 ## Live web evidence (third step)
 Evidence is gathered in three steps: the local Wikipedia copy, then online Wikipedia, then `backend/websearch.py`:
 live **Wikidata** facts (heads of government, capitals, populations, dates, positions held with start/end dates),
