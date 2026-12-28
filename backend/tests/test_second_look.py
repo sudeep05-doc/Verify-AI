@@ -136,3 +136,28 @@ def test_a_fact_checkers_verdict_is_never_dropped(wiki, monkeypatch):
 ])
 def test_the_year_and_the_event_must_be_said_together(claim, sentence, elsewhere):
     assert detector._year_elsewhere(claim, sentence) is elsewhere
+
+
+@pytest.mark.parametrize("claim, title, snippet, other", [
+    ("In 1986, Tatum O'Neal got married.", "Cameron Tatum", "Cameron Tatum (born 1988) is a basketball player.", True),
+    ("In 1986, Tatum O'Neal got married.", "John McEnroe", "He married Tatum O'Neal in 1986.", False),
+    ("Shawn Carlson was born in Spain.", "Amy Carlson", "Amy Carlson is an American actress.", True),
+])
+def test_part_of_a_name_is_not_the_person(monkeypatch, claim, title, snippet, other):
+    monkeypatch.setattr(detector, "_wikipedia_subject", lambda *a: "Tatum O'Neal" if "Tatum" in claim else "Shawn Carlson")
+    passage = {"source": f"Wikipedia: {title}", "_title": title, "snippet": snippet, "_primary": False}
+    assert detector._about_other_subject(claim, passage) is other
+
+
+@pytest.mark.parametrize("claim, found, expected", [
+    ("In 1986, Tatum O'Neal got married.", "Cameron Tatum", "In 1986, Tatum O'Neal got married."),
+    ("Elizabeth I was the aunt of Henry VIII.", "William Henry", "Elizabeth I was the aunt of Henry VIII."),
+    ("Punch-Drunk Love was a film.", "Punch-Drunk with Love", "Punch-Drunk Love was a film."),
+    ("In Delhi, Modi's party won.", "Narendra Modi", "In Delhi, Narendra Modi's party won."),
+    ("In 2014 Modi won the election.", "Narendra Modi", "In 2014 Narendra Modi won the election."),
+])
+def test_only_a_name_standing_alone_is_completed(monkeypatch, claim, found, expected):
+    monkeypatch.setattr(detector, "_cached_wikipedia_search",
+                        lambda name: ((found, "", "1"),) if name.split()[-1] in found else ())
+    monkeypatch.setattr(detector.wikilocal, "get", lambda: None)
+    assert detector.normalize_claim(claim) == expected

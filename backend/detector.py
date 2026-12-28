@@ -879,6 +879,19 @@ def _capitalized_event(claim):
     return claim
 
 
+def _part_of_longer_name(claim, name):
+    """True for "Tatum" and "Neal" in "Tatum O'Neal": the name touches another capitalised word, an apostrophe or a
+    hyphen, so it is a piece of a name that is already written out, not a short name to complete."""
+    match = re.search(rf"\b{re.escape(name)}\b", claim)
+    if not match:
+        return False
+    before, after = claim[:match.start()], claim[match.end():]
+    if re.search(r"\w['\u2019-]$", before) or re.match(r"['\u2019-](?!s\b)\w|\s+[A-Z]", after):
+        return True
+    word = re.search(r"([A-Z][\w.'\u2019-]*)\s+$", before)
+    return bool(word) and word.group(1).casefold() not in _COMMON_SENTENCE_STARTS | _QUERY_STOPWORDS
+
+
 def normalize_claim(claim):
     """Clean common honorifics and resolve proper names using Wikipedia search."""
     normalized = _HONORIFIC_PREFIX.sub("", claim)
@@ -888,6 +901,8 @@ def normalize_claim(claim):
     for mention in _entity_mentions(normalized)[:2]:
         # A name with its own article is never replaced below, so it needs no (slow) search.
         if (known := wikilocal.get()) and known.has_title(re.sub(r"^the\s+", "", mention.strip(), flags=re.I)):
+            continue
+        if _part_of_longer_name(normalized, mention):
             continue
         try:
             matches = _cached_wikipedia_search(mention)
@@ -2589,7 +2604,10 @@ def _about_other_subject(claim, item):
     names = [name for name in names if " " in name] or names
     subject = _wikipedia_subject(claim, _TOPIC.get())
     if subject:
-        names.append(re.sub(r"\s*\([^)]*\)$", "", subject))
+        # A piece of the subject's own name is not a name: "Tatum" of "Tatum O'Neal" is not "Cameron Tatum".
+        subject = re.sub(r"\s*\([^)]*\)$", "", subject)
+        own_words = {word.casefold() for word in re.findall(r"\w+", subject)}
+        names = [name for name in names if not {w.casefold() for w in re.findall(r"\w+", name)} < own_words] + [subject]
     text = f"{item.get('_title', '')} {item['snippet']}"
     return bool(names) and not any(_mentions_term(text, name) for name in names if name)
 
