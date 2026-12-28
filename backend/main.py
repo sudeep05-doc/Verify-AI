@@ -11,9 +11,11 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import article as articles
+import chat
 import detector
 import mailer
 import language
+import llm
 import ocr
 import photos
 from auth import check_pw, hash_pw, throttle
@@ -88,6 +90,7 @@ def health():
         "photo_library": photos.status()["photos"],
         "wikipedia_local": {"snapshot": local.snapshot, "pages": local.pages} if local else None,
         "web_search": detector.WEB_SEARCH,
+        "chat_llm": llm.installed(),
     }
 
 
@@ -114,6 +117,7 @@ class LoginIn(BaseModel):
     password: str = Field(max_length=128)
 
 MIN_TEXT = 30
+MIN_CHAT_TEXT = 10     # "Earth is flat.": a short statement is normal in a conversation
 
 
 class PhotoInfoIn(BaseModel):
@@ -128,6 +132,8 @@ class VerifyIn(BaseModel):
     text: str | None = Field(default=None, max_length=8000)
     url: str | None = Field(default=None, max_length=2000)
     image: str | None = Field(default=None, max_length=7_200_000)   # a 5 MB image, base64-encoded
+    chat: bool = False        # sent from the chat page, where short statements are fine
+    question: str | None = Field(default=None, max_length=500)   # text is a drafted answer to this question
     caption: str | None = Field(default=None, max_length=2000)
     photo_info: PhotoInfoIn | None = None
 
@@ -578,8 +584,10 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
         url = (body.url or "").strip()
         text = (body.text or "").strip()
         image = body.image or ""
-        if not url and not image and len(text) < MIN_TEXT:
-            raise HTTPException(422, f"Please enter at least {MIN_TEXT} characters, or a news link.")
+        question = (body.question or "").strip()
+        shortest = MIN_CHAT_TEXT if body.chat else MIN_TEXT
+        if not url and not image and len(text) < shortest:
+            raise HTTPException(422, f"Please enter at least {shortest} characters, or a news link.")
         # Before the free-check count and the request limit: this uses up nothing.
         if not url and not image and language.uses_other_alphabet(text):
             raise HTTPException(422, f"{language.ENGLISH_ONLY} Please paste the English version of this news.")
@@ -587,11 +595,11 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
             raise HTTPException(422, f"{language.ENGLISH_ONLY} Please write the caption in English, "
                                      "or leave it empty to look for the photo only.")
         if u is None:
-            return verify_as_guest(url, text, request, response, db, image, body.caption, body.photo_info)
+            return verify_as_guest(url, text, request, response, db, image, body.caption, body.photo_info, question)
         throttle(f"verify:{u.id}", 6, 60)
         # Sync endpoint: runs in a worker thread.
         started = time.perf_counter()
-        kind, content, result, extra = _analyze(url, text, image, body.caption, body.photo_info)
+        kind, content, result, extra = _analyze(url, text, image, body.caption, body.photo_info, question)
         return check_out(_save_check(db, u, kind, content, result, extra, started))
     except HTTPException:
         raise
@@ -652,14 +660,51 @@ def _log_event(db: Session, **fields):
         db.rollback()
 
 
-def _analyze(url: str, text: str, image: str = "", caption: str | None = None, info: PhotoInfoIn | None = None):
+def _analyze(url: str, text: str, image: str = "", caption: str | None = None, info: PhotoInfoIn | None = None,
+             question: str = ""):
     """(kind, text checked, result, extra): extra is the article's final link or the image type."""
     if url:
         page, result = analyze_link(url)
         return "url", page.text, result, page.final_url
     if image:
         return analyze_image(image, caption or "", info)
+    if question:
+        return "text", question, answer_question(question, text), None
     return "text", text, analyze_text(text), None
+
+
+def _passages_for(question: str, found: list, drafted: str) -> list:
+    """[(source, text)] that may answer the question: what a search for it finds, then what the first check found."""
+    try:
+        searched = detector.question_passages(question, drafted)
+    except Exception:  # noqa: BLE001 - the first check's evidence is still there
+        logging.getLogger("verifyai").exception("Searching for a question failed")
+        searched = []
+    first = [(item["source"], item["snippet"]) for item in found if item.get("snippet")]
+    facts = [item for item in first if item[0].startswith("Wikidata:")]
+    return list({text: (source, text) for source, text in facts + searched + first}.values())
+
+
+def answer_question(question: str, drafted: str) -> dict:
+    """Check an answer the language model drafted from memory. Unless the evidence confirms it, the
+    draft is dropped: a guess must never be shown, saved or shared as if somebody had claimed it."""
+    result = analyze_text(drafted) if drafted != question else {}
+    if not result or answer_of(result)[1] != "real":
+        # The model's memory was wrong or empty: let it read the answer in the evidence, and check that.
+        found = [item for claim in result.get("claims") or [] for item in claim.get("evidence") or []]
+        about = "" if drafted == question else ", ".join(detector._entity_mentions(drafted)[:2])
+        answer = chat.read_answer(question, _passages_for(question, found, "" if drafted == question else drafted), about)
+        if answer and answer != drafted:
+            drafted, result = answer, analyze_text(answer)
+    if result and answer_of(result)[1] == "real":
+        result.update(question=question, reply=drafted)
+        return result
+    closest = next(({"source": item["source"], "url": item["url"], "quote": detector._quote(item["snippet"])}
+                    for claim in result.get("claims") or [] for item in claim.get("evidence") or []), None)
+    return {"verdict": "Uncertain", "probability": 0.0, "claims": [], "overall_verdict": "Not enough evidence",
+            "verdict_summary": "No confirmed answer", "fact_checks": [], "question": question, "closest": closest,
+            "plain": {"tone": "unclear", "answer": "Can't tell", "breakdown": "",
+                      "summary": "We couldn't confirm an answer to this question from trusted sources."}}
 
 
 IMAGE_NOTE = ("We checked the words, and whether the photo is in our library of fact-checked photos. "
@@ -767,7 +812,7 @@ def _apply_photo(result, words, matches):
 
 
 def verify_as_guest(url: str, text: str, request: Request, response: Response, db: Session, image: str = "",
-                    caption: str | None = None, info: PhotoInfoIn | None = None):
+                    caption: str | None = None, info: PhotoInfoIn | None = None, question: str = ""):
     """Free checks without an account: not saved to any history, limited per browser and IP."""
     status, keys = guest_status(request, response, db)
     if status["remaining"] <= 0:
@@ -775,7 +820,7 @@ def verify_as_guest(url: str, text: str, request: Request, response: Response, d
     ip = request.client.host if request.client else "unknown"
     throttle(f"verify:guest:{ip}", 6, 60)
     started = time.perf_counter()
-    kind, content, result, _ = _analyze(url, text, image, caption, info)
+    kind, content, result, _ = _analyze(url, text, image, caption, info, question)
     _record_timing(db, result, kind, started, guest=True)
     # Only successful checks count, so a broken link doesn't use up a free check.
     _count_guest_check(db, keys)
@@ -830,6 +875,46 @@ def _owned_result(db: Session, u: User | None, check_id: int | None, result_key:
 
 def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
+
+
+class ChatTurn(BaseModel):
+    role: str = Field(pattern="^(user|assistant)$")
+    text: str = Field(max_length=8000)
+
+
+class ChatIn(BaseModel):
+    message: str = Field(min_length=1, max_length=chat.MAX_MESSAGE)
+    turns: list[ChatTurn] = Field(default_factory=list, max_length=12)   # kept in the browser, not stored here
+    has_result: bool = False
+
+
+class ChatExplainIn(BaseModel):
+    check_id: int | None = None
+    result_key: str | None = Field(None, max_length=64)
+    question: str = Field(default="", max_length=500)
+
+
+def _chat_throttle(u: User | None, request: Request):
+    throttle(f"chat:{u.id if u else 'guest:' + _client_ip(request)}", 20, 60)
+
+
+@app.post("/api/chat/understand")
+def chat_understand(body: ChatIn, request: Request, u: User | None = Depends(optional_user)):
+    """What the visitor wants, and the full statement to check. The check itself is /api/verify."""
+    if language.uses_other_alphabet(body.message):
+        raise HTTPException(422, f"{language.ENGLISH_ONLY} Please write your message in English.")
+    _chat_throttle(u, request)
+    return chat.understand(body.message, [turn.model_dump() for turn in body.turns], body.has_result)
+
+
+@app.post("/api/chat/explain")
+def chat_explain(body: ChatExplainIn, request: Request, u: User | None = Depends(optional_user),
+                 db: Session = Depends(get_db)):
+    """A finished check in plain words. The result is read here, never taken from the browser."""
+    _chat_throttle(u, request)
+    _, out = _owned_result(db, u, body.check_id, body.result_key)
+    text, written = chat.explain(out, out["answer"], out["answer_tone"], body.question)
+    return {"text": text, "written_by_ai": written}
 
 
 class FeedbackIn(BaseModel):
@@ -954,6 +1039,10 @@ def recheck(cid: int, u: User = Depends(current_user), db: Session = Depends(get
             kind, content, result, extra = _analyze(first.url, "", "")
         elif first.kind == "image":
             kind, content, result, extra = _recheck_image(c, first)
+        elif (c.result or {}).get("question"):     # from the chat: the text is a question, not a claim
+            if not c.result.get("reply"):
+                raise HTTPException(422, "Please ask this question again in the chat.")
+            kind, content, result, extra = _analyze("", c.result["reply"], question=c.result["question"])
         else:
             kind, content, result, extra = _analyze("", first.content, "")
     except HTTPException:

@@ -67,7 +67,7 @@ def test_news_about_satire_is_not_satire(monkeypatch):
     ("The A.V. Club began in the backpages of the satirical newspaper in 1993.", False),
 ])
 def test_satire_admitted_on_the_about_page(about, admits, monkeypatch):
-    article._about_text.cache_clear()
+    article._read_about.cache_clear()
     asked = []
     monkeypatch.setattr(article, "fetch_html", lambda link, *a, **k: asked.append(link) or (link, f"<p>{about}</p>"))
     page = article.Article("https://x.example/a", "https://x.example/a", "x.example", about_url="https://x.example/about-us/")
@@ -159,3 +159,38 @@ def test_story_lead_skips_place_names_and_menu_lines():
     text = "Washington, D.C. \nSee more of our coverage in your search results.\nSenator Chuck Schumer moved 16 million dollars through a shell company, records show."
     assert detector.story_lead("Chuck Schumer's NASA Scam: $16 Million through NJ Shell Company", text).startswith("Senator Chuck Schumer")
     assert detector.story_lead("", "") == ""
+
+
+def _about_page(monkeypatch, replies):
+    """fetch_html gives these replies in turn; returns how often it was asked."""
+    article._read_about.cache_clear()
+    asked = []
+
+    def fetch(url, *_, **__):
+        asked.append(url)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return url, reply
+    monkeypatch.setattr(article, "fetch_html", fetch)
+    return asked
+
+
+def _timeout():
+    error = article.ArticleError("too slow")
+    error.__cause__ = article.httpx.ReadTimeout("too slow")
+    return error
+
+
+def test_a_failed_about_page_is_not_remembered(monkeypatch):
+    asked = _about_page(monkeypatch, [_timeout(), _timeout(), "<p>We are a satire website.</p>"])
+    assert article._about_text("https://joke.example/about/") == ""          # two tries, both too slow
+    assert "satire" in article._about_text("https://joke.example/about/")    # the next check asks again
+    assert "satire" in article._about_text("https://joke.example/about/")    # and a good answer is remembered
+    assert len(asked) == 3
+
+
+def test_a_site_that_blocks_us_is_asked_only_once(monkeypatch):
+    asked = _about_page(monkeypatch, [article.ArticleError("blocked")])
+    assert article._about_text("https://joke.example/about/") == ""
+    assert len(asked) == 1

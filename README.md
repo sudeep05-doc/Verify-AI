@@ -125,6 +125,22 @@ add what the post says. Three things happen (`analyze_image` in `backend/main.py
 - Not yet: deciding whether the **picture itself** is real, edited or AI-generated. Not finding a photo
   in the library does not mean it is genuine, and the result says so.
 
+## Chat (small language model on this computer)
+The `/chat` page lets people ask in their own words. A small language model, Qwen3-4B (Apache 2.0), runs locally
+through llama.cpp, so messages are not sent to any AI company.
+
+- `backend/chat.py` turns a message into one checkable statement. Code checks the rewording: if names, numbers or "not"
+  changed, the visitor's own words are used.
+- **The verdict always comes from the evidence check**, never from the language model. For an open question the model
+  drafts an answer, which is shown only when the evidence supports it.
+- The model then explains the result. An explanation with a number, name or verdict that isn't in the evidence is
+  replaced by fixed wording.
+- `backend/llm.py` starts `llama-server` on the first message, on a private port, and lets it sleep after 3 idle minutes
+  to free memory. If the program or model is missing, the chat still works with fixed wording.
+
+Setup: `brew install llama.cpp`, then put `Qwen3-4B-Q4_K_M.gguf` (2.5 GB, from the official `Qwen/Qwen3-4B-GGUF` page on
+Hugging Face) in `backend/llm_models/`. Turn it off with `CHAT_LLM=0`.
+
 ## Admin page
 
 `/admin` (also in the account menu) shows how the site is used and the answers people marked as wrong:
@@ -195,7 +211,7 @@ what visitors see until you publish.
 1. Work on a branch: `git checkout -b ui/my-change`.
 2. `scripts/dev.sh` starts the backend (port 8000) and the website (http://localhost:5173), both
    reloading as you edit, with their own test database `backend/dev.db` (the live `verify.db` is
-   never used). The live site keeps running. Ctrl+C stops both. A second backend needs about 3 GB
+   never used). The live site keeps running. Ctrl+C stops both. A second backend needs about 2 GB
    more memory.
 3. Merge to `main`, then `scripts/publish.sh`: it checks that the website builds and the backend
    starts (if not, nothing is restarted), restarts the live site (about 10-30 s offline), waits

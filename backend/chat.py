@@ -1,0 +1,374 @@
+"""The chat: a language model for the conversation, our evidence checker for the truth.
+
+1. understand(): what does the visitor want? "Is it bigger than the Moon?" becomes the full
+   statement "The Earth is bigger than the Moon." For an open question ("How tall is ...?") the
+   language model drafts an answer from memory, which is only a guess at this point.
+2. The statement goes through the normal check (detector.analyze): only evidence decides.
+3. explain(): the language model puts the evidence into plain words.
+
+The language model's own memory never reaches the visitor as a fact: a drafted answer is shown only
+if the evidence confirms it, and an explanation containing a number, a name or a verdict that is not
+in the evidence is thrown away for the plain wording we already have.
+"""
+import re
+
+import detector
+import llm
+import wikilocal
+
+MAX_MESSAGE = 8000
+LONG_TEXT = 220          # a pasted post or paragraph is checked exactly as written
+TURNS = 4                # earlier messages the model sees
+KINDS = ("claim", "question", "followup", "smalltalk")
+URL = re.compile(r"\bhttps?://[^\s<>\"']+|\bwww\.[^\s<>\"']+", re.I)
+
+HELLO = ("Hi! Tell me something you've heard, ask me a factual question, or paste a news link. "
+         "I'll look for evidence and show you where the answer comes from.")
+THANKS = "You're welcome! Send me anything else you'd like checked."
+ABOUT = ("I'm Verify AI. I look for evidence in Wikipedia, news reports and fact-checks, and compare it with what "
+         "you send me. If I can't find proof, I'll say so instead of guessing. I can't give opinions or predictions.")
+NOT_A_FACT = ("I can only check facts, so I can't help with that one. Try a statement such as "
+              "\u201cThe Eiffel Tower is in Paris\u201d, or paste a news link.")
+NO_LAST = "I don't have an earlier result to explain yet. Send me something to check first."
+NO_ANSWER = ("I couldn't work out an answer to check. If you've heard one, tell me and I'll look for evidence, "
+             "for example \u201cCanberra is the capital of Australia.\u201d")
+REPHRASE = "Please write that as a full statement, for example \u201cThe Earth orbits the Sun.\u201d"
+
+_THANKS = re.compile(r"^\W*(?:ok(?:ay)?\W+)?(?:thanks?|thank\s+you|thx|great|nice|cool|got\s+it|ok(?:ay)?)\b[\w\s]{0,20}\W*$", re.I)
+_HELLO = re.compile(r"^\W*(?:hi+|hey+|hello+|namaste|good\s+(?:morning|afternoon|evening))\b[\w\s]{0,20}\W*$", re.I)
+_ABOUT = re.compile(r"\b(?:who|what)\s+are\s+you\b|\bhow\s+do(?:es)?\s+(?:you|this|it)\s+work\b|\bwhat\s+can\s+you\s+do\b", re.I)
+_QUESTION = re.compile(
+    r"\?\s*$|^\W*(?:is|are|was|were|do|does|did|has|have|had|can|could|will|would|should|who|whom|whose|what|when|"
+    r"where|which|why|how|\w+n['\u2019]t)\b", re.I)
+_NO_APOSTROPHE = re.compile(r"\b(is|are|was|were|do|does|did|has|have|had|would|could|should)nt\b", re.I)
+_PREDICTION = re.compile(r"^\W*(?:who|what|when|where|which|how)\b.{0,60}\b(?:will|going\s+to)\b|\bshould\s+i\b", re.I)
+_WH = re.compile(r"^\W*(?:who|whom|whose|what|when|where|which|how)\b", re.I)
+_FOLLOWUP = re.compile(
+    r"^\W*(?:but\s+|and\s+|so\s+)?(?:why|how\s+(?:do\s+you\s+know|come|sure)|are\s+you\s+sure|explain|tell\s+me\s+more|more|"
+    r"(?:show\s+me\s+)?(?:the\s+)?(?:source|proof|evidence)s?|what\s+(?:is|are)\s+(?:the|your)\s+(?:source|proof|evidence)s?)"
+    r"\b[\w\s]{0,30}\W*$", re.I)
+
+_UNDERSTAND = """You prepare messages for a fact-checking engine. Reply with JSON only.
+kind:
+- "claim": the user states something, or asks whether something is true (yes/no question).
+- "question": the user asks for a fact (who, what, when, where, how many).
+- "followup": the user asks about the previous result (why, explain, source).
+- "smalltalk": greetings, opinions, advice, predictions, jokes, requests to write something.
+statement:
+- claim: the user's claim as ONE full sentence. Keep the user's meaning exactly, even if it is false. Never correct it. Replace words like it, he, she, they with the name from the conversation. Turn a yes/no question into a statement.
+- otherwise: "".
+Examples:
+"Is the Earth larger than the Sun?" -> {"kind":"claim","statement":"The Earth is larger than the Sun."}
+"einstein invented the telephone right?" -> {"kind":"claim","statement":"Albert Einstein invented the telephone."}
+"Isn't the moon made of cheese" -> {"kind":"claim","statement":"The Moon is made of cheese."}
+Conversation about the Taj Mahal, then "was it built in 1700?" -> {"kind":"claim","statement":"The Taj Mahal was built in 1700."}
+"When did India become independent?" -> {"kind":"question","statement":""}
+"Which phone should I buy?" -> {"kind":"smalltalk","statement":""}"""
+_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["kind", "statement"], "properties": {
+    "kind": {"type": "string", "enum": list(KINDS)}, "statement": {"type": "string", "maxLength": 300}}}
+
+_ANSWER = """Answer the question with ONE short full sentence that names its subject, for example:
+"When did India become independent?" -> India became independent in 1947.
+If the question says it, he, she or they, use the name from the conversation. If you don't know, reply only: UNKNOWN"""
+
+_READ = """Answer the question using ONLY the passages. Reply with ONE short full sentence that names its subject and
+keeps numbers, dates and units exactly as written, for example:
+"When did India become independent?" -> India became independent on 15 August 1947.
+Never use your own memory. If the passages don't say it, reply only: UNKNOWN"""
+
+_EXPLAIN = """You explain the result of a fact-check to an ordinary person in simple English.
+Write 2 or 3 short sentences. Use ONLY the evidence given. Never add facts, numbers or names from your own memory.
+The result is already decided: never change it or doubt it. Say which source shows it. No lists, no links, no headings."""
+
+_WORD = re.compile(r"[^\W\d_]+(?:['\u2019][a-z]+)?", re.U)
+_POINTS_BACK = re.compile(r"\b(?:it|its|he|she|they|him|her|his|their|them|there)\b", re.I)
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+_ORDINARY = {word.casefold() for word in (
+    "a an the this that these those it he she they we you i in on at by for from to of and but or so if as is are was "
+    "were be been has have had not no yes there here however according also because since while although both only "
+    "wikipedia wikidata google news source sources evidence claim statement result fact facts true false").split()}
+
+
+def _numbers(text):
+    return {number.replace(",", "").rstrip(".") for number in _NUMBER.findall(text or "")}
+
+
+def _names(text):
+    """Capitalised words that are not just the start of a sentence."""
+    names = set()
+    for match in _WORD.finditer(text or ""):
+        word = match.group().split("'")[0].split("\u2019")[0]
+        if word[:1].isupper() and word.casefold() not in _ORDINARY:
+            before = text[:match.start()].rstrip(" \"'\u201c\u2018(")
+            if before and before[-1] not in ".!?:\n":
+                names.add(word.casefold())
+    return names
+
+
+def _words(text):
+    return {word.casefold().split("'")[0].split("\u2019")[0] for word in _WORD.findall(text or "")}
+
+
+# Words around a claim that are not part of it: "I heard on WhatsApp that ... is it real?"
+_CHATTY = {detector._stem(word) for word in (
+    "please check verify tell say said says heard hear read saw seen think thought know wonder wondering someone somebody "
+    "friend people everyone whatsapp facebook instagram twitter youtube post message forwarded really actually right "
+    "correct real fake true false truth just hey hi hello can could you me my do does did isn aren wasn weren doesn didn "
+    "don hasn haven am im ive claim fact statement about ok okay well now what whether would like").split()}
+_NOT = re.compile(r"\b(?:not|no|never|none|nobody|cannot|\w+n['\u2019]t)\b", re.I)
+_TAG = re.compile(r"^\W*\w+n['\u2019]?t\b|,?\s*\b\w+n['\u2019]?t\s+(?:it|he|she|they|that|we|you)\s*\?*\s*$", re.I)  # "Isn't ...", "..., isn't it?"
+
+
+def _in_order(statement, message):
+    """Do the words both share come in the same order? "Is the Earth larger than the Sun?" must not
+    become "The Sun is larger than the Earth"."""
+    order = lambda text: list(dict.fromkeys(
+        detector._stem(word.casefold()) for word in _WORD.findall(text) if word.casefold() not in _ORDINARY))
+    ours, theirs = order(statement), order(message)
+    return [word for word in ours if word in theirs] == [word for word in theirs if word in ours]
+
+
+def _keeps_the_claim(statement, message, before=""):
+    """Did the rewritten claim keep the visitor's own words, numbers and "not"? A model that "corrects" a
+    false claim would make us check something the visitor never said. before: the earlier messages, whose
+    names may replace "it" or "he"."""
+    ordinary = {detector._stem(word) for word in _ORDINARY}
+    stems = lambda text: {detector._stem(word) for word in _words(text)} - ordinary
+    used, said = stems(statement), stems(message) - _CHATTY
+    if not used or _numbers(statement) - _numbers(message + " " + before) or _numbers(message) - _numbers(statement):
+        return False
+    if bool(_NOT.search(statement)) != bool(_NOT.search(_TAG.sub(" ", message))):
+        return False
+    limits = lambda text: set(re.findall(detector._QUALIFIERS, text.casefold()))
+    if limits(statement) != limits(message):
+        return False
+    # Nothing the visitor said may go missing, and at most a first name may be added
+    # ("einstein" -> "Albert Einstein"): "in Rome" must not turn into "in Paris".
+    missing, added = said - used, used - said - stems(before)
+    if len(missing) == len(added) == 1 and re.search(r"\b(?:did|does|do)\b", message, re.I):
+        # "Did India win ...?" -> "India won ...": the same verb, never a name.
+        (old,), (new,) = missing, added
+        written = [word for word in _WORD.findall(statement) if detector._stem(word.casefold()) == new]
+        if old[:1] == new[:1] and written and written[0].islower():
+            return True
+    return not missing and len(added) <= 1
+
+
+_ENDING = re.compile(r"\s*,?\s*\b(?:right|correct|true|yes|no|ok(?:ay)?|huh|eh|is\s+(?:it|that|this)\s+(?:true|right|correct|real)|"
+                     r"(?:is|are|was|were|do|does|did|has|have|had|can|will|would)n['\u2019]?t\s+(?:it|he|she|they|that|we|you))\s*\?+\s*$", re.I)
+_OPENING = re.compile(r"^\W*(?:(?:so|well|and|but|hey|hi|ok(?:ay)?|then|now)\b[\s,]+)+(?=\w)", re.I)
+_STARTS_AS_QUESTION = re.compile(
+    r"^\W*(?:is|are|was|were|do|does|did|has|have|had|can|could|will|would|should|isn['\u2019]?t|aren['\u2019]?t|wasn['\u2019]?t|didn['\u2019]?t|"
+    r"doesn['\u2019]?t|who|what|when|where|which|why|how)\b", re.I)
+
+
+def _tidy(statement):
+    """"So the Earth orbits the Moon, right?" -> "The Earth orbits the Moon." A leftover "right?" hides the claim
+    from the evidence check."""
+    text = _OPENING.sub("", statement.strip())
+    cut = _ENDING.sub("", text)
+    if cut != text:
+        text = cut.rstrip(" ,.") + "."
+    return text[:1].upper() + text[1:]
+
+
+def _with_names(statement, message):
+    """"Leonardo da Vinci painted the mona lisa." -> "... the Mona Lisa." for a message typed without capitals, so
+    the painting's own article is found. Only phrases Wikipedia itself writes as a name: not "capital city"."""
+    local = wikilocal.get()
+    if not local or message != message.lower():
+        return statement
+    words = re.split(r"(\W+)", statement)        # words at even places, what stands between them at odd ones
+    count, start = (len(words) + 1) // 2, 0
+    plain = lambda word: not word.islower() or word in _ORDINARY or word in detector._QUERY_STOPWORDS
+    while start < count:
+        for size in range(min(5, count - start), 1, -1):
+            first, last = 2 * start, 2 * (start + size - 1)
+            phrase = "".join(words[first:last + 1])
+            if plain(words[first]) or plain(words[last]) or not re.fullmatch(r"[a-z'’ -]+", phrase):
+                continue
+            title = local.title_of(phrase)
+            if title.casefold() == phrase and title.split()[-1][:1].isupper():
+                words[first:last + 1] = [title] + [""] * (last - first)
+                start += size - 1
+                break
+        start += 1
+    return "".join(words)
+
+
+def _history(turns):
+    return [{"role": "assistant" if turn["role"] == "assistant" else "user", "content": turn["text"][:300]}
+            for turn in turns[-TURNS:] if turn["text"].strip()]
+
+
+def understand(message, turns=(), has_result=False):
+    """{"kind": "link" | "claim" | "question" | "followup" | "say", "statement": str, "reply": str}"""
+    say = lambda text: {"kind": "say", "statement": "", "reply": text}
+    message = re.sub(r"[ \t]+", " ", message).strip()
+    message = _NO_APOSTROPHE.sub(r"\1n't", message)
+    link = URL.search(message)
+    if link:
+        return {"kind": "link", "statement": link.group().rstrip(".,;:!?)"), "reply": ""}
+    if _HELLO.match(message):
+        return say(HELLO)
+    if _THANKS.match(message):
+        return say(THANKS)
+    if _ABOUT.search(message) and len(message) < 60:
+        return say(ABOUT)
+    if _FOLLOWUP.match(message):
+        return {"kind": "followup", "statement": "", "reply": ""} if has_result else say(NO_LAST)
+    if len(message) >= LONG_TEXT:
+        return {"kind": "claim", "statement": message, "reply": ""}
+    if _PREDICTION.search(message):
+        return say(NOT_A_FACT)
+    asks = bool(_QUESTION.search(message))
+    try:
+        # The conversation is quoted inside one message, so it reads as data and not as instructions.
+        before = "\n".join(f"{turn['role']}: {turn['content']}" for turn in _history(turns))
+        out = llm.ask([{"role": "system", "content": _UNDERSTAND},
+                       {"role": "user", "content": f"Conversation so far:\n{before or '(none)'}\n\nNew message:\n{message}"}],
+                      _SCHEMA, max_tokens=120)
+        kind, statement = out["kind"], _tidy(out["statement"])
+    except (llm.Unavailable, KeyError, AttributeError, TypeError):
+        return say(REPHRASE) if asks and _tidy(message).endswith("?") else {
+            "kind": "claim", "statement": _tidy(message), "reply": ""}
+    if kind in ("claim", "question"):
+        # "Is ...?" asks about the visitor's own claim; "Who ...?" asks for a fact.
+        kind = "question" if _WH.match(message) else "claim"
+    if kind == "claim":
+        earlier = " ".join(turn["text"] for turn in turns[-TURNS:])
+        if not (_keeps_the_claim(statement, message, earlier) and _in_order(statement, message)):
+            statement = _tidy(message)      # "so the Earth is flat, right?" is a statement without its ending
+            if statement.endswith("?") or (asks and _STARTS_AS_QUESTION.match(statement)):
+                return say(REPHRASE)
+        return {"kind": "claim", "statement": _with_names(statement, message), "reply": ""}
+    if kind == "question":
+        # Without an answer from memory, the evidence itself is searched for one (main.answer_question).
+        return _draft_answer(message, before) or (
+            say(NO_ANSWER) if _POINTS_BACK.search(message) else {"kind": "question", "statement": message, "reply": ""})
+    if kind == "followup":
+        return {"kind": "followup", "statement": "", "reply": ""} if has_result else say(NO_LAST)
+    return say(NOT_A_FACT)
+
+
+def _draft_answer(question, before):
+    """The model's own answer, from memory: only something to check, never shown before it is confirmed."""
+    try:
+        answer = llm.ask([{"role": "system", "content": _ANSWER}, {
+            "role": "user", "content": f"Conversation so far:\n{before or '(none)'}\n\nQuestion: {question}"}], max_tokens=60)
+    except llm.Unavailable:
+        return None
+    answer = _with_names(_full_answer(question, answer.strip().strip('"').split("\n")[0]), question)
+    return {"kind": "question", "statement": answer, "reply": ""} if answer else None
+
+
+def read_answer(question, passages, about=""):
+    """An answer the model reads in the evidence, or "". Still only something to check: numbers and names
+    that are not in the passages are refused here, and the evidence check then decides."""
+    text = "\n".join(f"- {source}: {snippet[:700]}" for source, snippet in passages[:5])
+    if not text:
+        return ""
+    about = f"\n(The question is about: {about})" if about and _POINTS_BACK.search(question) else ""
+    try:
+        answer = llm.ask([{"role": "system", "content": _READ},
+                          {"role": "user", "content": f"Passages:\n{text}\n\nQuestion: {question}{about}"}], max_tokens=70)
+    except llm.Unavailable:
+        return ""
+    answer = _with_names(_full_answer(question, answer.strip().strip('"').split("\n")[0]), question)
+    known = text + " " + question + " " + about
+    return "" if _numbers(answer) - _numbers(known) or _names(answer) - _words(known) else answer
+
+
+_MEASURES = {
+    "tall": r"tall|high|height", "high": r"high|tall|height|elevation|altitude", "deep": r"deep|depth", "long": r"long|length|lasted|years?|days?|hours?|minutes?",
+    "wide": r"wide|width|breadth", "far": r"far|distance|away|from", "heavy": r"heavy|weigh\w*|weight|mass", "old": r"old|age|aged|years?|born|built",
+}
+
+
+def _full_answer(question, answer):
+    """The drafted answer as a statement that can be checked, or "". A bare "William Shakespeare." says
+    nothing: any page about him would "confirm" it, so it becomes "William Shakespeare wrote Hamlet."."""
+    answer = re.sub(r"[*_`]+", "", answer).strip()
+    if "UNKNOWN" in answer.upper() or answer.endswith("?") or not answer:
+        return ""
+    how = re.match(r"\W*how\s+(\w+)", question, re.I)
+    if how and how.group(1).casefold() in _MEASURES:
+        # "How deep ...?" is not answered by "2550 km in length".
+        named = {asked for asked, words in _MEASURES.items() if re.search(rf"\b(?:{words})\b", answer, re.I)}
+        if named and how.group(1).casefold() not in named:
+            return ""
+    ordinary = {detector._stem(word) for word in _ORDINARY}
+    asked = {detector._stem(word) for word in _words(_WH.sub("", question))} - ordinary - _CHATTY
+    if asked & {detector._stem(word) for word in _words(answer)}:
+        return answer
+    thing = re.match(r"^\W*(?:who|what|which)\s+(is|are|was|were)\s+(the\s+.+?)\W*$", question, re.I)
+    if thing and len(answer.split()) <= 6:      # "who is the author of Hamlet?" -> "The author of Hamlet is ..."
+        return f"{thing.group(2)[:1].upper()}{thing.group(2)[1:]} {thing.group(1).lower()} {answer.rstrip('.')}."
+    verb = re.match(r"^\W*who\s+(?!(?:is|are|was|were|do|does|did|has|have|had)\b)(\w+\s+.+?)\W*$", question, re.I)
+    return f"{answer.rstrip('.')} {verb.group(1)}." if verb and len(answer.split()) <= 6 else ""
+
+
+def _quotes(result):
+    """[(source, text)] behind the answer, the deciding quote first."""
+    found = []
+    for claim in result.get("claims") or []:
+        told = claim.get("explanation") or {}
+        if told.get("quote"):
+            found.append((told.get("source") or "Source", told["quote"]))
+        for item in claim.get("evidence") or []:
+            if item.get("stance") == claim.get("label") and item.get("snippet"):
+                found.append((item["source"], item["snippet"][:350]))
+    for item in result.get("fact_checks") or []:
+        if item.get("title"):
+            found.append((item.get("name") or "Fact-check", item["title"]))
+    seen, unique = set(), []
+    for source, text in found:
+        if text[:80] not in seen:
+            seen.add(text[:80])
+            unique.append((source, text))
+    return unique[:4]
+
+
+_SAYS_TRUE = re.compile(r"\b(?:is|are|was|were)\s+(?:\w+\s+)?(?:true|correct|accurate|right|confirmed|real)\b", re.I)
+_SAYS_FALSE = re.compile(r"\b(?:is|are|was|were)\s+(?:\w+\s+)?(?:false|incorrect|wrong|untrue|fake|inaccurate)\b|"
+                         r"\b(?:not|n't)\s+(?:true|correct|accurate|right|real)\b", re.I)
+
+
+def _grounded(text, allowed, tone):
+    """Only numbers and names from the evidence, and no verdict other than ours."""
+    if _numbers(text) - _numbers(allowed) or _names(text) - _words(allowed) or URL.search(text):
+        return False
+    says_false = bool(_SAYS_FALSE.search(text))
+    says_true = bool(_SAYS_TRUE.search(_SAYS_FALSE.sub(" ", text)))
+    return not (tone == "real" and says_false or tone == "fake" and says_true
+                or tone not in ("real", "fake") and (says_true or says_false))
+
+
+def plain_words(result):
+    """The explanation without a language model."""
+    summary = (result.get("plain") or {}).get("summary") or ""
+    reasons = [(claim.get("explanation") or {}).get("why") for claim in result.get("claims") or []]
+    text = summary or next((reason for reason in reasons if reason), "")
+    return text or "We couldn't find a trusted source that confirms or denies this."
+
+
+def explain(result, answer, tone, question=""):
+    """(text, written by the language model?) for a finished check."""
+    quotes, plain = _quotes(result), plain_words(result)
+    if not quotes or tone not in ("real", "fake", "mixed"):
+        return plain, False      # nothing found: there is nothing to explain, only a chance to invent
+    claims = " ".join(claim.get("claim", "") for claim in result.get("claims") or [])[:600]
+    evidence = "\n".join(f"- {source}: \"{text}\"" for source, text in quotes)
+    if result.get("reply"):     # the answer to a question is shown above this text
+        about = (f"Question: {result.get('question', '')}\nAnswer, already shown to the user: {result['reply']}\n"
+                 "Result: the evidence confirms this answer. Don't repeat the answer and don't call it a claim: say what the sources say.")
+    else:
+        about = f"Claim: {claims}\nResult: {answer}"
+    facts = f"{about}\nEvidence:\n{evidence}"
+    asked = f"\n\nThe user now asks: {question[:300]}" if question else ""
+    try:
+        text = llm.ask([{"role": "system", "content": _EXPLAIN}, {"role": "user", "content": facts + asked}], max_tokens=160)
+    except llm.Unavailable:
+        return plain, False
+    text = re.sub(r"[*_#`]+", "", text).strip()
+    return (text, True) if _grounded(text, facts, tone) else (plain, False)

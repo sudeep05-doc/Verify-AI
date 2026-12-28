@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom'
 import { Icon, Pill } from '../ui.jsx'
 
 const REPO = 'https://github.com/sudeep05-doc/Verify-AI'
-const UPDATED = '20 December 2026'
+const UPDATED = '28 December 2026'
 
 function Page({ icon, label, title, intro, children }) {
   return (
@@ -83,6 +83,14 @@ export function Methodology() {
           Not finding a photo doesn't mean it is genuine: new photos usually have no fact-check yet. We can't yet tell whether a picture is real, edited or AI-made.</p>
       </Section>
 
+      <Section title="The chat">
+        <p>In the <Link to="/chat">chat</Link>, a small AI language model (Qwen3-4B) works out what you're asking and explains the result in plain words.
+          It <b>never decides</b> what's true: the answer always comes from the same evidence check described above.</p>
+        <p>If you ask an open question, the language model suggests an answer from memory. We show it only if the evidence confirms it.
+          We also throw away an explanation that mentions a number, name or verdict the evidence doesn't contain, and use fixed wording instead.
+          The language model can still misread a message, so check the statement shown above each answer.</p>
+      </Section>
+
       <Section title="How accurate is it?">
         <p>On 500 held-out claims from the FEVER benchmark (never used for tuning), the overall score (macro-F1) is <b>0.66</b>.
           It gives a firm answer for about half of the claims, and when it does, it is right about <b>8 times in 10</b>.
@@ -119,6 +127,7 @@ export function Privacy() {
             the day it was taken and the program that saved it. We never read the photo's location. If you share a result, the day and program are left out.</li>
           <li><b>Our photo library</b> holds photos' measurements from public fact-check articles, not the pictures, and nothing from your uploads.</li>
           <li><b>Feedback</b>: your 👍/👎, any comment, and the text of that check, so we can find and fix wrong answers.</li>
+          <li><b>Chat</b>: the conversation stays in your browser tab and is gone when you close it. If you're logged in, each check made in the chat is saved to your History like any other.</li>
           <li><b>Share links</b>: if you share a result, a copy of that result is public to anyone with the link.</li>
           <li><b>Contact messages</b>: your name, email and message, used only to answer you.</li>
           <li><b>Usage counts</b>: for each check, its kind, time taken and the answer shown, with no text, to keep the site running well.</li>
@@ -136,6 +145,7 @@ export function Privacy() {
         <p>No advertising or tracking cookies, and no analytics services.</p>
       </Section>
       <Section title="Services we contact">
+        <p>The chat's language model runs on our own computer, so your messages are not sent to any AI company.</p>
         <p>When our local Wikipedia copy isn't enough, short search phrases taken from your claims are sent to Wikipedia, Wikidata and Google News
           to find evidence. For news links, we fetch the article from its website. Your name and email are never sent to these services.</p>
       </Section>
