@@ -9,3 +9,4 @@ __pycache__/
 backend/static/
 logs/
 backend/nli_models/
+backend/llm_models/

@@ -134,11 +134,20 @@ def _about_link(html, url):
 
 
 @lru_cache(maxsize=512)
+def _read_about(about_url):
+    return _visible_text(_without_menus(fetch_html(about_url)[1]))
+
+
 def _about_text(about_url):
-    try:
-        return _visible_text(_without_menus(fetch_html(about_url)[1]))
-    except ArticleError:
-        return ""
+    """The About page's text, or "". A page that timed out is tried once more, and a failure is never remembered
+    as an empty page: one slow moment would otherwise hide a satire site until the server restarts."""
+    for _ in range(2):
+        try:
+            return _read_about(about_url)
+        except ArticleError as error:
+            if not isinstance(error.__cause__, httpx.HTTPError):
+                break       # blocked, or no such page: asking again would not help
+    return ""
 
 
 def admits_satire(page):

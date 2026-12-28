@@ -172,6 +172,11 @@ _DIRECTIONAL = re.compile(
     r"(?P<prep>into|to)\s+(?P<b>[^,;.]+?)(?=\s*(?:[,;.]|$|\s+(?:and|which|while|by|in|for)\b))",
     re.I,
 )
+# "The Earth orbits the Moon", "Mars is larger than Venus": true one way round only.
+_ONE_WAY = re.compile(
+    r"^(?P<a>[^,;]+?)\s+(?:(?:is|are|was|were)\s+(?:\w+\s+)?(?!(?:other|rather)\b)(?:\w+er|more\s+\w+|less\s+\w+)\s+than|"
+    r"orbit(?:s|ed)?|(?:revolves?|revolved|circles?|goes|moves)\s+a?round)\s+"
+    r"(?P<b>[^,;.]+?)(?=\s*(?:[,;.?!]|$|\s+(?:and|which|while|by|in|on|at|for|during|every|once|to|with)\b))", re.I)
 # Paragraph topic for the claim being verified (set by analyze()).
 _TOPIC = contextvars.ContextVar("claim_topic", default="")
 # Domain of an article being checked from a link: it must never count as evidence for itself.
@@ -323,13 +328,26 @@ _QUERY_STOPWORDS = {
 }
 
 
+# On a Mac, PyTorch otherwise reserves graphics memory 1 GB at a time and keeps it. Smaller blocks need about
+# 1.8 GB instead of 2.9 GB for the three models, at the same speed. Read when the first model is loaded.
+os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.15")
+
+
+def _half_precision():
+    """On a Mac's graphics chip, half precision gives the same answers and lets the three models share one
+    1 GB block of memory instead of two. Processors without it keep each model's own setting."""
+    import torch
+
+    return {"dtype": torch.float16} if torch.backends.mps.is_available() else {}
+
+
 def _style_classifier():
     global _style_clf
     with _model_lock:
         if _style_clf is None:
             from transformers import pipeline
 
-            _style_clf = pipeline("text-classification", model=TEXT_MODEL)
+            _style_clf = pipeline("text-classification", model=TEXT_MODEL, **_half_precision())
         return _style_clf
 
 
@@ -345,10 +363,10 @@ def _nli_classifier():
 
         if WIKI_NLI_MODEL and _active_nli_model() == WIKI_NLI_MODEL:
             if _wiki_nli_clf is None:
-                _wiki_nli_clf = pipeline("text-classification", model=WIKI_NLI_MODEL, top_k=None)
+                _wiki_nli_clf = pipeline("text-classification", model=WIKI_NLI_MODEL, top_k=None, **_half_precision())
             return _wiki_nli_clf
         if _nli_clf is None:
-            _nli_clf = pipeline("text-classification", model=NLI_MODEL, top_k=None)
+            _nli_clf = pipeline("text-classification", model=NLI_MODEL, top_k=None, **_half_precision())
         return _nli_clf
 
 
@@ -801,13 +819,74 @@ def _fix_simple_grammar(claim):
     return re.sub(r"\b(is|was)\s+died\b", "has died", claim, flags=re.I)
 
 
+_NAME_THEN_YEAR = re.compile(r"\b((?:[A-Za-z]+\s+){1,4}[A-Za-z]+)\s+(1[89]\d\d|20\d\d)\b")
+_DATED_NAME = re.compile(r"\b(?:1[89]\d\d|20\d\d)(?:\s+[A-Za-z]+){2,5}")
+
+
+def _dated_event_page(claim):
+    """The article about the event a claim dates: "the 1983 Cricket World Cup", "FIFA World Cup 2014". The year
+    is part of the name, so a search for "Cricket World Cup" alone finds other years or nothing useful."""
+    local = wikilocal.get()
+    if not local:
+        return None
+    names = []
+    for match in _DATED_NAME.finditer(claim):
+        words = match.group().split()
+        names += [" ".join(words[:size]) for size in range(len(words), 2, -1)]
+    for match in _NAME_THEN_YEAR.finditer(claim):
+        words = match.group(1).split()
+        names += [f"{match.group(2)} {' '.join(words[start:])}" for start in range(len(words) - 1)]
+    for name in names:
+        if page := _page_titled(name):
+            return page
+    return None
+
+
+_NAMED_ANSWER = re.compile(
+    r"^The\s+(?P<role>[^,;]+?\s+(?:of|in)\s+[^,;]+?)\s+(?:is|was)\s+(?:the\s+)?(?P<name>[A-Z][\w.'\u2019-]*(?:\s+[A-Z][\w.'\u2019-]*){0,4})\W*$")
+
+
+def _page_titled(name):
+    local = wikilocal.get()
+    title = local.title_of(name) if local and name else ""
+    if not title or _DISAMBIGUATION.search(title):
+        return None
+    return next((parts for parts in map(_search_result_parts, _cached_wikipedia_search(title))
+                 if parts[2] and parts[0].casefold() == title.casefold()), None)
+
+
+def _answer_page(claim):
+    """"The first president of India was Rajendra Prasad": his own article says so, and the claim opens
+    with his office, which has none."""
+    match = _NAMED_ANSWER.match(claim)
+    return _page_titled(match.group("name").rstrip(".")) if match else None
+
+
+def _capitalized_event(claim):
+    """"India won the 1983 cricket world cup" -> "... 1983 Cricket World Cup", when Wikipedia has that article:
+    a name typed in small letters is otherwise not seen as a name."""
+    local, match = wikilocal.get(), _DATED_NAME.search(claim)
+    if not local or not match or match.group() != match.group().lower():
+        return claim
+    words = match.group().split()
+    for size in range(len(words), 2, -1):
+        name = " ".join(words[:size])
+        title = local.title_of(name)
+        if title:
+            return claim[:match.start()] + title + claim[match.start() + len(re.match(r"\s+".join(words[:size]), match.group()).group()):]
+    return claim
+
+
 def normalize_claim(claim):
     """Clean common honorifics and resolve proper names using Wikipedia search."""
     normalized = _HONORIFIC_PREFIX.sub("", claim)
     normalized = _HONORIFIC_SUFFIX.sub("", normalized)
-    normalized = re.sub(r"\s+", " ", normalized).strip()
+    normalized = _capitalized_event(re.sub(r"\s+", " ", normalized).strip())
 
     for mention in _entity_mentions(normalized)[:2]:
+        # A name with its own article is never replaced below, so it needs no (slow) search.
+        if (known := wikilocal.get()) and known.has_title(re.sub(r"^the\s+", "", mention.strip(), flags=re.I)):
+            continue
         try:
             matches = _cached_wikipedia_search(mention)
         except (httpx.HTTPError, ValueError, KeyError) as error:
@@ -831,7 +910,8 @@ def normalize_claim(claim):
                 and set(re.findall(r"\d+", title)) <= set(re.findall(r"\d+", core))
                 and title.casefold() not in normalized.casefold()   # no "The The Bassoon King"
                 # "New York" is a name of its own, not short for "New Kingston, New York".
-                and ", " not in title and not (local and len(core.split()) > 1 and local.has_title(core))):
+                # and "The Earth" has its own article: it is not short for "Hollow Earth".
+                and ", " not in title and not (local and local.has_title(core))):
             normalized = re.sub(re.escape(core), title, normalized, count=1, flags=re.I)
 
     return _fix_simple_grammar(re.sub(r"\s+", " ", normalized).strip())
@@ -1272,6 +1352,53 @@ def _strongest_sentence(claim, title, sentences, keyword_scores, joined):
     return joined
 
 
+_COMPARED_SIZE = re.compile(
+    r"\b(?:larger|bigger|smaller|taller|shorter|heavier|lighter|longer|wider|deeper|higher)\s+than\s+(?:the\s+)?"
+    r"(?P<b>[^,;.?!]+)", re.I)
+_SIZE_WORDS = re.compile(
+    r"\b(?:diameter|radius|size|mass|height|length|area|volume|times|larger|largest|bigger|smaller|smallest|taller|"
+    r"tallest|heavier|longer|longest|deeper|higher|highest)\b", re.I)
+
+
+OPENING_SENTENCES = 12
+_WON = re.compile(r"\b(?:won|wins?|winners?|winning|champions?|victor(?:y|s|ious)|defeat(?:ed|ing)|beat)\b", re.I)
+_LENGTH_GIVEN = re.compile(r"\d\s*(?:-\s*)?(?:m|km|cm|mm|ft|feet|foot|metres?|meters?|kilomet\w+|miles?|inch\w*)\b", re.I)
+_NUMBER_GIVEN = re.compile(r"\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|no)\b", re.I)
+
+
+def question_passages(question, drafted=""):
+    """[(source, text)] for a question: the sentences of the best pages that share its words, and hold a date
+    for "when" or a number for "how many". drafted: an unconfirmed answer; the names in it are looked up too,
+    because people type "who was the first president of india?" without capitals."""
+    asked = re.sub(r"^\W*(?:who|whom|whose|what|which|when|where|why|how)\b(?:\s+(?:is|are|was|were|do|does|did|has|have|had))?\s*",
+                   "", question.strip(), flags=re.I).rstrip("?!. ")
+    subject = _wikipedia_subject(f"{asked[:1].upper()}{asked[1:]}.", "") or _wikipedia_subject(drafted, "")
+    wanted = {_stem(word) for word in _content_words(asked)}
+    needs = (_YEAR if re.match(r"\W*(?:when|(?:in\s+)?(?:what|which)\s+year)\b", question, re.I) else
+             _LENGTH_GIVEN if re.match(r"\W*how\s+(?:tall|high|long|deep|far|wide)\b", question, re.I) else
+             _NUMBER_GIVEN if re.match(r"\W*how\s+(?:many|much|old|big|large|fast|heavy)\b|.*\bpopulation\b", question, re.I)
+             else None)
+    pages = _wikipedia_pages(question, subject, _build_retrieval_query(question), subject, asked)
+    named_pages = [_page_titled(re.sub(r"^the\s+", "", name, flags=re.I)) for name in _entity_mentions(drafted)[:3]]
+    named_pages += [_answer_page(drafted), _dated_event_page(drafted), _dated_event_page(question)]
+    pages = list({page[2]: page for page in [*filter(None, named_pages), *pages]}.values())[:4]
+    passages = []
+    texts = {page_id: text for page_id, _, _, text in _cached_wikipedia_page_extracts(tuple(p[2] for p in pages))} if pages else {}
+    for title, _, page_id in pages:
+        named = {_stem(word) for word in _content_words(title)}
+        ranked = []
+        for position, sentence in enumerate(_split_evidence_sentences(texts.get(page_id, ""))):
+            shared = wanted & ({_stem(word) for word in _content_words(sentence)} | named)
+            score = len(shared - named) + 0.25 * len(shared & named) + (1.0 if needs and needs.search(sentence) else 0)
+            # The opening sums the subject up; deep inside, "won the tournament" may be about a qualifier.
+            score += 1.0 if position == 0 else 0.75 if position < OPENING_SENTENCES else 0
+            ranked.append((-score, position, sentence))
+        best = sorted(sorted(ranked)[:4], key=lambda item: item[1])
+        if best:
+            passages.append((f"Wikipedia: {title}", " ".join(sentence for _, _, sentence in best)))
+    return passages
+
+
 def _best_page_passage(claim, title, extract):
     """Return (score, premise) built from the page's 1-3 best-matching whole sentences.
 
@@ -1280,6 +1407,9 @@ def _best_page_passage(claim, title, extract):
     are long: crediting the title everywhere let short unrelated sentences win.)
     """
     has_amounts = FEATURES["amount_check"] and bool(quantities.find_quantities(claim))
+    won = bool(_WON.search(claim) and re.match(r"(?:1[89]|20)\d\d\s", title))
+    compared = _COMPARED_SIZE.search(claim)
+    other = {_stem(word) for word in _content_words(compared.group("b"))} if compared else set()
     scored = []
     for position, sentence in enumerate(_split_evidence_sentences(extract)):
         lead = position < LEAD_SENTENCES
@@ -1292,6 +1422,12 @@ def _best_page_passage(claim, title, extract):
         # a time span) is shown and checked even if it shares few other words.
         if has_amounts and quantities.compare(claim, sentence, title):
             score += 1.0
+        # The article on a cup or an election: who won it is said in its opening.
+        if won and position < OPENING_SENTENCES and _WON.search(sentence):
+            score += 0.6
+        # "larger than the Earth": "Its diameter is 109 times that of Earth" says it in other words.
+        if other and _SIZE_WORDS.search(sentence) and other <= {_stem(w) for w in _content_words(sentence)}:
+            score += 0.6
         if score > 0:
             scored.append((score, position, _resolve_lead_pronouns(sentence, title) if lead else sentence))
     if not scored:
@@ -1333,7 +1469,8 @@ def _wikipedia_pages(claim, subject, *queries):
                 title.strip().casefold() == subject.strip().casefold()
                 # "Paro, Bhutan" for "Paro" when the claim names Bhutan
                 or (title.casefold().startswith(subject.strip().casefold() + ", ")
-                    and {t.casefold() for t in _query_terms(title.split(",", 1)[1])} <= entity_terms))
+                    and {t.casefold() for t in _query_terms(title.split(",", 1)[1])}
+                    <= entity_terms - {t.casefold() for t in _query_terms(subject)}))   # never "India, India"
             if (_title_matches_subject(title, subject) or exact) and (
                     subject_page is None or (exact and subject_page[0].casefold() != title.casefold())):
                 if subject_page is not None:
@@ -1694,6 +1831,9 @@ def _cached_wikipedia_for_topic(claim, topic, context=()):
                     merged.append(page)
                     seen.add(page[2])
             pages = merged[:MAX_EVIDENCE_PAGES]
+    for extra in (_answer_page(claim), _dated_event_page(claim)):
+        if extra and extra[2] not in {page[2] for page in pages[:2]}:
+            pages = (pages[:1] + [extra] + [page for page in pages[1:] if page[2] != extra[2]])[:MAX_EVIDENCE_PAGES]
     if FEATURES["paragraph_context"] and context and pages and subject and _title_matches_subject(pages[0][0], subject):
         pages = _in_context(pages, subject, context)
     return _wikipedia_passages(claim, pages)
@@ -1985,10 +2125,15 @@ def _classify_stance(premise, hypothesis):
     return label, scores[key]
 
 
+_BEFORE_NOUN = re.compile(r"(?:\b(?:whose|its|their|his|her|the|an?|this|that|each|every|in|of|low|high)|['\u2019]s?)$", re.I)
+_NEGATED = re.compile(r"\b(?:not|never|no|cannot)\b|n['\u2019]t\b", re.I)
+
+
 def _swapped_claim(claim):
     """"X converts A into B" -> "X converts B into A"; None if the claim has no direction."""
-    match = _DIRECTIONAL.search(claim)
-    if not match:
+    match = _DIRECTIONAL.search(claim) or (None if _NEGATED.search(claim) else _ONE_WAY.search(claim))
+    # "is older than 500 years" can't be turned round, and in "whose orbit brings it" orbit is not a verb.
+    if not match or re.search(r"\d", match.group("b")) or _BEFORE_NOUN.search(match.group("a")):
         return None
     a, b = match.group("a"), match.group("b")
     return (
@@ -2051,6 +2196,77 @@ def _year_checked_scores(item, claim, scores):
                      f"the claim says {claimed}."}
 
 
+# Things that happen to a subject once. "The sinking of the Titanic in 1912" has the right year for
+# "The Titanic was launched in 1912" but is about another event, so it confirms nothing.
+_EVENTS = {
+    "launch": r"launch\w*|maiden\s+voyage|set\s+sail",
+    "end": r"sank|sunk|sink\w*|wreck\w*|destroy\w*|collaps\w*|demolish\w*|disaster",
+    "death": r"died|dies|death|killed|assassinat\w*|murder\w*",
+    "birth": r"born|birth",
+    "start": r"found(?:ed|ing|ation)|establish\w*|formed|formation|incorporated|created|creation|began|started|set\s+up",
+    "build": r"built|build(?:ing)?|construct\w*|complet\w*|erect\w*|finished|open(?:ed|ing)|inaugurat\w*",
+    "wedding": r"married|marri\w*|wedding|wed\b",
+    "breakup": r"divorc\w*|separated|disband\w*|dissol\w*|closed|closure|abolish\w*",
+}
+_YEAR = re.compile(r"\b(1\d{3}|20\d\d)\b")
+
+
+# "The financial capital of India" does not make Mumbai the capital of India.
+_CAPITAL_CLAIM = re.compile(r"\b(?:is|was|are|became|as)\s+(?:the\s+)?capital(?:\s+city)?\s+of\b|\bthe\s+capital(?:\s+city)?\s+of\b[^.]*\b(?:is|was)\b", re.I)
+_CAPITAL_PLACE = re.compile(r"\bcapital(?:\s+city)?\s+of\s+(?:the\s+)?(.+?)(?=\s+(?:is|was|and|since|in|from|until)\b|[,.;]|$)", re.I)
+_FIGURATIVE_CAPITAL = re.compile(
+    r"\b(?:financial|commercial|economic|business|cultural|entertainment|film|fashion|music|industrial|sports?|tourism|culinary|"
+    r"food|technology|tech|it|startup|spiritual|religious|literary|media|trade|trading|diamond|textile|former|ancient|old|"
+    r"summer|winter|judicial|legislative|unofficial|de\s+facto)(?:\s*(?:,|and|&)\s*\w+)*\s+capital\b", re.I)
+
+
+def _capital_checked_scores(premise, claim, scores):
+    if scores["entailment"] < BLOCKING_STANCE or not _CAPITAL_CLAIM.search(claim) or _FIGURATIVE_CAPITAL.search(claim):
+        return scores
+    rest, found = _FIGURATIVE_CAPITAL.subn(" ", premise)
+    place = _CAPITAL_PLACE.search(claim)
+    place = {_stem(word) for word in _content_words(place.group(1))} if place else set()
+    for match in re.finditer(r"\bcapital\b(?:\s+(?:and\s+[\w\s]{1,30})?(?:city\s+)?of\s+(?:the\s+)?([^,.;()]*?)(?=\s+and\b|[,.;()]|$))?", rest, re.I):
+        # "the nation's capital" counts; "capital city of the Indian state of Maharashtra" is another place.
+        if not match.group(1) or not place or place <= {_stem(word) for word in _content_words(match.group(1))}:
+            return scores
+        found += 1
+    if not found:
+        return scores
+    entailment = BLOCKING_STANCE - 0.01
+    return {**scores, "entailment": entailment, "neutral": max(0.0, 1 - entailment - scores["contradiction"]),
+            "_note": "The source calls it a capital in another sense, or of another place."}
+
+
+_YEARS_LONG = re.compile(r"\b(?:1\d{3}|20\d\d)\s*(?:to|until|till|and|-|\u2013|\u2014)\s*(1\d{3}|20\d\d)\b")
+
+
+def _events(text):
+    return {name for name, words in _EVENTS.items() if re.search(rf"\b(?:{words})", text, re.I)}
+
+
+def _event_checked_scores(premise, claim, scores):
+    """Support for "X was launched in 1912" must not come from sentences that give 1912 to another event."""
+    years, ours = set(_YEAR.findall(claim)), _events(claim)
+    if not FEATURES["amount_check"] or len(years) != 1 or len(ours) != 1:
+        return scores
+    if (scores["contradiction"] >= BLOCKING_STANCE and ours == {"build"} and not _NEGATED.search(claim)
+            and any(match.group(1) in years and "build" in _events(sentence)
+                    for sentence in _split_evidence_sentences(premise) for match in _YEARS_LONG.finditer(sentence))):
+        # "designed and built the tower from 1887 to 1889" does not deny "built in 1889".
+        return {**scores, "contradiction": BLOCKING_STANCE - 0.01,
+                "neutral": max(0.0, 1 - scores["entailment"] - BLOCKING_STANCE + 0.01)}
+    if scores["entailment"] < BLOCKING_STANCE:
+        return scores
+    dated = [_events(sentence) for sentence in _split_evidence_sentences(premise) or [premise]
+             if years & set(_YEAR.findall(sentence))]
+    if not any(dated) or any(ours & found for found in dated):
+        return scores
+    entailment = min(scores["entailment"], BLOCKING_STANCE - 0.01)
+    return {**scores, "entailment": entailment, "neutral": max(0.0, 1 - entailment - scores["contradiction"]),
+            "_note": f"The source gives {next(iter(years))} for a different event."}
+
+
 def _direction_checked_scores(premise, claim, scores):
     """Catch reversed statements ("chemical energy into light energy").
 
@@ -2111,7 +2327,9 @@ def _amount_checked_scores(scores, comparisons, any_agreement):
     exact = re.compile(r"^\d[\d,.]*\s*[A-Za-z²³ ]+$")   # "8,849 metres", not "a few cm" or "10–15 m"
     agreements = [item for item in comparisons if item.agrees and item.factor <= SAME_AMOUNT_FACTOR
                   and exact.match(item.claim_text) and exact.match(item.source_text)]
-    if FEATURES["amount_check"] and agreements and not mismatches and scores["entailment"] < STRONG_STANCE:
+    # The very same figure, to the last digit, stays an agreement next to other mountains' heights.
+    same = [item for item in agreements if item.factor <= 1.0005 and len(re.sub(r"\D", "", item.claim_text)) >= 4]
+    if FEATURES["amount_check"] and agreements and (same or not mismatches) and scores["entailment"] < STRONG_STANCE:
         # The source gives the same amount for the same measure ("the 8848 m height" for
         # "8,849 metres tall"): the model reads small rounding differences as a contradiction.
         best = min(agreements, key=lambda item: item.factor)
@@ -2287,6 +2505,8 @@ def _score_passages(claim, retrieved):
         scores = _scored_as(item, _without_hedged_refutation, item["snippet"], claim, scores)
         scores = _scored_as(item, _direction_checked_scores, item["snippet"], claim, scores)
         scores = _amount_checked_scores(scores, compared, any_agreement)
+        scores = _event_checked_scores(item["snippet"], claim, scores)
+        scores = _capital_checked_scores(item["snippet"], claim, scores)
         scores = _year_checked_scores(item, claim, scores)
         if _about_other_subject(claim, item) and max(scores["entailment"], scores["contradiction"]) >= BLOCKING_STANCE:
             scores = {"entailment": 0.0, "neutral": 1.0, "contradiction": 0.0,
@@ -2349,7 +2569,8 @@ def _with_web_evidence(claim, evidence):
     except Exception:  # noqa: BLE001 - the web step is optional
         logger.exception("Web evidence failed")
         return evidence, True
-    return evidence + [_limit_headline_refutation(claim, item) for item in _score_passages(claim, extra)], failed
+    added = [_limit_fact_refutation(claim, _limit_headline_refutation(claim, item)) for item in _score_passages(claim, extra)]
+    return _article_over_headline(claim, evidence + added), failed
 
 
 # Wikidata measures and the words a claim uses for each: "1,642 metres deep" is a depth,
@@ -2369,6 +2590,8 @@ def _matching_measures(claim, item):
         return item
     kept = []
     for sentence in re.split(r"(?<=\.)\s+", item.get("snippet", "")):
+        if " was founded or created on " in sentence and _events(claim) & {"build", "launch"}:
+            continue   # the Eiffel Tower: begun in 1887, built by 1889
         measure = _MEASURE_SENTENCE.match(sentence)
         if measure and not re.search(_MEASURE_WORDS[measure.group(1)], claim, re.I):
             continue
@@ -2397,6 +2620,22 @@ def _headline_overlap(claim, item):
     return overlap if len(shared) >= 2 and overlap >= HEADLINE_RELEVANT else False
 
 
+def _mentions_every_name(claim, headline):
+    """ "These planets are 1,000 times bigger than Earth" says nothing about "The Sun is larger than the
+    Earth": it never mentions the Sun. One word of each name is enough ("Modi" for "Narendra Modi")."""
+    written = {_stem(word) for word in re.findall(r"[^\W_]+", _expand_abbreviations(headline).casefold())}
+    for name in _entity_mentions(_expand_abbreviations(claim)):
+        # Job titles are not names: "Prime Minister" may be left out of a headline.
+        parts = {_stem(word) for word in re.findall(r"[^\W_]+", name.casefold())
+                 if word not in _GENERIC_NAME_WORDS and word not in ("prime", "president")}
+        if parts and not parts & written:
+            return False
+    return True
+
+
+_ASKED = re.compile(r"^(?!\W*(?:how|why|what|when|where|who|which)\b)[^?.:]{8,}\?", re.I)
+
+
 def _limit_headline_refutation(claim, item):
     """A headline about a related but different story must not mark a claim false, and nor may
     one that only words the same news differently."""
@@ -2404,11 +2643,58 @@ def _limit_headline_refutation(claim, item):
     if overlap is None:
         return item
     item = _paraphrase_is_not_refutation(claim, item)
-    if item["stance"] != "REFUTES" or (overlap and overlap >= HEADLINE_REFUTES):
+    if item["stance"] == "SUPPORTS" and _ASKED.match(item["snippet"]):
+        # "The moon is made of cheese? Ridiculous!" repeats the claim to question it.
+        scores = {**item["_scores"], "entailment": BLOCKING_STANCE - 0.01}
+        return {**item, "_scores": scores, "stance": _passage_stance(scores),
+                "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")}}
+    if item["stance"] != "REFUTES" or (overlap and overlap >= HEADLINE_REFUTES
+                                       and _mentions_every_name(claim, item["snippet"])):
         return item
     scores = {**item["_scores"], "contradiction": min(item["_scores"]["contradiction"], STRONG_STANCE - 0.01)}
     return {**item, "_scores": scores, "stance": _passage_stance(scores),
             "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")}}
+
+
+def _with_scores(item, **changed):
+    scores = {**item["_scores"], **changed}
+    return {**item, "_scores": scores, "stance": _passage_stance(scores),
+            "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")}}
+
+
+_PLACE_CLAIM = re.compile(r"\b(?:is|are|was|were|lies|stands)\s+(?:located\s+|situated\s+)?(?:in|on|at|from)\b", re.I)
+
+
+def _limit_fact_refutation(claim, item):
+    """"An official language of FIFA is English" does not deny "Germany won the 2014 FIFA World Cup". Wikidata's
+    facts may contradict only a claim about the same property ("capital", "born"), or about where something is."""
+    if item["stance"] != "REFUTES" or not item["source"].startswith("Wikidata:") or _PLACE_CLAIM.search(claim) or (
+            _TIME_SENSITIVE.search(claim)):   # offices have many names: "head of government" is the prime minister
+        return item
+    names = {_stem(word.casefold()) for word in re.findall(r"[^\W\d_]+", claim) if word[0].isupper()}
+    names |= {_stem(word) for word in re.findall(r"[^\W_]+", item["source"].split(": ", 1)[1].casefold())}
+    ours = {_stem(word) for word in _content_words(claim)} - names
+    if ours & {_stem(word) for word in _content_words(item["snippet"])}:
+        return item
+    return _with_scores(item, contradiction=BLOCKING_STANCE - 0.01)
+
+
+ARTICLE_SETTLES = 0.9
+_LONG_SETTLED = re.compile(r"\b(?:first|second|third|fourth|fifth|former|1\d{3}|20[01]\d)\b", re.I)   # "the first president"
+
+
+def _article_over_headline(claim, evidence):
+    """A few words of a headline ("Why Nehru preferred Rajaji as India's first President") must not cancel an
+    article that plainly confirms the claim. Not for things that change, where news is newer than the article."""
+    if _NEWS_MODE.get() or (_TIME_SENSITIVE.search(claim) and not _LONG_SETTLED.search(claim)):
+        return evidence
+    headline = [item["source"].startswith(("News:", "GDELT:")) for item in evidence]
+    if not any(not short and item["_scores"]["entailment"] >= ARTICLE_SETTLES for item, short in zip(evidence, headline)) or any(
+            not short and item["_scores"]["contradiction"] >= BLOCKING_STANCE for item, short in zip(evidence, headline)):
+        return evidence
+    return [_with_scores(item, contradiction=BLOCKING_STANCE - 0.01)
+            if short and item["_scores"]["contradiction"] >= BLOCKING_STANCE else item
+            for item, short in zip(evidence, headline)]
 
 
 def _paraphrase_is_not_refutation(claim, item):

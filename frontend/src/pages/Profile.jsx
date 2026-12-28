@@ -27,7 +27,7 @@ function Card({ icon, title, text, children, danger }) {
 }
 
 export default function Profile() {
-  const { user, setUser } = useAuth()
+  const { user, setUser, forgetChat } = useAuth()
   const [name, setName] = useState(user.name), [pw, setPw] = useState({ current: '', new: '' }), [del, setDel] = useState('')
   const [m1, setM1] = useState(null), [m2, setM2] = useState(null), [m3, setM3] = useState(null)
   const act = (set, fn) => async e => { e.preventDefault(); try { set({ ok: true, t: await fn() }) } catch (x) { set({ ok: false, t: x.message }) } }
@@ -62,7 +62,7 @@ export default function Profile() {
         <Card icon="trash" title="Delete account" text="This removes your account and every saved check. It cannot be undone." danger>
           <form onSubmit={act(setM3, async () => {
             if (!confirm('Permanently delete your account and all history?')) return 'Cancelled.'
-            await api('/me/delete', 'POST', { password: del }); setUser(null); return 'Deleted.' })} className="space-y-3">
+            await api('/me/delete', 'POST', { password: del }); forgetChat(); setUser(null); return 'Deleted.' })} className="space-y-3">
             <input className="field" type="password" placeholder="Confirm with your password" value={del} onChange={e => setDel(e.target.value)} required />
             <button className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-br from-rose-500 to-pink-600 px-5 py-3 font-semibold text-white shadow-lg shadow-rose-500/30 transition hover:-translate-y-0.5">
               <Icon name="trash" className="h-4 w-4" /> Delete my account

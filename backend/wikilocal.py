@@ -76,6 +76,11 @@ class LocalWikipedia:
         row = self._db().execute("SELECT 1 FROM pages WHERE title_key = ? LIMIT 1", (title_key(name),)).fetchone()
         return row is not None
 
+    def title_of(self, name):
+        """The article's title as Wikipedia writes it ("1983 cricket world cup" -> "1983 Cricket World Cup"), or ""."""
+        row = self._db().execute("SELECT title FROM pages WHERE title_key = ? LIMIT 1", (title_key(name),)).fetchone()
+        return row[0] if row else ""
+
     def _doc_count(self, term):
         """How many articles contain the term (counted up to COMMON_TERM; cached)."""
         cache = self._local.__dict__.setdefault("doc_counts", {})

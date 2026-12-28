@@ -117,7 +117,7 @@ function GuestBanner({ guest }) {
   )
 }
 
-function SignUpPrompt({ limit, onClose }) {
+export function SignUpPrompt({ limit, onClose, next = '/verify' }) {
   const firstButton = useRef(null)
   useEffect(() => {
     firstButton.current?.focus()
@@ -142,8 +142,8 @@ function SignUpPrompt({ limit, onClose }) {
           ))}
         </ul>
         <div className="mt-6 grid gap-2">
-          <Link ref={firstButton} to="/signup?next=/verify" className="btn-primary justify-center">Create free account</Link>
-          <Link to="/login?next=/verify" className="btn-ghost justify-center">I already have an account</Link>
+          <Link ref={firstButton} to={`/signup?next=${next}`} className="btn-primary justify-center">Create free account</Link>
+          <Link to={`/login?next=${next}`} className="btn-ghost justify-center">I already have an account</Link>
         </div>
         <button onClick={onClose} className="mt-3 text-sm font-medium text-mut hover:text-ink">Maybe later</button>
       </div>

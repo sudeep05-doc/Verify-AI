@@ -106,7 +106,7 @@ false, the rules' clear answers are 94.7% right; most other errors are clear ans
 labelled "not enough info", and 370 of the 609 undecided true or false claims had no passage in which
 either model saw a signal.
 
-## Next training run: our pairs plus public datasets (prepared 27 Dec 2026, not trained yet)
+## Second training run: our pairs plus public datasets (trained 27 Dec 2026 on Kaggle)
 
 `build_mixed_pairs.py` cleans five public sources and adds them to our own pairs:
 
@@ -137,3 +137,19 @@ beats the current one on practice claims it hasn't seen.
 Sentences are no longer cut at "Jr." or "U.S.", and scraps are picked less often. On 400 unseen FEVER
 dev claims this fixed 2 answers and broke none (67.0% to 67.5% right). On the 103 development links
 nothing got worse: 68.9% right, 0 wrong.
+
+### Results of the second run (`verify-ai-nli-2`)
+
+On held-out pairs, accuracy rose from 77.6% to 87.7%. End to end on 600 FEVER dev claims that no earlier step had
+used (never the held-out test claims), against the first trained model:
+
+| | First model | Second model |
+|---|---|---|
+| Right | 67.5% | 68.5% |
+| Macro F1 | 0.681 | 0.691 |
+| Clear answers | 53.3% | 51.7% |
+| Right when clear | 79.7% | 81.9% |
+
+It fixed 21 answers and broke 15, so this difference may be chance (p about 0.4). The clear gain is on reversed
+statements ("The Earth orbits the Moon"): 17 of 24 caught, against 12, with no wrong answer from either model. All
+103 practice news links got the same answer. The held-out test has not been run with this model yet.

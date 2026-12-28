@@ -9,6 +9,7 @@ import History from './pages/History.jsx'
 import Profile from './pages/Profile.jsx'
 import Shared from './pages/Shared.jsx'
 import Admin from './pages/Admin.jsx'
+import Chat from './pages/Chat.jsx'
 import CheckPage from './pages/CheckPage.jsx'
 import Contact from './pages/Contact.jsx'
 import { Forgot, Reset } from './pages/Reset.jsx'
@@ -70,12 +71,12 @@ function Layout({ guestOk = false }) {
     <div className="flex min-h-screen flex-col">
       {user ? (
         <Navbar
-          links={[{ label: 'Dashboard', to: '/dashboard' }, { label: 'Verify', to: '/verify' }, { label: 'History', to: '/history' }]}
+          links={[{ label: 'Dashboard', to: '/dashboard' }, { label: 'Verify', to: '/verify' }, { label: 'Chat', to: '/chat' }, { label: 'History', to: '/history' }]}
           right={<><Link to="/verify" className="btn-primary !py-2 text-sm"><Icon name="sparkles" className="h-4 w-4" /> New check</Link><UserMenu /></>}
         />
       ) : (
         <Navbar
-          links={[{ label: 'Home', to: '/' }, { label: 'Verify', to: '/verify' }]}
+          links={[{ label: 'Home', to: '/' }, { label: 'Verify', to: '/verify' }, { label: 'Chat', to: '/chat' }]}
           right={<>
             <Link to="/login?next=/verify" className="rounded-lg px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-white">Log in</Link>
             <Link to="/signup?next=/verify" className="btn-primary !py-2 text-sm">Sign up free</Link>
@@ -117,6 +118,7 @@ export default function App() {
       </Route>
       <Route element={<Layout guestOk />}>
         <Route path="/verify" element={<Verify />} />
+        <Route path="/chat" element={<Chat />} />
         <Route path="/r/:token" element={<Shared />} />
         <Route path="/methodology" element={<Methodology />} />
         <Route path="/privacy" element={<Privacy />} />
