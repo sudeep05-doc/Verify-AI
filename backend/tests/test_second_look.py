@@ -161,3 +161,32 @@ def test_only_a_name_standing_alone_is_completed(monkeypatch, claim, found, expe
                         lambda name: ((found, "", "1"),) if name.split()[-1] in found else ())
     monkeypatch.setattr(detector.wikilocal, "get", lambda: None)
     assert detector.normalize_claim(claim) == expected
+
+
+BORN = "World Trade Center"      # its one sentence shares a single word ("towers") with the claims below
+
+
+@pytest.mark.parametrize("first, second, decided", [
+    (0.975, 0.96, True),
+    (0.96, 0.96, False),         # the Wikipedia model is not sure enough
+    (0.975, 0.94, False),        # nor is the other one
+])
+def test_the_subjects_own_page_may_say_no_with_one_shared_word(wiki, monkeypatch, first, second, decided):
+    models(monkeypatch, {"twin towers": scores(contradiction=first)}, {"twin towers": scores(contradiction=second)})
+    found = detector._second_look("World Trade Center featured triplet towers.", [item(BORN)])
+    assert (found[0].get("stance") == "REFUTES") is decided
+
+
+def test_another_page_still_needs_more_to_say_no(wiki, monkeypatch):
+    models(monkeypatch, {"twin towers": scores(contradiction=0.975)}, {"twin towers": scores(contradiction=0.96)})
+    monkeypatch.setattr(detector, "_title_matches_subject", lambda *a: False)
+    before = [item(BORN)]
+    assert detector._second_look("World Trade Center featured triplet towers.", before) is before
+
+
+def test_a_weak_yes_on_the_page_stops_the_own_page_no(wiki, monkeypatch):
+    no, yes = scores(contradiction=0.975), scores(entailment=0.6)
+    models(monkeypatch, {"waitress": no, "first album": yes}, {"waitress": no, "first album": yes})
+    before = [item()]
+    assert detector._second_look("Kesha earned money as a lawyer.", before) is before
+
