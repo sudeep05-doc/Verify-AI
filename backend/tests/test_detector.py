@@ -324,6 +324,7 @@ def test_gdelt_failure_is_reported_as_unavailable(monkeypatch):
 
 
 def test_verify_claim_uses_mocked_nli_and_returns_evidence_stance(monkeypatch):
+    monkeypatch.setattr(detector, "WIKI_NLI_MODEL", "")     # one model: nothing to ask for a second opinion
     monkeypatch.setattr(detector, "_retrieve_evidence", lambda _claim: [{
         "source": "Wikipedia: Example",
         "url": "https://example.test/",
