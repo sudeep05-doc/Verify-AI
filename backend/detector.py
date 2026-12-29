@@ -16,6 +16,7 @@ from functools import lru_cache
 import httpx
 
 import article as articles
+import oneanswer
 import quantities
 import websearch
 import wikilocal
@@ -222,6 +223,10 @@ FEATURES = {
     "ranking_check": True,     # "the best / beats any X in India" checked against rankings
     "second_look": os.getenv("SECOND_LOOK", "1") == "1",  # undecided claims: more pages, read sentence by sentence
     "own_page_refute": True,   # the subject's own article may say "no" with one shared word when both models are sure
+    "myths": True,             # Wikipedia's lists of misconceptions; one headline does not make a general fact
+    "backed_support": True,    # a not-quite-sure "yes" from the Wikipedia model needs a hint of it from the other model
+    "general_facts": True,     # one club's page says nothing about what all teams are like
+    "one_answer": True,        # who painted / won / was first, and "X is taller than Y", from the other thing's article
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
     "sentence_nli": os.getenv("SENTENCE_NLI", "0") == "1",       # the 8 best sentences per page scored one by one
     "meaning_variants": os.getenv("MEANING_VARIANTS", "0") == "1",  # "Soul Food (film)" vs "Soul food"
@@ -929,7 +934,8 @@ def normalize_claim(claim):
                 and title.casefold() not in normalized.casefold()   # no "The The Bassoon King"
                 # "New York" is a name of its own, not short for "New Kingston, New York".
                 # and "The Earth" has its own article: it is not short for "Hollow Earth".
-                and ", " not in title and not (local and local.has_title(core))):
+                # "Red Planet" is not short for the board game "Mission: Red Planet".
+                and ", " not in title and ": " not in title and not (local and local.has_title(core))):
             normalized = re.sub(re.escape(core), title, normalized, count=1, flags=re.I)
 
     return _fix_simple_grammar(re.sub(r"\s+", " ", normalized).strip())
@@ -2596,6 +2602,9 @@ def _without_hedged_refutation(premise, claim, scores):
     return rescored if rescored["contradiction"] < scores["contradiction"] else scores
 
 
+_PROPER_RUN = re.compile(r"\b[A-Z][\w'\u2019-]+(?:\s+[A-Z][\w'\u2019-]+)+")
+
+
 def _about_other_subject(claim, item):
     """True for a Wikipedia passage that never names what the claim is about: "Amy Carlson" for
     "Shawn Carlson was born in Spain". Full names must match; a shared surname is not enough."""
@@ -2610,6 +2619,9 @@ def _about_other_subject(claim, item):
         own_words = {word.casefold() for word in re.findall(r"\w+", subject)}
         names = [name for name in names if not {w.casefold() for w in re.findall(r"\w+", name)} < own_words] + [subject]
     text = f"{item.get('_title', '')} {item['snippet']}"
+    if not names and FEATURES["general_facts"]:
+        # "A cricket team has 11 players" is not about "List of Middlesex County Cricket Club players".
+        return any(not _mentions_term(claim, name) for name in _PROPER_RUN.findall(item.get("_title", "")))
     return bool(names) and not any(_mentions_term(text, name) for name in names if name)
 
 
@@ -2732,6 +2744,192 @@ def _second_look(claim, evidence):
     kept = [item for item in evidence if item["url"] != best["url"] and (
         not _is_wikipedia(item) or max(item["_scores"]["entailment"], item["_scores"]["contradiction"]) < BLOCKING_STANCE)]
     return [best] + kept
+
+
+# A "yes" from the Wikipedia model alone counts when it is nearly certain, or fairly certain on the subject's own page.
+# Otherwise the other model must see at least a hint of it: a page about bats hunting birds does not say "Bats are birds".
+SURE_SUPPORT, SURE_OWN_SUPPORT, SUPPORT_BACKING = 0.98, 0.9, 0.1
+
+
+def _without_unbacked_support(claim, evidence):
+    if not FEATURES["backed_support"] or not WIKI_NLI_MODEL or _aggregate_stance([item["_scores"] for item in evidence])[0] != "SUPPORTS":
+        return evidence
+    yes = [item for item in evidence if item["_scores"]["entailment"] >= BLOCKING_STANCE]
+    if any(not _is_wikipedia(item) or item["_scores"]["entailment"] >= (SURE_OWN_SUPPORT if item.get("_primary") else SURE_SUPPORT)
+           for item in yes):
+        return evidence
+    second = _nli_batch([_same_number_style(item["snippet"]) for item in yes], _same_number_style(claim))
+    if any(scores["entailment"] >= SUPPORT_BACKING for scores in second):
+        return evidence
+    neutral, dropped = {"entailment": 0.0, "neutral": 1.0, "contradiction": 0.0}, {id(item) for item in yes}
+    return [{**item, "stance": _passage_stance(neutral), "scores": dict(neutral), "_scores": dict(neutral)} if id(item) in dropped else item
+            for item in evidence]
+
+
+# Wikipedia keeps lists of common misconceptions in which every sentence is a correction ("Lightning can, and often does,
+# strike the same place twice"). Most claims share too few words with any of them to be looked at.
+_MYTH_LISTS = tuple(f"List of common misconceptions about {topic}" for topic in (
+    "history", "the Middle Ages", "science, technology, and mathematics", "arts and culture", "language learning"))
+_ABOUT_A_MYTH = re.compile(r"\b(?:myths?|misconceptions?|conspiracy|hoax(?:es)?|urban legends?|denial|pseudoscience)\b", re.I)
+MYTH_WORDS, MYTH_SURE, MYTH_SENTENCES = 0.6, 0.95, 8
+
+
+@lru_cache(maxsize=1)
+def _corrections():
+    """[(sentence, its words, (title, url))] from the lists of common misconceptions."""
+    found = []
+    for name in _MYTH_LISTS:
+        page, sentences = _opening_sentences(name, 2000)
+        for sentence in sentences[2:]:      # the first two explain the list itself
+            words = {_stem(word) for word in _content_words(sentence)}
+            if 3 <= len(words) <= 45:
+                found.append((sentence, words, page))
+    return found
+
+
+def _silenced(item):
+    """The same passage, no longer counted for or against the claim."""
+    neutral = {"entailment": 0.0, "neutral": 1.0, "contradiction": 0.0}
+    return {**item, "stance": _passage_stance(neutral), "scores": dict(neutral), "_scores": neutral}
+
+
+def _known_myth(claim, evidence):
+    """Popular myths, settled by Wikipedia's corrections of them. A page about a myth quotes it, which is no support."""
+    if not FEATURES["myths"] or wikilocal.get() is None or _NEWS_MODE.get():
+        return evidence
+    if not _ABOUT_A_MYTH.search(claim):
+        evidence = [_silenced(item) if _is_wikipedia(item) and _ABOUT_A_MYTH.search(item["source"])
+                    and item["_scores"]["entailment"] >= BLOCKING_STANCE else item for item in evidence]
+    words = {_stem(word) for word in _content_words(claim)}
+    if len(words) < 2:
+        return evidence
+    # "Arizona is not a state" shares two words with a sentence about something else: a denial needs more in common.
+    shared = max(4 if _NEGATED.search(claim) else 2, MYTH_WORDS * len(words))
+    rows = sorted(((len(words & theirs) / len(words), -len(theirs), sentence, page) for sentence, theirs, page in _corrections()
+                   if len(words & theirs) >= shared), key=lambda row: row[:2], reverse=True)[:MYTH_SENTENCES]
+    if not rows:
+        return evidence
+    hypothesis, premises = _same_number_style(claim), [_same_number_style(row[2]) for row in rows]
+    first = _scored_as({"source": "Wikipedia"}, _nli_batch, premises, hypothesis)
+    second = _nli_batch(premises, hypothesis)
+    # Only a "no" counts. The lists deny things, and may mention a myth while denying another one: "The Great Wall of China
+    # is not the only human-made object visible from space or from the Moon".
+    if any(min(a["entailment"], b["entailment"]) >= LOOK_LEANING for a, b in zip(first, second)):
+        return evidence
+    level, row, scores = max(((min(a["contradiction"], b["contradiction"]), row, a) for row, a, b in zip(rows, first, second)),
+                             key=lambda found: found[0])
+    if level < MYTH_SURE:
+        return evidence
+    return [_fact_item(row[3], row[2], dict(scores))] + [
+        _silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE else item for item in evidence]
+
+
+def _kind_of_thing(claim):
+    """"Lemons are sweet", "The sky is green": about a kind of thing, not somebody or something with a name. Its own
+    article writes it in small letters."""
+    words = re.findall(r"[^\W\d_][\w'\u2019-]*", claim)
+    if any(word[0].isupper() for word in words[1:]) or re.search(r"\b(?:1[5-9]|20)\d\d\b", claim):
+        return False
+    if words and words[0].casefold() in ("the", "a", "an", "all", "most", "every", "each", "some", "many"):
+        words = words[1:]
+    name = words[0].casefold() if words else ""
+    for title in dict.fromkeys((name, name.removesuffix("s"), name.removesuffix("es"))):
+        page, sentences = _opening_sentences(title, 80) if title else (None, [])
+        if page and any(re.search(rf"\b{re.escape(_stem(name))}", sentence) for sentence in sentences):
+            return True
+    return False
+
+
+def _without_odd_headlines(claim, evidence):
+    """"Sky turns green in South Dakota" is about one evening, not about what the sky is like; and a fact-checker's
+    headline names the false claim it debunks."""
+    yes = [item for item in evidence if item["source"].startswith("News:") and item["_scores"]["entailment"] >= BLOCKING_STANCE]
+    if not FEATURES["myths"] or not yes or _NEWS_MODE.get():
+        return evidence
+    general = _kind_of_thing(claim)
+    return [_silenced(item) if any(item is one for one in yes) and (general or re.search(r"fact.?check", item["source"], re.I)) else item
+            for item in evidence]
+
+
+# Both models must read the sentence about someone else as a clear "no".
+ONE_ANSWER_REFUTE, ONE_ANSWER_REFUTE_SECOND, ONE_ANSWER_SENTENCES = 0.9, 0.9, 12
+
+
+def _opening_sentences(name, count=15):
+    """((title, url), first sentences) of the article titled `name`, or (None, [])."""
+    page = _page_titled(name)
+    body = wikilocal.get().page(page[2]) if page else None
+    return ((page[0], page[1]), _split_evidence_sentences(body[3])[:count]) if body else (None, [])
+
+
+def _fact_item(page, sentence, scores):
+    title, url = page
+    return {"source": f"Wikipedia: {title}", "url": url, "snippet": sentence, "stance": _passage_stance(scores),
+            "scores": {key: round(value, 4) for key, value in scores.items()}, "_scores": scores, "_primary": True,
+            "_fresh": False, "_title": title}
+
+
+def _compared(claim, evidence):
+    """"K2 is taller than Mount Everest", settled by the ranks in the two articles ("the second-highest mountain on
+    Earth"). The model reads such a sentence as a yes, so the other Wikipedia passages step back."""
+    asked, pair = oneanswer.comparison(claim), oneanswer.orbit(claim)
+    if not asked and not pair:
+        return evidence
+    if pair:        # "The Sun revolves around the Earth": the article on Earth says "Earth orbits the Sun"
+        pages = [_opening_sentences(name, 400) for name in pair]
+        said = [(page, sentence, agrees) for page, sentences in pages if page
+                for agrees, (one, other) in ((True, pair), (False, pair[::-1]))
+                if (sentence := oneanswer.orbit_stated(one, other, sentences))]
+        if len({agrees for _, _, agrees in said}) != 1:
+            return evidence
+        page, sentence, agrees = said[0]
+    else:
+        (page_a, lead_a), (page_b, lead_b) = _opening_sentences(asked.a), _opening_sentences(asked.b)
+        found = oneanswer.compare(asked, lead_a, lead_b) if page_a and page_b else None
+        if not found:
+            return evidence
+        more, sentence, side = found
+        page, agrees = page_a if side == "a" else page_b, more == asked.a_is_more
+    item = _fact_item(page, sentence,
+                      {"entailment": 0.97 if agrees else 0.01, "neutral": 0.02, "contradiction": 0.01 if agrees else 0.97})
+    neutral = {"entailment": 0.0, "neutral": 1.0, "contradiction": 0.0}
+    others = [{**old, "stance": _passage_stance(neutral), "scores": dict(neutral), "_scores": dict(neutral), "_primary": False}
+              if _is_wikipedia(old) and old["stance"] != item["stance"] else old for old in evidence if old["snippet"] != sentence]
+    return [item] + others
+
+
+def _one_answer(claim, evidence):
+    """"Vincent van Gogh painted the Mona Lisa": his article is silent, the painting's names the painter."""
+    if (not FEATURES["one_answer"] or wikilocal.get() is None or _NEWS_MODE.get()
+            or (_TIME_SENSITIVE.search(claim) and not oneanswer.settled_long_ago(claim))):
+        return evidence
+    evidence = _compared(claim, evidence)
+    asked = oneanswer.question(claim)
+    if not asked or _aggregate_stance([item["_scores"] for item in evidence])[0] in ("SUPPORTS", "REFUTES"):
+        return evidence
+    rows, seen = [], set()
+    for name in asked.objects + _titles_in_claim(asked.objects[0]):
+        page, sentences = _opening_sentences(name, 400)
+        if not page or page[0] in seen or oneanswer.names(page[0], asked.subject):
+            continue
+        seen.add(page[0])
+        if oneanswer.credits_subject(asked, sentences):
+            return evidence
+        rows += [(page, sentence) for sentence in sentences if oneanswer.gives_it_to_another(asked, sentence)][:ONE_ANSWER_SENTENCES]
+    if not rows:
+        return evidence
+    hypothesis, premises = _same_number_style(claim), [_same_number_style(sentence) for _, sentence in rows]
+    first = _scored_as({"source": "Wikipedia"}, _nli_batch, premises, hypothesis)
+    second = _nli_batch(premises, hypothesis)
+    if any(a["entailment"] >= LOOK_LEANING and b["entailment"] >= LOOK_LEANING for a, b in zip(first, second)):
+        return evidence
+    clear = [(a["contradiction"] + b["contradiction"], row, a) for row, a, b in zip(rows, first, second)
+             if (a["contradiction"] >= ONE_ANSWER_REFUTE and b["contradiction"] >= ONE_ANSWER_REFUTE_SECOND)
+             or (a["contradiction"] >= ONE_ANSWER_REFUTE and oneanswer.lost_the_final(asked, row[1]))]
+    if not clear:
+        return evidence
+    _, (page, sentence), scores = max(clear, key=lambda found: found[0])
+    return [_fact_item(page, sentence, dict(scores))] + [item for item in evidence if item["url"] != page[1]]
 
 
 def _web_subjects(claim):
@@ -3147,8 +3345,10 @@ def _check_claim(claim):
 
     retrieved = _without_own_site(retrieved)
     evidence = _story_gate(normalized_claim, _score_passages(normalized_claim, retrieved))
-    evidence = _second_look(normalized_claim, evidence)
+    evidence = _one_answer(normalized_claim, _without_unbacked_support(
+        normalized_claim, _known_myth(normalized_claim, _second_look(normalized_claim, evidence))))
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
+    evidence = _without_odd_headlines(normalized_claim, evidence)
     evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)
     boast = _boast_limit(normalized_claim) if FEATURES["ranking_check"] else 0

@@ -315,6 +315,29 @@ The subject's own article may call a claim false with a single shared word ("Bor
 born in Japan") when both models are at least 97% and 95% sure and no sentence leans the other way. On 1,200 further
 practice claims (28 December 2026) this corrected 15 answers and lost 4 (p = 0.02); no true claim was called false.
 
+### Facts with one answer, and comparisons (`backend/oneanswer.py`)
+
+"Vincent van Gogh painted the Mona Lisa" cannot be settled on van Gogh's page: it never says what he did not paint. For
+who painted / wrote / directed / discovered something, who won a dated tournament, who was first, and capital cities, the
+article about the *other* thing is read. If it gives the answer to someone else, never credits the subject, and both models
+read that sentence as a clear "no", the claim is false. "K2 is taller than Mount Everest" is settled by the ranks in the two
+articles ("the second-highest mountain on Earth"), without a model. So is what orbits what ("Earth orbits the Sun").
+
+A "yes" that only the Wikipedia model sees, and is not nearly certain about, no longer counts by itself.
+
+Measured with Wikipedia alone on 60 everyday facts written before any answer was seen: 37 -> 45 right, 3 -> 1 wrong. On
+1,200 unused FEVER claims, which rarely have this form: 806 -> 807 right. Switches: `one_answer`, `backed_support` and
+`general_facts` in `FEATURES`. Known miss: "Bats are birds" (both models misread the
+passage).
+
+### Popular myths and odd headlines
+
+Wikipedia's five "List of common misconceptions about ..." pages hold about 1,050 corrections. When a claim shares at least
+60% of its words with one and both models are at least 95% sure it says "no", the claim is false. The lists never confirm a
+claim, and a page *about* a myth ("Ten-percent-of-the-brain myth") does not either, because it quotes it. A headline no
+longer confirms a general statement ("Sky turns green in South Dakota" for "The sky is green"), and a fact-checker's
+headline never confirms a claim. On 35 unseen myths and facts with live search: 21 -> 25 right, 5 -> 2 wrong. Switch: `myths`.
+
 ## Live web evidence (third step)
 Evidence is gathered in three steps: the local Wikipedia copy, then online Wikipedia, then `backend/websearch.py`:
 live **Wikidata** facts (heads of government, capitals, populations, dates, positions held with start/end dates),
