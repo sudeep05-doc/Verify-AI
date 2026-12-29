@@ -40,7 +40,7 @@ export default function History() {
           <h1 className="font-display text-3xl font-extrabold sm:text-4xl">History</h1>
           <p className="mt-1 text-mut">Your saved checks{rows ? ` · ${rows.length}${more ? '+' : ''} shown` : ''}.</p>
         </div>
-        <Link to="/verify" className="btn-primary"><Icon name="sparkles" className="h-4 w-4" /> New check</Link>
+        <Link to="/verify" className="btn-primary"><Icon name="check" className="h-4 w-4" /> New check</Link>
       </div>
 
       <div className="glass mt-6 flex flex-wrap items-center gap-3 rounded-2xl p-3">

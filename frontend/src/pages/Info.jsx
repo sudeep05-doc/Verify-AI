@@ -108,7 +108,7 @@ export function Methodology() {
         </ul>
         <p>See something wrong? Use the 👎 button under any result, or <Link to="/contact">write to us</Link>. The code is open on {ext(REPO, 'GitHub')}.</p>
       </Section>
-      <div className="text-center"><Link to="/verify" className="btn-primary"><Icon name="sparkles" className="h-4 w-4" /> Try a check</Link></div>
+      <div className="text-center"><Link to="/verify" className="btn-primary"><Icon name="check" className="h-4 w-4" /> Try a check</Link></div>
     </Page>
   )
 }

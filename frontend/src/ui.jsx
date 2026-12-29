@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, NavLink, useLocation } from 'react-router-dom'
 
 /* ---------- Icons (inline SVG, stroke = currentColor) ---------- */
@@ -10,7 +10,6 @@ const paths = {
   news: 'M4 5h13v14H6a2 2 0 0 1-2-2V5z M17 9h3v8a2 2 0 0 1-2 2 M7 9h7 M7 13h7 M7 16h4',
   scale: 'M12 4v16 M6 20h12 M5 8h14 M5 8l-3 6a3 3 0 0 0 6 0L5 8z M19 8l-3 6a3 3 0 0 0 6 0l-3-6z',
   split: 'M4 6h16 M4 12h10 M4 18h6',
-  sparkles: 'M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8L12 3z M19 15l.8 2.2 2.2.8-2.2.8L19 21l-.8-2.2-2.2-.8 2.2-.8L19 15z',
   arrow: 'M5 12h14 M13 6l6 6-6 6',
   menu: 'M4 7h16 M4 12h16 M4 17h16',
   close: 'M6 6l12 12 M18 6L6 18',
@@ -47,11 +46,11 @@ export function Icon({ name, className = 'h-5 w-5', strokeWidth = 2 }) {
 export function Logo({ to = '/', dark = false }) {
   return (
     <Link to={to} className="group flex items-center gap-2.5" aria-label="Verify AI home">
-      <span className="grid h-9 w-9 place-items-center rounded-xl bg-gradient-brand text-white shadow-md shadow-indigo-500/30 transition group-hover:rotate-6">
+      <span className="grid h-9 w-9 place-items-center rounded-xl bg-gradient-brand text-white shadow-md shadow-indigo-500/30 transition">
         <Icon name="check" className="h-5 w-5" strokeWidth={3} />
       </span>
       <span className={`font-display text-lg font-bold tracking-tight ${dark ? 'text-white' : 'text-ink'}`}>
-        Verify <span className="text-gradient">AI</span>
+        Verify <span className={dark ? 'text-indigo-300' : 'text-accent'}>AI</span>
       </span>
     </Link>
   )
@@ -103,7 +102,7 @@ export function Navbar({ links, right }) {
 export function Footer() {
   return (
     <footer className="relative mt-24 overflow-hidden bg-[#0b1024] text-slate-300">
-      <div className="pointer-events-none absolute -top-40 left-1/2 h-80 w-[60rem] -translate-x-1/2 rounded-full bg-indigo-600/25 blur-3xl" />
+      <div className="pointer-events-none absolute -top-40 left-1/2 h-80 w-[60rem] -translate-x-1/2 rounded-full bg-indigo-600/12 blur-3xl" />
       <div className="relative mx-auto grid max-w-6xl gap-10 px-6 py-14 md:grid-cols-[1.4fr_1fr_1fr_1fr]">
         <div>
           <Logo dark />
@@ -149,37 +148,9 @@ export function Footer() {
 }
 
 /* ---------- Motion helpers ---------- */
-export function Reveal({ children, delay = 0, className = '', as: Tag = 'div' }) {
-  const ref = useRef(null)
-  const [shown, setShown] = useState(false)
-  useEffect(() => {
-    const el = ref.current
-    if (!el || !('IntersectionObserver' in window)) { setShown(true); return }
-    const io = new IntersectionObserver(([e]) => { if (e.isIntersecting) { setShown(true); io.disconnect() } }, { threshold: 0.12 })
-    io.observe(el)
-    return () => io.disconnect()
-  }, [])
-  return (
-    <Tag ref={ref} className={`${className} transition duration-700 ease-out ${shown ? 'translate-y-0 opacity-100' : 'translate-y-5 opacity-0'}`}
-      style={{ transitionDelay: `${delay}ms` }}>
-      {children}
-    </Tag>
-  )
-}
-
-export function useTypewriter(words, { speed = 55, pause = 1600 } = {}) {
-  const [i, setI] = useState(0), [n, setN] = useState(0), [del, setDel] = useState(false)
-  useEffect(() => {
-    const word = words[i % words.length]
-    const t = setTimeout(() => {
-      if (!del && n < word.length) setN(n + 1)
-      else if (!del) setDel(true)
-      else if (n > 0) setN(n - 1)
-      else { setDel(false); setI(i + 1) }
-    }, !del && n === word.length ? pause : del ? speed / 2 : speed)
-    return () => clearTimeout(t)
-  }, [words, i, n, del, speed, pause])
-  return words[i % words.length].slice(0, n)
+// Sections used to fade in on scroll, which left them blank until then. They now simply show.
+export function Reveal({ children, className = '' }) {
+  return <div className={className}>{children}</div>
 }
 
 export function CountUp({ to, duration = 900 }) {
@@ -207,7 +178,7 @@ export function ScrollTop() {
   }, [])
   return (
     <button onClick={() => window.scrollTo({ top: 0 })} aria-label="Back to top"
-      className={`fixed right-5 bottom-5 z-40 grid h-11 w-11 place-items-center rounded-full bg-gradient-brand text-white shadow-lg shadow-indigo-500/40 transition hover:-translate-y-1 ${show ? 'opacity-100' : 'pointer-events-none opacity-0'}`}>
+      className={`fixed right-5 bottom-5 z-40 grid h-11 w-11 place-items-center rounded-full bg-gradient-brand text-white shadow-lg shadow-indigo-500/40 transition ${show ? 'opacity-100' : 'pointer-events-none opacity-0'}`}>
       <Icon name="up" />
     </button>
   )
@@ -237,11 +208,11 @@ export function LabelBadge({ label, className = '' }) {
 }
 
 export const verdictStyle = {
-  'Mostly supported': { plain: "Likely real", cls: 'from-emerald-500 to-teal-500', chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200', icon: 'shield' },
-  'Mostly refuted': { plain: "Likely fake", cls: 'from-rose-500 to-pink-500', chip: 'bg-rose-50 text-rose-700 ring-rose-200', icon: 'alert' },
-  Mixed: { plain: "Partly false", cls: 'from-orange-500 to-amber-500', chip: 'bg-orange-50 text-orange-700 ring-orange-200', icon: 'scale' },
-  'Partly unproven': { plain: "Partly unproven", cls: 'from-orange-500 to-amber-500', chip: 'bg-orange-50 text-orange-700 ring-orange-200', icon: 'scale' },
-  'Not enough evidence': { plain: "Can't verify", cls: 'from-slate-500 to-indigo-400', chip: 'bg-slate-100 text-slate-700 ring-slate-200', icon: 'search' },
+  'Mostly supported': { plain: "Likely real", cls: 'from-emerald-600 to-emerald-700', chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200', icon: 'shield' },
+  'Mostly refuted': { plain: "Likely fake", cls: 'from-rose-600 to-rose-700', chip: 'bg-rose-50 text-rose-700 ring-rose-200', icon: 'alert' },
+  Mixed: { plain: "Partly false", cls: 'from-orange-500 to-orange-600', chip: 'bg-orange-50 text-orange-700 ring-orange-200', icon: 'scale' },
+  'Partly unproven': { plain: "Partly unproven", cls: 'from-orange-500 to-orange-600', chip: 'bg-orange-50 text-orange-700 ring-orange-200', icon: 'scale' },
+  'Not enough evidence': { plain: "Can't verify", cls: 'from-slate-500 to-slate-600', chip: 'bg-slate-100 text-slate-700 ring-slate-200', icon: 'search' },
 }
 // The answer the user saw (Likely REAL, Can't tell, SATIRE…), coloured by its tone.
 export const answerStyle = {

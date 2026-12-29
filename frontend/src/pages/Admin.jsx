@@ -272,7 +272,7 @@ function FeedbackInbox() {
       </div>
       {err && <p className="mt-4 text-rose-700">{err}</p>}
       {!rows ? <div className="mt-4 space-y-3">{[0, 1].map(i => <div key={i} className="h-28 rounded-2xl skeleton" />)}</div>
-        : rows.length === 0 ? <div className="glass mt-4 rounded-3xl p-8 text-center text-mut">Nothing here. 🎉</div>
+        : rows.length === 0 ? <div className="glass mt-4 rounded-3xl p-8 text-center text-mut">Nothing here.</div>
           : <ul className="mt-4 space-y-3">{rows.map(f => (
             <li key={f.id} className="glass rounded-2xl p-5">
               <div className="flex flex-wrap items-center gap-2 text-xs text-mut">

@@ -120,8 +120,8 @@ export default function Chat() {
     <div className="mx-auto max-w-3xl">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <Pill><Icon name="sparkles" className="h-3.5 w-3.5" /> Chat</Pill>
-          <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Ask <span className="text-gradient">Verify AI</span></h1>
+          <Pill>Chat</Pill>
+          <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Ask <span className="text-accent">Verify AI</span></h1>
         </div>
         {messages.length > 0 && <button onClick={() => { setMessages([]); window.scrollTo({ top: 0 }); box.current?.focus({ preventScroll: true }) }} disabled={busy} className="btn-ghost !px-3 !py-1.5 text-sm">New chat</button>}
       </div>
