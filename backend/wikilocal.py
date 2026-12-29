@@ -175,6 +175,16 @@ class LocalWikipedia:
         ).fetchall()
         return [self._result(row) for row in rows]
 
+    def about_things_of(self, things, owner, limit=3):
+        """Titles such as "States and union territories of India" for ("states", "India"), shortest first."""
+        first, last = title_key(things), title_key(owner)
+        if len(first) < 3 or not last:
+            return []
+        rows = self._db().execute(
+            "SELECT title FROM pages WHERE title_key >= ? AND title_key < ? LIMIT 5000", (first + " ", first + "!")).fetchall()
+        ends = (f" of {last}", f" of the {last}", f" in {last}", f" in the {last}")
+        return sorted((title for (title,) in rows if title_key(title).endswith(ends)), key=len)[:limit]
+
     def page(self, page_id):
         """(page_id, title, url, text) or None."""
         try:

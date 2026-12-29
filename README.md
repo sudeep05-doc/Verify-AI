@@ -338,6 +338,22 @@ claim, and a page *about* a myth ("Ten-percent-of-the-brain myth") does not eith
 longer confirms a general statement ("Sky turns green in South Dakota" for "The sky is green"), and a fact-checker's
 headline never confirms a claim. On 35 unseen myths and facts with live search: 21 -> 25 right, 5 -> 2 wrong. Switch: `myths`.
 
+### How many (`backend/counts.py`)
+
+"India has 28 states", "Spiders have six legs", "Brazil has won the FIFA World Cup five times": the numbers given for the
+same thing are read from the subject's own article and from articles such as "Moons of Mars" or "Human skeleton" ("23 pairs
+of chromosomes" is 46). Both models must agree with the sentence. A "no" needs a different number and the claimed one
+nowhere; a "yes" from a partial count ("the 48 contiguous states") is dropped when the articles say another number more
+often. "About 6,650 km" is not denied by a figure within 10%.
+
+Sizes ("K2 is 7,200 metres high") are read from the opening of the subject's article. For a "yes" the claim is asked with the
+article's own figure ("Big Ben is 316 ft tall" for 96 metres), because the models cannot convert or round. A list of several
+heights, a part ("2415 km of its total length are navigable") and heights reached by climbers prove nothing. On 28 sizes
+written before any answer was seen (Wikipedia alone): 16 -> 20 right, 2 -> 0 wrong.
+
+On 36 number facts written before any answer was seen (Wikipedia alone): 17 -> 28 right, 1 -> 2 wrong; one of the two wrong
+ones was fixed afterwards. Switch: `counts`. Known miss: "Neptune has two moons".
+
 ## Live web evidence (third step)
 Evidence is gathered in three steps: the local Wikipedia copy, then online Wikipedia, then `backend/websearch.py`:
 live **Wikidata** facts (heads of government, capitals, populations, dates, positions held with start/end dates),

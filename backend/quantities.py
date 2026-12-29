@@ -357,6 +357,31 @@ def compare(claim, sentence, title=""):
     return comparisons
 
 
+ABOUT_FACTOR = 1.1     # "about 6,650 km" allows 10% either way
+
+
+def nearly(claim, sentence):
+    """True if the claim says "about" and the sentence gives a figure of the same kind within 10% of it."""
+    stated = find_quantities(sentence)
+    about = lambda quantity: re.search(r"\b(?:about|around|approximately|roughly|some|circa|nearly|almost)\s+$", claim[:quantity.start], re.I)
+    return any(about(claimed) and claimed.kind == other.kind and _factor(claimed, other) <= ABOUT_FACTOR
+               for claimed in find_quantities(claim) for other in stated)
+
+
+def same_figure(claimed, stated):
+    """True for the very same figure, also when rounded to the claim's last digit ("73 metres" for 72.5 m)."""
+    if claimed.kind != stated.kind:
+        return False
+    if _factor(claimed, stated) <= 1.0005:
+        return True
+    figure = re.search(r"\d[\d,]*(?:\.(\d+))?", claimed.text)
+    value = float(figure[0].replace(",", "")) if figure else 0
+    if value < 20 or claimed.low != claimed.high or stated.low != stated.high:
+        return False
+    step = claimed.low / value * 10 ** -len(figure[1] or "")
+    return abs(claimed.low - stated.low) <= 0.5 * step * 1.0001
+
+
 def mismatch_confidence(factor):
     """0.8 at 10x apart, up to 0.97 at 1000x or more; exact figures 25%-10x apart get 0.75-0.8."""
     if math.isinf(factor):
