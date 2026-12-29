@@ -27,7 +27,7 @@ export default function Contact() {
   }
   return (
     <div className="mx-auto max-w-2xl">
-      <Pill><Icon name="sparkles" className="h-3.5 w-3.5" /> Contact</Pill>
+      <Pill>Contact</Pill>
       <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Contact us</h1>
       <p className="mt-2 text-mut">Found a wrong answer, a bug, or have a question about your data? Tell us here. The project team reads every message.</p>
       {sent ? (

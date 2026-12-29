@@ -100,7 +100,7 @@ function GuestBanner({ guest }) {
   const left = guest.remaining
   return (
     <div className="mt-5 flex flex-wrap items-center gap-3 rounded-2xl bg-indigo-50/80 px-4 py-3 text-sm ring-1 ring-indigo-100">
-      <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-gradient-brand text-white"><Icon name="sparkles" className="h-4 w-4" /></span>
+      <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-gradient-brand text-white"><Icon name="shield" className="h-4 w-4" /></span>
       <span className="min-w-0 grow basis-56 text-slate-700">
         <b className="text-ink">Guest mode:</b>{' '}
         {guest.paused
@@ -198,8 +198,8 @@ export default function Verify() {
 
   return (
     <div>
-      <Pill><Icon name="sparkles" className="h-3.5 w-3.5" /> Claim verification</Pill>
-      <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Verify <span className="text-gradient">{mode === 'url' ? 'a news link' : mode === 'image' ? 'an image' : 'text'}</span></h1>
+      <Pill>Claim verification</Pill>
+      <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Verify <span className="text-accent">{mode === 'url' ? 'a news link' : mode === 'image' ? 'an image' : 'text'}</span></h1>
       <p className="mt-1 text-mut">{mode === 'url'
         ? 'Paste a link to an English news article. We read it, check its claims and look at the headline, the website and the date.'
         : mode === 'image'
@@ -259,7 +259,7 @@ export default function Verify() {
           <span className="text-sm text-mut">Try an example:</span>
           {EXAMPLES.map(ex => (
             <button key={ex.label} onClick={() => { setText(ex.text); setErr('') }} disabled={busy}
-              className="rounded-full bg-white/80 px-3 py-1.5 text-xs font-semibold text-slate-700 ring-1 ring-line transition hover:-translate-y-0.5 hover:text-brand hover:ring-indigo-200 disabled:opacity-50">
+              className="rounded-full bg-white/80 px-3 py-1.5 text-xs font-semibold text-slate-700 ring-1 ring-line transition hover:text-brand hover:ring-indigo-200 disabled:opacity-50">
               {ex.label}
             </button>
           ))}

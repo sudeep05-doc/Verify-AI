@@ -48,7 +48,7 @@ export default function Auth({ mode }) {
         <div className="glass w-full max-w-md animate-fade-up rounded-3xl p-7 sm:p-9">
           <div className="text-center">
             <span className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-gradient-brand text-white shadow-lg shadow-indigo-500/30">
-              <Icon name={su ? 'sparkles' : 'shield'} className="h-7 w-7" />
+              <Icon name={su ? 'user' : 'shield'} className="h-7 w-7" />
             </span>
             <h1 className="mt-4 font-display text-2xl font-extrabold">{su ? 'Create your account' : 'Welcome back'}</h1>
             <p className="mt-1 text-sm text-mut">{su ? 'Start checking claims against real evidence.' : 'Log in to continue to Verify AI'}</p>

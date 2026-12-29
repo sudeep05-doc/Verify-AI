@@ -64,7 +64,7 @@ export default function Profile() {
             if (!confirm('Permanently delete your account and all history?')) return 'Cancelled.'
             await api('/me/delete', 'POST', { password: del }); forgetChat(); setUser(null); return 'Deleted.' })} className="space-y-3">
             <input className="field" type="password" placeholder="Confirm with your password" value={del} onChange={e => setDel(e.target.value)} required />
-            <button className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-br from-rose-500 to-pink-600 px-5 py-3 font-semibold text-white shadow-lg shadow-rose-500/30 transition hover:-translate-y-0.5">
+            <button className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-br from-rose-500 to-pink-600 px-5 py-3 font-semibold text-white shadow-lg shadow-rose-500/30 transition">
               <Icon name="trash" className="h-4 w-4" /> Delete my account
             </button><Msg m={m3} />
           </form>

@@ -31,7 +31,7 @@ export default function Shared() {
           <div className="font-semibold">Someone shared this Verify AI result with you</div>
           <div className="text-mut">Checked {when(r.created)}. Facts can change, so check again for the latest sources.</div>
         </div>
-        <Link to="/verify" className="btn-primary !py-2 text-sm max-sm:w-full"><Icon name="sparkles" className="h-4 w-4" /> Check your own claim</Link>
+        <Link to="/verify" className="btn-primary !py-2 text-sm max-sm:w-full"><Icon name="check" className="h-4 w-4" /> Check your own claim</Link>
       </div>
       {r.text && (
         <blockquote className="mt-6 rounded-2xl border border-line bg-white p-5 text-[15px] leading-7 break-words whitespace-pre-wrap">

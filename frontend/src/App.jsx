@@ -72,7 +72,7 @@ function Layout({ guestOk = false }) {
       {user ? (
         <Navbar
           links={[{ label: 'Dashboard', to: '/dashboard' }, { label: 'Verify', to: '/verify' }, { label: 'Chat', to: '/chat' }, { label: 'History', to: '/history' }]}
-          right={<><Link to="/verify" className="btn-primary !py-2 text-sm"><Icon name="sparkles" className="h-4 w-4" /> New check</Link><UserMenu /></>}
+          right={<><Link to="/verify" className="btn-primary !py-2 text-sm"><Icon name="check" className="h-4 w-4" /> New check</Link><UserMenu /></>}
         />
       ) : (
         <Navbar
@@ -93,7 +93,7 @@ function Layout({ guestOk = false }) {
 const NotFound = () => (
   <div className="grid min-h-screen place-items-center px-6">
     <div className="glass max-w-md rounded-3xl p-10 text-center">
-      <div className="font-display text-7xl font-extrabold text-gradient">404</div>
+      <div className="font-display text-7xl font-extrabold text-accent">404</div>
       <h1 className="mt-2 font-display text-2xl font-bold">Page not found</h1>
       <p className="mt-2 text-mut">The page you were looking for doesn’t exist or was moved.</p>
       <Link to="/" className="btn-primary mt-6">Back to home</Link>

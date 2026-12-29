@@ -25,10 +25,10 @@ export default function Dashboard() {
   const supportedClaims = (rows || []).reduce((n, r) => n + (r.claims || []).filter(c => c.label === 'SUPPORTS').length, 0)
 
   const tiles = [
-    { label: 'Total checks', value: s?.total ?? 0, icon: 'shield', tint: 'from-sky-500 to-indigo-500' },
-    { label: 'Claims analysed', value: claims, icon: 'split', tint: 'from-indigo-500 to-violet-500', note: rows && rows.length === 50 ? 'last 50 checks' : null },
-    { label: 'Claims supported', value: supportedClaims, icon: 'check', tint: 'from-emerald-500 to-teal-500' },
-    { label: 'Checks answered Real', value: counts.real, icon: 'book', tint: 'from-violet-500 to-fuchsia-500' },
+    { label: 'Total checks', value: s?.total ?? 0, icon: 'shield', tint: 'from-indigo-500 to-indigo-600' },
+    { label: 'Claims analysed', value: claims, icon: 'split', tint: 'from-indigo-500 to-indigo-600', note: rows && rows.length === 50 ? 'last 50 checks' : null },
+    { label: 'Claims supported', value: supportedClaims, icon: 'check', tint: 'from-emerald-600 to-emerald-700' },
+    { label: 'Checks answered Real', value: counts.real, icon: 'book', tint: 'from-indigo-500 to-indigo-600' },
   ]
 
   return (
@@ -36,17 +36,17 @@ export default function Dashboard() {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-sm font-semibold text-brand">{greeting()}</p>
-          <h1 className="font-display text-3xl font-extrabold sm:text-4xl">Hello, {user.name.split(' ')[0]} 👋</h1>
+          <h1 className="font-display text-3xl font-extrabold sm:text-4xl">Hello, {user.name.split(' ')[0]}</h1>
           <p className="mt-1 text-mut">Here is your verification activity at a glance.</p>
         </div>
-        <Link to="/verify" className="btn-primary"><Icon name="sparkles" className="h-4 w-4" /> Verify new text</Link>
+        <Link to="/verify" className="btn-primary"><Icon name="check" className="h-4 w-4" /> Verify new text</Link>
       </div>
 
       <div className="mt-8 grid grid-cols-2 gap-4 lg:grid-cols-4">
         {tiles.map((t, i) => (
           <Reveal key={t.label} delay={i * 60}>
-            <div className="glass group h-full rounded-2xl p-5 transition hover:-translate-y-1 hover:shadow-xl">
-              <span className={`grid h-10 w-10 place-items-center rounded-xl bg-gradient-to-br ${t.tint} text-white shadow-md transition group-hover:scale-110`}>
+            <div className="glass group h-full rounded-2xl p-5 transition hover:shadow-xl">
+              <span className={`grid h-10 w-10 place-items-center rounded-xl bg-gradient-to-br ${t.tint} text-white shadow-md transition`}>
                 <Icon name={t.icon} className="h-5 w-5" />
               </span>
               <div className="mt-4 font-display text-3xl font-extrabold tabular-nums">
@@ -94,7 +94,7 @@ export default function Dashboard() {
           <div className="space-y-3">
             {s.recent.map(c => (
               <Link key={c.id} to={`/check/${c.id}`}
-                className="glass flex items-center gap-4 rounded-2xl p-4 transition hover:-translate-y-0.5 hover:shadow-lg">
+                className="glass flex items-center gap-4 rounded-2xl p-4 transition hover:shadow-lg">
                 <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-indigo-50 text-brand"><Icon name="news" className="h-5 w-5" /></span>
                 <div className="min-w-0 flex-1">
                   <div className="truncate font-medium">{c.text}</div>

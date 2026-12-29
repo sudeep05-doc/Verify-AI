@@ -381,7 +381,6 @@ export default function Result({ r }) {
       {r.overall_verdict && (
         <>
           <div className={`relative animate-fade-up overflow-hidden rounded-3xl bg-gradient-to-br ${v.cls} p-6 text-white shadow-xl sm:p-8`}>
-            <div className="absolute -top-12 -right-12 h-48 w-48 rounded-full bg-white/10" />
             <div className="relative flex flex-wrap items-center gap-6">
               <ClaimRing claims={claims} />
               <div className="min-w-0 grow basis-64 max-sm:order-first sm:basis-0">
