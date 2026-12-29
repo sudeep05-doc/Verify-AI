@@ -16,6 +16,7 @@ from functools import lru_cache
 import httpx
 
 import article as articles
+import citizenship
 import counts
 import oneanswer
 import quantities
@@ -229,6 +230,7 @@ FEATURES = {
     "backed_support": True,    # a not-quite-sure "yes" from the Wikipedia model needs a hint of it from the other model
     "general_facts": True,     # one club's page says nothing about what all teams are like
     "one_answer": True,        # who painted / won / was first, and "X is taller than Y", from the other thing's article
+    "citizenship": True,       # "Elon Musk is a European citizen" compared with the countries on record
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
     "sentence_nli": os.getenv("SENTENCE_NLI", "0") == "1",       # the 8 best sentences per page scored one by one
     "meaning_variants": os.getenv("MEANING_VARIANTS", "0") == "1",  # "Soul Food (film)" vs "Soul food"
@@ -3119,6 +3121,35 @@ def _with_web_evidence(claim, evidence):
     return _article_over_headline(claim, evidence + added), failed
 
 
+def _citizenship(claim, evidence):
+    """"Elon Musk is a European citizen": the record lists South Africa, Canada and the United States."""
+    asked = citizenship.claimed(claim) if FEATURES["citizenship"] and WEB_SEARCH and not _NEWS_MODE.get() else None
+    label = _aggregate_stance([item["_scores"] for item in evidence])[0] if evidence else "NOT ENOUGH INFO"
+    if not asked or (asked.plain and label in ("SUPPORTS", "REFUTES")):
+        return evidence
+    try:
+        found = websearch.citizenships(asked.subject)
+    except Exception:  # noqa: BLE001 - live records are optional
+        logger.warning("Citizenship record unavailable", exc_info=True)
+        return evidence
+    if not found or not citizenship.same_person(asked.subject, found[0]):
+        return evidence
+    name, url, held = found
+    answer = citizenship.judge(asked, held)
+    if not answer:
+        return evidence
+    if answer.holds == asked.denied:    # the record shows no such citizenship: does the person's article hint at one?
+        page, sentences = _opening_sentences(name, 2000) if wikilocal.get() is not None else (None, [])
+        if (asked.plain and not page) or citizenship.doubt(asked, sentences):
+            return evidence
+    said = f"{name} {answer.because}."
+    scores = {"entailment": 0.97 if answer.holds else 0.01, "neutral": 0.02, "contradiction": 0.01 if answer.holds else 0.97}
+    against = "contradiction" if answer.holds else "entailment"
+    others = [_silenced(item) if item["_scores"][against] >= BLOCKING_STANCE else item for item in evidence if item["url"] != url]
+    return [{"source": f"Wikidata: {name}", "url": url, "snippet": said, "stance": _passage_stance(scores), "scores": dict(scores),
+             "_scores": scores, "_primary": True, "_fresh": True, "_title": name}] + others
+
+
 # Wikidata measures and the words a claim uses for each: "1,642 metres deep" is a depth,
 # so "The elevation of Lake Baikal is 456 metres" must not be compared with it.
 _MEASURE_WORDS = {
@@ -3494,7 +3525,7 @@ def _check_claim(claim):
     evidence = _measured(normalized_claim, _counted(normalized_claim, _one_answer(normalized_claim, _without_unbacked_support(
         normalized_claim, _known_myth(normalized_claim, _second_look(normalized_claim, evidence))))))
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
-    evidence = _without_odd_headlines(normalized_claim, evidence)
+    evidence = _citizenship(normalized_claim, _without_odd_headlines(normalized_claim, evidence))
     evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)
     boast = _boast_limit(normalized_claim) if FEATURES["ranking_check"] else 0

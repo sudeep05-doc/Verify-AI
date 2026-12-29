@@ -371,6 +371,21 @@ def _value_text(value, labels):
     return str(value) if isinstance(value, str) else ""
 
 
+def citizenships(name):
+    """(label, url, [(country, ended?)]) for the person Wikidata finds under `name`, or None if it finds no person."""
+    bucket = _time_bucket()
+    ids = _wikidata_entity_ids(name, bucket)
+    entity = _wikidata_entities(ids, bucket).get(ids[0], {}) if ids else {}
+    values = lambda prop: [(statement, statement.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id"))
+                           for statement in entity.get("claims", {}).get(prop, []) if statement.get("rank") != "deprecated"]
+    if "Q5" not in {value for _, value in values("P31")}:
+        return None
+    held = [(statement, value) for statement, value in values("P27")]
+    labels = _wikidata_labels(tuple(sorted({value for _, value in held if value})), bucket) if held else {}
+    return (entity.get("labels", {}).get("en", {}).get("value") or name, f"https://www.wikidata.org/wiki/{ids[0]}",
+            [(labels.get(value, ""), bool(statement.get("qualifiers", {}).get("P582"))) for statement, value in held])
+
+
 def wikidata_facts(name, limit_values=3):
     """Plain sentences of live facts about the best Wikidata match for `name`."""
     bucket = _time_bucket()
