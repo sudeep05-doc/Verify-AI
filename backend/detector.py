@@ -16,6 +16,7 @@ from functools import lru_cache
 import httpx
 
 import article as articles
+import counts
 import oneanswer
 import quantities
 import websearch
@@ -224,6 +225,7 @@ FEATURES = {
     "second_look": os.getenv("SECOND_LOOK", "1") == "1",  # undecided claims: more pages, read sentence by sentence
     "own_page_refute": True,   # the subject's own article may say "no" with one shared word when both models are sure
     "myths": True,             # Wikipedia's lists of misconceptions; one headline does not make a general fact
+    "counts": True,            # "India has 28 states": the number on the subject's own page
     "backed_support": True,    # a not-quite-sure "yes" from the Wikipedia model needs a hint of it from the other model
     "general_facts": True,     # one club's page says nothing about what all teams are like
     "one_answer": True,        # who painted / won / was first, and "X is taller than Y", from the other thing's article
@@ -2439,6 +2441,7 @@ def _amount_comparisons(claim, item):
     ]
 
 
+SAME_FIGURE_FACTOR = 1.0005  # the very same figure, to the last digit
 SAME_AMOUNT_FACTOR = 1.03   # within 3%: the same figure, rounded ("8,849" for 8,848.86)
 
 
@@ -2453,7 +2456,7 @@ def _amount_checked_scores(scores, comparisons, any_agreement):
     agreements = [item for item in comparisons if item.agrees and item.factor <= SAME_AMOUNT_FACTOR
                   and exact.match(item.claim_text) and exact.match(item.source_text)]
     # The very same figure, to the last digit, stays an agreement next to other mountains' heights.
-    same = [item for item in agreements if item.factor <= 1.0005 and len(re.sub(r"\D", "", item.claim_text)) >= 4]
+    same = [item for item in agreements if item.factor <= SAME_FIGURE_FACTOR and len(re.sub(r"\D", "", item.claim_text)) >= 4]
     if FEATURES["amount_check"] and agreements and (same or not mismatches) and scores["entailment"] < STRONG_STANCE:
         # The source gives the same amount for the same measure ("the 8848 m height" for
         # "8,849 metres tall"): the model reads small rounding differences as a contradiction.
@@ -2639,6 +2642,11 @@ def _score_passages(claim, retrieved):
         scores = _scored_as(item, _without_hedged_refutation, item["snippet"], claim, scores)
         scores = _scored_as(item, _direction_checked_scores, item["snippet"], claim, scores)
         scores = _amount_checked_scores(scores, compared, any_agreement)
+        if FEATURES["counts"] and scores["contradiction"] >= BLOCKING_STANCE and quantities.nearly(claim, item["snippet"]):
+            # "about 6,650 km" is not denied by "7,088 km".
+            level = BLOCKING_STANCE - 0.01
+            scores = {**scores, "contradiction": level, "neutral": max(0.0, 1 - level - scores["entailment"]),
+                      "_note": "The source gives a slightly different figure."}
         scores = _event_checked_scores(item["snippet"], claim, scores)
         scores = _capital_checked_scores(item["snippet"], claim, scores)
         scores = _year_checked_scores(item, claim, scores)
@@ -2751,11 +2759,41 @@ def _second_look(claim, evidence):
 SURE_SUPPORT, SURE_OWN_SUPPORT, SUPPORT_BACKING = 0.98, 0.9, 0.1
 
 
+_A_MEASURE = re.compile(r"\b(?:heights?|high|tall|elevation|summit|lengths?|long|depths?|deep|widths?|wide|area|mass|weigh\w*|sea level)\b", re.I)
+_A_PART = re.compile(r"\bof (?:its|the|their)\s+(?:(?:total|entire|whole|overall)\s+)?(?:length|height|depth|course)\b|\bnavigable\b", re.I)
+
+
+def _only_figure(claim, sentence):
+    """True if the claimed figure is the only one of its kind in the sentence ("72.5 m (238 ft)" is one)."""
+    claimed = quantities.find_quantities(claim)
+    stated = [one for one in quantities.find_quantities(sentence) if claimed and one.kind == claimed[0].kind]
+    return bool(stated) and any(quantities.same_figure(claimed[0], one) for one in stated) and all(
+        max(one.high, claimed[0].high) <= SAME_AMOUNT_FACTOR * min(one.low, claimed[0].low) for one in stated)
+
+
+def _gives_the_figure(claim, item):
+    """True if the subject's own article gives the claimed figure in a sentence without any other ("8,848.86 m").
+
+    A list ("Lhotse, 8516 m; Nuptse, 7855 m; Changtse, 7580 m") gives the figures of other things, and so does "a type of
+    moss grows at 6480 m"."""
+    if not item.get("_primary") or not item["_scores"].get("_same_amount"):
+        return False
+    for sentence in _split_evidence_sentences(item["snippet"]) or [item["snippet"]]:
+        if (_A_MEASURE.search(sentence) and quantities.compare(claim, sentence, item.get("_title", ""))
+                and _only_figure(claim, sentence)):
+            return True
+    return False
+
+
 def _without_unbacked_support(claim, evidence):
-    if not FEATURES["backed_support"] or not WIKI_NLI_MODEL or _aggregate_stance([item["_scores"] for item in evidence])[0] != "SUPPORTS":
+    if not FEATURES["backed_support"] or not WIKI_NLI_MODEL:
+        return evidence
+    # Sources that disagree count too: the subject's own article would then decide alone (_primary_override).
+    if _primary_override(*_aggregate_stance([item["_scores"] for item in evidence]), evidence)[0] != "SUPPORTS":
         return evidence
     yes = [item for item in evidence if item["_scores"]["entailment"] >= BLOCKING_STANCE]
-    if any(not _is_wikipedia(item) or item["_scores"]["entailment"] >= (SURE_OWN_SUPPORT if item.get("_primary") else SURE_SUPPORT)
+    # The same figure in the source ("8,848.86 m" for "8,849 metres") needs no second opinion.
+    if any(_gives_the_figure(claim, item) or not _is_wikipedia(item) or item["_scores"]["entailment"] >= (SURE_OWN_SUPPORT if item.get("_primary") else SURE_SUPPORT)
            for item in yes):
         return evidence
     second = _nli_batch([_same_number_style(item["snippet"]) for item in yes], _same_number_style(claim))
@@ -2770,6 +2808,8 @@ def _without_unbacked_support(claim, evidence):
 # strike the same place twice"). Most claims share too few words with any of them to be looked at.
 _MYTH_LISTS = tuple(f"List of common misconceptions about {topic}" for topic in (
     "history", "the Middle Ages", "science, technology, and mathematics", "arts and culture", "language learning"))
+_MYTH_PAGES = ("Flat Earth", "Vaccines and autism")     # articles of their own, whose opening denies the myth outright
+_DENIES = re.compile(r"\b(?:disproven|conspiracy theor\w+|(?:does|do|did) not cause|no (?:credible )?link|debunked)\b", re.I)
 _ABOUT_A_MYTH = re.compile(r"\b(?:myths?|misconceptions?|conspiracy|hoax(?:es)?|urban legends?|denial|pseudoscience)\b", re.I)
 MYTH_WORDS, MYTH_SURE, MYTH_SENTENCES = 0.6, 0.95, 8
 
@@ -2784,6 +2824,9 @@ def _corrections():
             words = {_stem(word) for word in _content_words(sentence)}
             if 3 <= len(words) <= 45:
                 found.append((sentence, words, page))
+    for name in _MYTH_PAGES:
+        page, sentences = _opening_sentences(name, 40)
+        found += [(sentence, {_stem(word) for word in _content_words(sentence)}, page) for sentence in sentences if _DENIES.search(sentence)]
     return found
 
 
@@ -2817,7 +2860,7 @@ def _known_myth(claim, evidence):
     if any(min(a["entailment"], b["entailment"]) >= LOOK_LEANING for a, b in zip(first, second)):
         return evidence
     level, row, scores = max(((min(a["contradiction"], b["contradiction"]), row, a) for row, a, b in zip(rows, first, second)),
-                             key=lambda found: found[0])
+                             key=lambda found: (round(found[0], 2), -len(found[1][2])))
     if level < MYTH_SURE:
         return evidence
     return [_fact_item(row[3], row[2], dict(scores))] + [
@@ -2930,6 +2973,109 @@ def _one_answer(claim, evidence):
         return evidence
     _, (page, sentence), scores = max(clear, key=lambda found: found[0])
     return [_fact_item(page, sentence, dict(scores))] + [item for item in evidence if item["url"] != page[1]]
+
+
+_SIZE = re.compile(r"^(?P<subject>.+?)\s+(?:is|are|was|stands|measures)\s+(?P<about>(?:about|around|approximately|roughly|nearly|almost)\s+)?"
+                   r"\d[\d,.]*\s*[a-z]+\s+(?:high|tall|long|deep|wide)[.!]*$", re.I)
+MEASURE_SENTENCES = 15      # the opening of the article, where its main measurements stand
+
+
+def _measured(claim, evidence):
+    """"K2 is 7,200 metres high": the opening of its article says "at 8611 metres above sea level"."""
+    match = _SIZE.match(claim) if FEATURES["counts"] and wikilocal.get() is not None and not _NEWS_MODE.get() else None
+    claimed = quantities.find_quantities(claim) if match else []
+    if len(claimed) != 1 or claimed[0].kind != "length":
+        return evidence
+    page, sentences = _opening_sentences(re.sub(r"^the\s+", "", match["subject"], flags=re.I), 2000)
+    rows = [(place, sentence, stated) for place, sentence in enumerate(sentences) if _A_MEASURE.search(sentence) and not _A_PART.search(sentence)
+            and (stated := [one for one in quantities.find_quantities(sentence) if one.kind == "length"])]
+    apart = quantities.ABOUT_FACTOR if match["about"] else SAME_AMOUNT_FACTOR
+    # The claimed figure anywhere in the article, other than in a list of several things, is a reason to doubt a "no".
+    near = any(max(one.high, claimed[0].high) <= apart * min(one.low, claimed[0].low)
+               for _, _, stated in rows if len(stated) < 3 for one in stated)
+    named = _stem(match["subject"].split()[-1].casefold())
+    shown = {sentence: sentence if named in sentence.casefold() else f"{page[0]}: {sentence}" for _, sentence, _ in rows}
+    judge = lambda premises, hypotheses: list(zip(
+        _scored_as({"source": "Wikipedia"}, _nli_batch, premises, hypotheses), _nli_batch(premises, hypotheses)))
+    quiet = lambda items, side: [_silenced(item) if item["_scores"][side] >= BLOCKING_STANCE else item for item in items]
+    # "Big Ben is 96 metres tall" is asked as "Big Ben is 316 ft tall": the models cannot convert or round.
+    # Further down, "they managed to reach 7,200 metres" is common, so only a sentence on the whole size counts there.
+    whole = re.compile(rf"\b(?:total|overall|full)\s+(?:length|height|depth)\b|\b(?:length|height|depth|elevation)\s+of\s+(?:the\s+)?"
+                       rf"{re.escape(re.sub('^the ', '', match['subject'], flags=re.I))}\b", re.I)
+    same = [(sentence, one) for place, sentence, stated in rows
+            if len(stated) < 3 and (place < MEASURE_SENTENCES or whole.search(sentence))    # three depths: three basins of a lake
+            for one in stated if quantities.same_figure(claimed[0], one)][:4]
+    doubted = False
+    for sentence, one in same:
+        first, second = judge([shown[sentence]], claim[:claimed[0].start] + one.text + claim[claimed[0].end:])[0]
+        if min(first["entailment"], second["entailment"]) >= COUNT_CONFIRM:
+            return [_fact_item(page, shown[sentence], dict(first))] + quiet(
+                [item for item in evidence if item["url"] != page[1]], "contradiction")
+        doubted = doubted or first["entailment"] >= COUNT_REFUTE
+    if doubted:     # one model reads the claimed figure in the article: no reason left to call the claim false
+        return quiet(evidence, "contradiction")
+    rows = [row for row in rows if row[0] < MEASURE_SENTENCES]
+    if near or not rows:
+        return evidence
+    judged = judge([_same_number_style(shown[sentence]) for _, sentence, _ in rows], _same_number_style(claim))
+    no = [(sentence, first) for (_, sentence, _), (first, second) in zip(rows, judged)
+          if min(first["contradiction"], second["contradiction"]) >= COUNT_REFUTE]
+    if not no:
+        return evidence
+    return [_fact_item(page, shown[no[0][0]], dict(no[0][1]))] + quiet([item for item in evidence if item["url"] != page[1]], "entailment")
+
+
+COUNT_CONFIRM, COUNT_REFUTE, COUNT_SENTENCES = 0.8, 0.9, 12
+
+
+def _counted(claim, evidence):
+    """"The United States has 28 states": its article says "consisting of 50 states"."""
+    asked = counts.counted(claim) if FEATURES["counts"] and wikilocal.get() is not None and not _NEWS_MODE.get() else None
+    so_far = _aggregate_stance([item["_scores"] for item in evidence])[0]
+    if not asked or _TIME_SENSITIVE.search(claim) or so_far == "REFUTES":
+        return evidence
+    rows, seen = [], set()
+    names = counts.article_names(asked)
+    if not asked.event:
+        # "Human skeleton" for the bones of the human body; not "Ecuadorian hermit crab" for the legs of crabs
+        own = _stem(asked.subject.split()[0].casefold())
+        names += wikilocal.get().about_things_of(asked.noun, asked.subject) + [
+            title for title, _, _ in wikilocal.get().search(f"{asked.noun} {asked.subject}", 4)
+            if _stem(title.split()[0].casefold()) == own]
+    for name in names:
+        page, sentences = _opening_sentences(name, 2000)
+        if not page or page[0] in seen:
+            continue
+        seen.add(page[0])
+        found = [(page, sentence, given) for sentence in sentences if (given := counts.numbers_given(asked, sentence))]
+        rows += sorted(found, key=lambda row: not any(counts.fits(asked, n) for n in row[2]))[:COUNT_SENTENCES]
+    if not rows:
+        return evidence
+    shown = [sentence if re.search(rf"\b{re.escape(_stem(asked.subject.split()[-1].casefold()))}", sentence, re.I) else f"{page[0]}: {sentence}"
+             for page, sentence, _ in rows]
+    hypothesis, premises = _same_number_style(claim), [_same_number_style(text) for text in shown]
+    first = _scored_as({"source": "Wikipedia"}, _nli_batch, premises, hypothesis)
+    second = _nli_batch(premises, hypothesis)
+    judged = [(page, text, a, min(a["entailment"], b["entailment"]), min(a["contradiction"], b["contradiction"]),
+               any(counts.fits(asked, n) for n in given)) for (page, _, given), text, a, b in zip(rows, shown, first, second)]
+    # Quote the plainest of the deciding sentences: one that names the subject itself, and a short one.
+    plainest = lambda row: (not row[1].startswith(f"{row[0][0]}: "), -len(row[1]))
+    yes = [row for row in judged if row[5] and row[3] >= COUNT_CONFIRM]
+    no = [row for row in judged if not row[5] and row[4] >= COUNT_REFUTE]
+    # "thirteen players and two umpires are on the field" does not outvote two sentences on "teams of eleven players".
+    # The claimed number standing anywhere for the same thing ("the 48 contiguous states") is a reason to doubt a "no".
+    if so_far == "SUPPORTS":
+        # "The 48 contiguous states" seemed to confirm 48 states, but the articles say "50 states" more often. Several
+        # different numbers ("two rear arms", "six arms") are partial counts and prove nothing.
+        rival = max((sum(given == other for (_, _, given), row in zip(rows, judged) if row[4] >= COUNT_REFUTE)
+                     for _, _, other in rows if not any(counts.fits(asked, n) for n in other)), default=0)
+        if rival < 2 or rival <= sum(row[5] for row in judged):
+            return evidence
+        return [_silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE else item for item in evidence]
+    if len(yes) < len(no) if yes else (not no or any(row[5] or row[3] >= LOOK_LEANING for row in judged)):
+        return evidence
+    page, text, scores = max(yes or no, key=plainest)[:3]
+    return [_fact_item(page, text, dict(scores))] + [item for item in evidence if item["url"] != page[1]]
 
 
 def _web_subjects(claim):
@@ -3345,8 +3491,8 @@ def _check_claim(claim):
 
     retrieved = _without_own_site(retrieved)
     evidence = _story_gate(normalized_claim, _score_passages(normalized_claim, retrieved))
-    evidence = _one_answer(normalized_claim, _without_unbacked_support(
-        normalized_claim, _known_myth(normalized_claim, _second_look(normalized_claim, evidence))))
+    evidence = _measured(normalized_claim, _counted(normalized_claim, _one_answer(normalized_claim, _without_unbacked_support(
+        normalized_claim, _known_myth(normalized_claim, _second_look(normalized_claim, evidence))))))
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
     evidence = _without_odd_headlines(normalized_claim, evidence)
     evidence = _story_gate(normalized_claim, evidence)
