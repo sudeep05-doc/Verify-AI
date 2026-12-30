@@ -122,8 +122,9 @@ _COMPARED = re.compile(
 _ORDINALS = {"second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10}
 _RANK = re.compile(rf"\b(?:(?P<nth>{'|'.join(_ORDINALS)}|\d+(?:st|nd|rd|th))[\s-]+)?"
                    r"(?P<top>largest|biggest|smallest|highest|tallest|lowest|longest|shortest|deepest|shallowest)\b(?P<rest>[^.;]*)", re.I)
+_EVERY_RANK = re.compile(_RANK.pattern.replace("(?P<rest>[^.;]*)", "(?=(?P<rest>[^.;]*))"), re.I)
 _KINDS = ("planet", "mountain", "ocean", "country", "continent", "river", "lake", "island", "desert", "sea", "building", "animal")
-_WHOLE_WORLD = re.compile(r"\b(?:world|earth|solar\s+system|planet)(?:'s|\u2019s)?\b", re.I)
+_WHOLE_WORLD = re.compile(r"\b(?:world|earth|overall|solar\s+system|planet)(?:'s|\u2019s)?\b", re.I)
 
 Comparison = namedtuple("Comparison", "a b scale a_is_more")
 
@@ -142,12 +143,12 @@ def _kinds(sentence):
             or (kind == "country" and re.search(r"\bcountries\b", sentence, re.I))}
 
 
-def world_rank(sentences, scale):
+def world_rank(sentences, scale, every=False):
     """[(place counted from the top, sentence, kinds)] for "K2 is the second-highest mountain on Earth"; from the bottom
-    the place is negative. Only ranks among everything of that kind in the world count, not "largest city in Australia"."""
+    the place is negative. every: also a second rank in one sentence. Only ranks among everything of that kind in the world count, not "largest city in Australia"."""
     found, tops = [], _SCALES[scale][1]
     for sentence in sentences:
-        for match in _RANK.finditer(sentence):
+        for match in (_EVERY_RANK if every else _RANK).finditer(sentence):
             sign = tops.get(match["top"].lower())
             if not sign or not _kinds(sentence):
                 continue
