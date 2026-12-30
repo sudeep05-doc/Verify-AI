@@ -63,11 +63,32 @@ def newest(recorded, written, today=None):
     return Figure(value, year, f"{value:,.0f}", "", "", "")
 
 
+_BODY = re.compile(r"\b(?:UN|UNFPA|U\.N\.|United\s+Nations|World\s+Bank|[Cc]ensus)\b")
+_IN_HEADLINE = re.compile(rf"\bpopulation\b[^.;:?]{{0,40}}?\b(?:at|is|was|reach(?:es|ed)|hits?|crosse[sd]|stands\s+at|of|to\s+(?:hit|reach|be))\s+{_NUMBER}[^.;:?]{{0,12}}?\bin\s+(?P<year>20\d\d)", re.I)
+
+
+def in_headlines(name, headlines, newest):
+    """The newest population a trusted headline gives with its year and the official body behind it: "UNFPA puts India's
+    population at 1.47 billion in 2026". Not a viral billboard, a forecast, or a figure far from the one already known."""
+    best = None
+    for item in headlines:
+        text, match = item["snippet"], _IN_HEADLINE.search(item["snippet"])
+        if not match or "?" in text or not _BODY.search(text) or not re.search(rf"\b{re.escape(name)}\b", text, re.I) or not match["scale"]:
+            continue
+        value, year, published = _value(match), int(match["year"]), (item.get("_published") or "")[:4]
+        apart = 1.03 + 0.02 * abs(year - newest.year)
+        if not published or year > int(published) or year <= newest.year or max(value, newest.value) > apart * min(value, newest.value):
+            continue
+        if best is None or year > best.year:
+            best = Figure(value, year, text[match.start("number"):match.end("scale")], item["source"], item["url"], text)
+    return best
+
+
 _PLACE = r"(?:the\s+)?(?P<place>[^\W\d][\w.'\u2019 -]*?)"
 _ABOUT = r"(?:(?:about|around|approximately|roughly|nearly|almost|over|more\s+than|some|an\s+estimated)\s+)*"
 _FOLK = r"(?:people|persons|inhabitants|residents|humans)"
 _AREA = r"(?:per|/|a|in\s+(?:each|every|a))\s*(?P<unit>square\s+kilomet(?:re|er)s?|sq\.?\s*km|km2|km\u00b2|square\s+miles?|sq\.?\s*mi(?:les?)?)"
-_WHEN = r"(?:,?\s*(?:\(|in\s+|as\s+of\s+)(?P<year>20\d\d)\)?)?"
+_WHEN = r"(?:,?\s*(?:\(|in\s+|as\s+of\s+)(?P<year>(?:19|20)\d\d)\)?)?"
 _IS = r"(?:is|was|stands\s+at|stood\s+at|reached)"
 _NUM = _NUMBER
 _DENSITY_CLAIMS = [re.compile(pattern, re.I) for pattern in (
@@ -143,15 +164,57 @@ def rank_asked(question, before=()):
 Claimed = namedtuple("Claimed", "kind country value year")
 
 
+_MOST_POPULOUS = re.compile(rf"^{_PLACE}\s+is\s+the\s+(?:[\w-]+\s+)?most\s+populous\b", re.I)
+
+
 def country(name):
     """The country a visitor means by "india" or "the US", or "". Not "Georgia": that may be the American state."""
     found = citizenship._NAMES.get(citizenship._plain(re.sub(r"^the\s+", "", name.strip(" ?.!"), flags=re.I)), "")
     return "" if found == "Georgia" else found
 
 
+_IN_YEAR = re.compile(r"\s*,?\s*\b(?:in|for|as\s+of|during|by|according\s+to(?:\s+the)?)\s+(?:the\s+year\s+)?(?:19|20)\d\d"
+                      r"(?:\s+(?:latest\s+|official\s+)?(?:reports?|data|figures?|estimates?))?\b", re.I)
+
+
+def year_asked(question):
+    found = _YEAR.findall(question)
+    return int(found[-1]) if found else None
+
+
+_GOES_ON = re.compile(r"^\W*(?:(?:so|and|but|ok(?:ay)?|then|now)\W+)*(?:(?:what|how)\s+about|in|for|as\s+(?:per|of)|according\s+to|by|from|since)\b", re.I)
+_SAYS_LITTLE = set("so and but ok okay then now what how about in for as per of according to by from since the a an is are latest newest new recent current official "
+                   "report reports data figure figures estimate estimates number numbers year un unfpa united nations census survey this today it its their "
+                   "population people density please tell me give show".split())
+
+
+def continued(question, before=()):
+    """"what about according to 2026 latest report ?" after India's population -> "what is the population of India in 2026?",
+    and "what about China?" the same for China. "" when the message brings a topic of its own."""
+    text = re.sub(r"\s+", " ", question).strip().rstrip("?!. ")
+    year = year_asked(text)
+    if not _GOES_ON.match(text) or len(text.split()) > 14:
+        return ""
+    own = " ".join(word for word in re.findall(r"[^\W\d_][\w.'\u2019-]*", text) if word.casefold().strip(".") not in _SAYS_LITTLE)
+    place = country(own) if own else ""
+    if (own and not place) or not (year or place or re.search(r"\b(?:latest|newest|recent|current|now|today|density|population)\b", text, re.I)):
+        return ""
+    for said in reversed(list(before)[-6:]):
+        topic = claimed(said) or (match := _MOST_POPULOUS.match(said)) and Claimed("population", country(match["place"]), 0, None)
+        if topic is None and (wanted := asked(said)):
+            topic = Claimed(*wanted, 0, None)
+        if topic and topic.country:
+            kind = "density" if re.search(r"\bdens", text, re.I) else "population" if re.search(r"\bpopulation\b", text, re.I) else topic.kind
+            return (f"what is the population{' density' if kind == 'density' else ''} of {_the(place or topic.country)}"
+                    f"{f' in {year}' if year else ''}?")
+        if len(said.split()) > 3 and re.search(r"\b(?:is|was|has|had)\b", said) and not re.match(r"\W*(?:we|please|i)\b", said, re.I):
+            return ""       # the talk has moved on to something else
+    return ""
+
+
 def asked(question):
     """("population" or "density", country) for a question about a country's people, else None."""
-    text = re.sub(r"\s+", " ", question).strip().rstrip("?!. ")
+    text = _IN_YEAR.sub("", re.sub(r"\s+", " ", question).strip().rstrip("?!. ")).strip(" ,")
     for kind, patterns in (("density", _DENSITY_QUESTIONS), ("population", _POPULATION_QUESTIONS)):
         for pattern in patterns:
             if (match := pattern.match(text)) and (name := country(match["place"])):

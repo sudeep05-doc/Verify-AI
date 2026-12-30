@@ -45,7 +45,9 @@ _QUESTION = re.compile(
     r"where|which|why|how|\w+n['\u2019]t)\b", re.I)
 _NO_APOSTROPHE = re.compile(r"\b(is|are|was|were|do|does|did|has|have|had|would|could|should)nt\b", re.I)
 _PREDICTION = re.compile(r"^\W*(?:who|what|when|where|which|how)\b.{0,60}\b(?:will|going\s+to)\b|\bshould\s+i\b", re.I)
-_WH = re.compile(r"^\W*(?:who|whom|whose|what|when|where|which|how)\b", re.I)
+_WH = re.compile(r"^\W*(?:(?:in|on|at|from|to|by|for|of|with|during|under)\s+(?=wh))?(?:who|whom|whose|what|when|where|which|how)\b", re.I)
+_PLAIN_FACT = re.compile(r"^\W*(?:who|what|when|where|which)\b(?!.*\b(?:you|your|yours|i|me|my|we|us|our|should|best|better|worst|favou?rite|love|weather|time\s+is\s+it)\b)"
+                         r".*\b(?:is|are|was|were|does|do|did|causes?|means?)\s+\w", re.I)
 _FOLLOWUP = re.compile(
     r"^\W*(?:but\s+|and\s+|so\s+)?(?:why|how\s+(?:do\s+you\s+know|come|sure)|are\s+you\s+sure|explain|tell\s+me\s+more|more|"
     r"(?:show\s+me\s+)?(?:the\s+)?(?:source|proof|evidence)s?|what\s+(?:is|are)\s+(?:the|your)\s+(?:source|proof|evidence)s?)"
@@ -73,6 +75,16 @@ _SCHEMA = {"type": "object", "additionalProperties": False, "required": ["kind",
 _ANSWER = """Answer the question with ONE short full sentence that names its subject, for example:
 "When did India become independent?" -> India became independent in 1947.
 If the question says it, he, she or they, use the name from the conversation. If you don't know, reply only: UNKNOWN"""
+
+_GUESS = """Give the single most likely answer to the question as ONE short full sentence that uses the question's own words and
+names the answer, for example: "Which city is called the Pink City?" -> Jaipur is called the Pink City.
+Your answer is checked against sources before anyone sees it, so always give one, even if you are not sure."""
+
+_FULL = """The user's new message continues the conversation. Write what they now ask as ONE full question that can be understood
+without the conversation. Only use words from the conversation and the message. Examples:
+Conversation about how tall Mount Everest is, then "what about K2?" -> How tall is K2?
+Conversation about who wrote Hamlet, then "and Macbeth?" -> Who wrote Macbeth?
+Reply with the question only. If it does not continue the conversation, reply only: UNKNOWN"""
 
 _READ = """Answer the question using ONLY the passages. Reply with ONE short full sentence that names its subject and
 keeps numbers, dates and units exactly as written, for example:
@@ -204,6 +216,31 @@ def _history(turns):
             for turn in turns[-TURNS:] if turn["text"].strip()]
 
 
+_CONTINUES = re.compile(r"^\W*(?:(?:so|and|but|ok(?:ay)?|then)\W+)*(?:(?:what|how)\s+about\b|(?:and|for|in|as\s+per|according\s+to)\s+\S)", re.I)
+
+
+def _full_question(message, turns, before):
+    """"what about K2?" after "How tall is Mount Everest?" -> "How tall is K2?", or "". Every word must come from the
+    conversation, and everything the visitor named must still be there."""
+    if not before or len(message.split()) > 12 or not _CONTINUES.match(message) or not _QUESTION.search(message):
+        return ""
+    try:
+        full = llm.ask([{"role": "system", "content": _FULL}, {
+            "role": "user", "content": f"Conversation so far:\n{before}\n\nNew message: {message}"}], max_tokens=50)
+    except llm.Unavailable:
+        return ""
+    full = full.strip().strip('"').split("\n")[0].strip()
+    if not _WH.match(full) or _CONTINUES.match(full) or "UNKNOWN" in full:
+        return ""
+    ordinary = {detector._stem(word) for word in _ORDINARY}
+    stems = lambda text: {detector._stem(word) for word in _words(text)} - ordinary
+    heard = " ".join([message, *(turn["text"] for turn in turns[-TURNS:])])
+    own = stems(re.sub(_CONTINUES.pattern.replace(r"\s+\S", ""), "", message, flags=re.I)) - _CHATTY
+    if stems(full) - stems(heard) - {"mani", "much", "tall", "long"} or own - stems(full) or _numbers(message) - _numbers(full):
+        return ""
+    return full
+
+
 def without_opening(message):
     """"so what is ...?" asks the same as "what is ...?"."""
     bare = _OPENING.sub("", message)
@@ -245,14 +282,17 @@ def understand(message, turns=(), has_result=False):
     message = without_opening(message)
     said = [turn["text"] for turn in turns]
     about = figures.with_country(message, said) if _POINTS_BACK.search(message) else message
+    about = figures.continued(message, said) or about
     if figures.asked(about):
-        return {"kind": "question", "statement": about, "reply": ""}    # answered from the records, not from memory
+        return {"kind": "question", "statement": about, "reply": "", "question": about}    # answered from the records, not from memory
     if first := figures.rank_asked(message, said) if _WH.match(message) else "":
         return {"kind": "question", "statement": first, "reply": ""}
+    before = "\n".join(f"{turn['role']}: {turn['content']}" for turn in _history(turns))
+    if full := _full_question(message, turns, before):
+        return {**understand(full, turns, has_result), "question": full}
     asks = bool(_QUESTION.search(message))
     try:
         # The conversation is quoted inside one message, so it reads as data and not as instructions.
-        before = "\n".join(f"{turn['role']}: {turn['content']}" for turn in _history(turns))
         out = llm.ask([{"role": "system", "content": _UNDERSTAND},
                        {"role": "user", "content": f"Conversation so far:\n{before or '(none)'}\n\nNew message:\n{message}"}],
                       _SCHEMA, max_tokens=120)
@@ -260,6 +300,8 @@ def understand(message, turns=(), has_result=False):
     except (llm.Unavailable, KeyError, AttributeError, TypeError):
         return say(REPHRASE) if asks and _tidy(message).endswith("?") else {
             "kind": "claim", "statement": _tidy(message), "reply": ""}
+    if kind not in ("claim", "question", "followup") and _PLAIN_FACT.match(message):
+        kind = "question"       # the model takes "What is gravity?" for small talk
     if kind in ("claim", "question"):
         # "Is ...?" asks about the visitor's own claim; "Who ...?" asks for a fact.
         kind = "question" if _WH.match(message) else "claim"
@@ -281,12 +323,15 @@ def understand(message, turns=(), has_result=False):
 
 def _draft_answer(question, before):
     """The model's own answer, from memory: only something to check, never shown before it is confirmed."""
-    try:
-        answer = llm.ask([{"role": "system", "content": _ANSWER}, {
-            "role": "user", "content": f"Conversation so far:\n{before or '(none)'}\n\nQuestion: {question}"}], max_tokens=60)
-    except llm.Unavailable:
-        return None
-    answer = _with_names(_full_answer(question, answer.strip().strip('"').split("\n")[0]), question)
+    answer = ""
+    for prompt in (_ANSWER,) if _POINTS_BACK.search(question) else (_ANSWER, _GUESS):     # it says UNKNOWN too easily
+        try:
+            said = llm.ask([{"role": "system", "content": prompt}, {
+                "role": "user", "content": f"Conversation so far:\n{before or '(none)'}\n\nQuestion: {question}"}], max_tokens=60)
+        except llm.Unavailable:
+            return None
+        if answer := _with_names(_full_answer(question, said.strip().strip('"').split("\n")[0]), question):
+            break
     return {"kind": "question", "statement": answer, "reply": ""} if answer else None
 
 
@@ -374,6 +419,28 @@ def _grounded(text, allowed, tone):
                 or tone not in ("real", "fake") and (says_true or says_false))
 
 
+def _credits_right(text, quotes):
+    """Is every number in the source it is credited to? With two sources that give 1.47 and 1.464 billion, the model
+    could easily swap them."""
+    credited = []
+    for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z\"\u201c])", text):
+        named = [quote for source, quote in quotes if _named_in(source, sentence)]
+        credited = named or credited        # "Wikipedia says ... It adds that ...": still the same source
+        if credited and _numbers(sentence) - _numbers(" ".join(credited)):
+            return False
+    return True
+
+
+def _named_in(source, sentence):
+    """Does the sentence name this source? "Wikipedia" alone means any of its pages, "Wikipedia (India)" that one."""
+    said, (site, _, page) = sentence.casefold(), re.sub(r"^News:\s*", "", source).casefold().replace("(", ":").replace(")", "").partition(":")
+    site, page = site.strip(), page.strip()
+    if not site or site not in said:
+        return False
+    told = re.findall(re.escape(site) + r"\s*[:(]\s*([^):\n]+)", said)
+    return not told or not page or any(page in one or one.strip() in page for one in told)
+
+
 def plain_words(result):
     """The explanation without a language model."""
     summary = (result.get("plain") or {}).get("summary") or ""
@@ -384,6 +451,11 @@ def plain_words(result):
 
 def explain(result, answer, tone, question=""):
     """(text, written by the language model?) for a finished check."""
+    text, written = _explained(result, answer, tone, question)
+    return (f"{result['note']} {text}", written) if result.get("note") and not question else (text, written)
+
+
+def _explained(result, answer, tone, question):
     worked_out = next((claim["explanation"]["why"] for claim in result.get("claims") or []
                        if (claim.get("explanation") or {}).get("worked_out")), "")
     if worked_out:
@@ -405,4 +477,6 @@ def explain(result, answer, tone, question=""):
     except llm.Unavailable:
         return plain, False
     text = re.sub(r"[*_#`]+", "", text).strip()
-    return (text, True) if _grounded(text, facts, tone) else (plain, False)
+    if not _grounded(text, facts, tone) or not question and not _credits_right(text, quotes):
+        return plain, False
+    return text, True
