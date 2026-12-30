@@ -104,6 +104,25 @@ def test_verify_needs_enough_text_or_a_link(body):
     assert error.value.status_code == 422
 
 
+@pytest.mark.parametrize("text", ["Bats are blind.", "Spiders are insects.", "Paris is in Italy"])
+def test_a_short_claim_is_checked(monkeypatch, text):
+    seen = []
+    monkeypatch.setattr(main, "_analyze", lambda url, text, *rest: seen.append(text) or ("text", text, {}, None))
+    monkeypatch.setattr(main, "_save_check", lambda *args: None)
+    monkeypatch.setattr(main, "check_out", lambda check: "checked")
+    assert main.verify(main.VerifyIn(text=text), SimpleNamespace(id=104), Mock()) == "checked" and seen == [text]
+
+
+@pytest.mark.parametrize("text", ["hello there", "Are bats blind?", "thank you so much"])
+def test_short_words_without_a_claim_use_up_nothing(monkeypatch, text):
+    guest = Mock()
+    monkeypatch.setattr(main, "verify_as_guest", guest)
+    with pytest.raises(HTTPException) as error:
+        main.verify(main.VerifyIn(text=text), None, Mock())
+    assert error.value.status_code == 422 and "full statement" in error.value.detail
+    guest.assert_not_called()
+
+
 def _link_result(verdict="Not enough evidence"):
     return {"overall_verdict": verdict, "claims": [],
             "plain": {"tone": "unclear", "answer": "Can't tell", "summary": "", "breakdown": ""}}

@@ -39,6 +39,9 @@ class FakeWikipedia:
     def has_title(self, name):
         return name.casefold() in self.titles
 
+    def title_of(self, name):
+        return name if self.has_title(name) else ""
+
     def variants(self, name, limit=40):
         key = name.casefold()
         return [self._row(t) for k, t in self.titles.items() if k == key or k.startswith(key + " (")][:limit]
@@ -107,11 +110,11 @@ def test_a_renamed_page_is_found(monkeypatch):
 
     def api(params, purpose):
         asked.append(params["titles"])
-        return {"query": {"redirects": [{"from": "Juventus F.C.", "to": "Juventus FC"}]}}
+        return {"query": {"redirects": [{"from": "Juventus Football Club", "to": "Juventus FC"}]}}
 
     monkeypatch.setattr(detector, "WIKIPEDIA_RENAMES", True)
     monkeypatch.setattr(detector, "_wikipedia_get", api)
-    assert detector._wikipedia_subject("Juventus F.C. has worn stripes since 1903.", "") == "Juventus FC"
+    assert detector._wikipedia_subject("Juventus Football Club has worn stripes since 1903.", "") == "Juventus FC"
     assert len(asked) == 1
     detector._wikipedia_subject("Paramore formed in Tennessee.", "")
     assert len(asked) == 1      # a known title needs no request
@@ -123,7 +126,7 @@ def test_a_failed_rename_lookup_is_harmless(monkeypatch):
 
     monkeypatch.setattr(detector, "WIKIPEDIA_RENAMES", True)
     monkeypatch.setattr(detector, "_wikipedia_get", broken)
-    assert detector._opening_title("Juventus F.C. has worn stripes since 1903.") == ""
+    assert detector._opening_title("Juventus Football Club has worn stripes since 1903.") == ""
 
 
 def test_film_bracket_stays_with_the_name_but_facts_are_still_split_off():
