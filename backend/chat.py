@@ -13,11 +13,14 @@ in the evidence is thrown away for the plain wording we already have.
 import re
 
 import detector
+import figures
 import llm
 import wikilocal
 
 MAX_MESSAGE = 8000
 LONG_TEXT = 220          # a pasted post or paragraph is checked exactly as written
+MANY_TEXT = 600          # longer texts are never split into questions
+MAX_QUESTIONS = 3
 TURNS = 4                # earlier messages the model sees
 KINDS = ("claim", "question", "followup", "smalltalk")
 URL = re.compile(r"\bhttps?://[^\s<>\"']+|\bwww\.[^\s<>\"']+", re.I)
@@ -159,7 +162,7 @@ _ENDING = re.compile(r"\s*,?\s*\b(?:right|correct|true|yes|no|ok(?:ay)?|huh|eh|i
 _OPENING = re.compile(r"^\W*(?:(?:so|well|and|but|hey|hi|ok(?:ay)?|then|now)\b[\s,]+)+(?=\w)", re.I)
 _STARTS_AS_QUESTION = re.compile(
     r"^\W*(?:is|are|was|were|do|does|did|has|have|had|can|could|will|would|should|isn['\u2019]?t|aren['\u2019]?t|wasn['\u2019]?t|didn['\u2019]?t|"
-    r"doesn['\u2019]?t|who|what|when|where|which|why|how)\b", re.I)
+    r"doesn['\u2019]?t|who|whom|whose|what|when|where|which|why|how)\b", re.I)
 
 
 def _tidy(statement):
@@ -201,11 +204,29 @@ def _history(turns):
             for turn in turns[-TURNS:] if turn["text"].strip()]
 
 
+def without_opening(message):
+    """"so what is ...?" asks the same as "what is ...?"."""
+    bare = _OPENING.sub("", message)
+    return bare if _STARTS_AS_QUESTION.match(bare) else message
+
+
+def questions_in(message):
+    """The separate questions of one message ("what is the population of india ? where does it stand in asia ?"), or []."""
+    parts = [part.strip() for part in re.split(r"(?<=\?)\s+|\s*\n\s*", message) if re.search(r"\w", part)]
+    if len(parts) < 2 or len(message) > MANY_TEXT or URL.search(message):
+        return []
+    asks = lambda part: len(part.split()) >= 3 and _STARTS_AS_QUESTION.match(_OPENING.sub("", part))
+    return parts[:MAX_QUESTIONS] if all(asks(part) for part in parts) else []
+
+
 def understand(message, turns=(), has_result=False):
-    """{"kind": "link" | "claim" | "question" | "followup" | "say", "statement": str, "reply": str}"""
+    """{"kind": "link" | "claim" | "question" | "followup" | "say", "statement": str, "reply": str}, or
+    {"kind": "several", "parts": [str]} for a message with more than one question: each is then sent by itself."""
     say = lambda text: {"kind": "say", "statement": "", "reply": text}
     message = re.sub(r"[ \t]+", " ", message).strip()
     message = _NO_APOSTROPHE.sub(r"\1n't", message)
+    if parts := questions_in(message):
+        return {"kind": "several", "statement": "", "reply": "", "parts": parts}
     link = URL.search(message)
     if link:
         return {"kind": "link", "statement": link.group().rstrip(".,;:!?)"), "reply": ""}
@@ -221,6 +242,13 @@ def understand(message, turns=(), has_result=False):
         return {"kind": "claim", "statement": message, "reply": ""}
     if _PREDICTION.search(message):
         return say(NOT_A_FACT)
+    message = without_opening(message)
+    said = [turn["text"] for turn in turns]
+    about = figures.with_country(message, said) if _POINTS_BACK.search(message) else message
+    if figures.asked(about):
+        return {"kind": "question", "statement": about, "reply": ""}    # answered from the records, not from memory
+    if first := figures.rank_asked(message, said) if _WH.match(message) else "":
+        return {"kind": "question", "statement": first, "reply": ""}
     asks = bool(_QUESTION.search(message))
     try:
         # The conversation is quoted inside one message, so it reads as data and not as instructions.
@@ -289,6 +317,7 @@ def _full_answer(question, answer):
     """The drafted answer as a statement that can be checked, or "". A bare "William Shakespeare." says
     nothing: any page about him would "confirm" it, so it becomes "William Shakespeare wrote Hamlet."."""
     answer = re.sub(r"[*_`]+", "", answer).strip()
+    answer = re.sub(r"^.*\?\W*(?:->|\u2192)\s*", "", answer)      # the question copied in front of its answer
     if "UNKNOWN" in answer.upper() or answer.endswith("?") or not answer:
         return ""
     how = re.match(r"\W*how\s+(\w+)", question, re.I)
@@ -308,7 +337,7 @@ def _full_answer(question, answer):
     return f"{answer.rstrip('.')} {verb.group(1)}." if verb and len(answer.split()) <= 6 else ""
 
 
-def _quotes(result):
+def _quotes(result, tone=""):
     """[(source, text)] behind the answer, the deciding quote first."""
     found = []
     for claim in result.get("claims") or []:
@@ -319,7 +348,8 @@ def _quotes(result):
             if item.get("stance") == claim.get("label") and item.get("snippet"):
                 found.append((item["source"], item["snippet"][:350]))
     for item in result.get("fact_checks") or []:
-        if item.get("title"):
+        # An old "India has not surpassed China" (2022) does not explain why today's answer is confirmed.
+        if item.get("title") and item.get("verdict") not in ("unclear", {"real": "false", "fake": "true"}.get(tone)):
             found.append((item.get("name") or "Fact-check", item["title"]))
     seen, unique = set(), []
     for source, text in found:
@@ -354,7 +384,11 @@ def plain_words(result):
 
 def explain(result, answer, tone, question=""):
     """(text, written by the language model?) for a finished check."""
-    quotes, plain = _quotes(result), plain_words(result)
+    worked_out = next((claim["explanation"]["why"] for claim in result.get("claims") or []
+                       if (claim.get("explanation") or {}).get("worked_out")), "")
+    if worked_out:
+        return worked_out, False      # a sum is shown as it was done
+    quotes, plain = _quotes(result, tone), plain_words(result)
     if not quotes or tone not in ("real", "fake", "mixed"):
         return plain, False      # nothing found: there is nothing to explain, only a chance to invent
     claims = " ".join(claim.get("claim", "") for claim in result.get("claims") or [])[:600]

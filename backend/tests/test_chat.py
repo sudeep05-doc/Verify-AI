@@ -113,6 +113,7 @@ def test_drafted_answer_is_hidden_unless_the_evidence_confirms_it(monkeypatch):
     says(monkeypatch, "UNKNOWN")
     out = main.answer_question("When did India become independent?", "India became independent in 1950.")
     assert "1950" not in str(out) and out["plain"]["tone"] == "unclear" and "1947" in out["closest"]["quote"]
+    evidence[0]["stance"] = "SUPPORTS"
     monkeypatch.setattr(main, "analyze_text", lambda text: checked("real"))
     assert main.answer_question("When?", "India became independent in 1947.")["reply"] == "India became independent in 1947."
 
@@ -175,7 +176,9 @@ def test_a_wrong_memory_is_replaced_by_what_the_evidence_says(monkeypatch):
     monkeypatch.setattr(main.detector, "question_passages", lambda text, drafted: [
         ("Wikipedia: Titanic", "Titanic was launched on 31 May 1911.")])
     monkeypatch.setattr(main, "analyze_text", lambda text: {
-        "plain": {"answer": "x", "tone": "real" if "1911" in text else "unclear"}, "claims": []})
+        "plain": {"answer": "x", "tone": "real" if "1911" in text else "unclear"},
+        "claims": [{"claim": text, "evidence": [{"source": "Wikipedia: Titanic", "url": "u", "stance": "SUPPORTS",
+                                                "snippet": "Titanic was launched on 31 May 1911."}]}]})
     says(monkeypatch, "The Titanic was launched on 31 May 1911.")
     out = main.answer_question("When was the Titanic launched?", "The Titanic was launched in 1912.")
     assert out["reply"] == "The Titanic was launched on 31 May 1911." and out["question"] == "When was the Titanic launched?"
