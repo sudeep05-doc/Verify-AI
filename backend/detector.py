@@ -3046,16 +3046,47 @@ def _titled_right(claim, evidence):
     same article calls it the third-largest desert overall."""
     evidence = [_silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE and titles.limited(claim, item["snippet"])
                 else item for item in evidence]
-    names = titles.subjects(claim)
-    if not names or wikilocal.get() is None or _NEWS_MODE.get():
+    if wikilocal.get() is None or _NEWS_MODE.get() or not (told := _title_told(claim)):
         return evidence
-    page, sentences = next((found for name in names if (found := _opening_sentences(name, 12))[0]), (None, []))
-    sentence = titles.lower_place(claim, sentences) if page else ""
-    if not sentence:
-        return evidence
-    against = _fact_item(page, sentence, {"entailment": 0.01, "neutral": 0.02, "contradiction": 0.97})
-    return [against] + [_silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE else item
-                        for item in evidence if item["snippet"] != sentence]
+    page, sentence, agrees = told
+    item = _fact_item(page, sentence, {"entailment": 0.97 if agrees else 0.01, "neutral": 0.02, "contradiction": 0.01 if agrees else 0.97})
+    against = "contradiction" if agrees else "entailment"
+    return [item] + [_silenced(old) if old["_scores"][against] >= BLOCKING_STANCE and (_is_wikipedia(old) or not agrees) else old
+                     for old in evidence if old["snippet"] != sentence]
+
+
+HOLDER_SECONDS = 2
+
+
+@lru_cache(maxsize=256)
+def _title_told(claim):
+    """((title, url), sentence, does it agree?) when an article plainly gives the claim's title to its own subject ("It is
+    the world's largest island"), gives the subject a lower place, or another article holds the title. Else None."""
+    asked = titles.title(claim)
+    names = titles.subjects(claim) or ([asked.who] if asked else [])
+    page, sentences = next((found for name in names if (found := _opening_sentences(name, 400))[0]), (None, []))
+    if not page:
+        return None
+    if asked and (sentence := titles.stated(asked, page[0], sentences)):
+        return page, sentence, True
+    if sentence := titles.lower_place(claim, sentences[:12]):
+        return page, sentence, False
+    if not asked or asked.thing in ("city", "town"):     # the largest by area or by people? Another city's page can't say
+        return None
+    holders, start = {}, time.monotonic()
+    for title, url, page_id in wikilocal.get().with_title(asked.top, asked.thing, 250):
+        if time.monotonic() - start > HOLDER_SECONDS:
+            return None         # one holder found in half of the pages may not be the only one
+        body = wikilocal.get().page(page_id)
+        lead = _split_evidence_sentences(body[3][:6000])[:12] if body else []
+        if sentence := titles.stated(asked, re.sub(r"\s*\(.*\)$", "", title), lead):
+            holders[title] = (url, sentence)
+    # Only one can be the largest. Two holders mean two ways of measuring, and "Pacific" may be the Pacific Ocean itself.
+    if len(holders) != 1:
+        return None
+    (title, (url, sentence)), = holders.items()
+    own, other = titles._words(page[0]) - {asked.thing}, titles._words(title) - {asked.thing}
+    return None if own & other else ((title, url), sentence, False)
 
 
 def _one_answer(claim, evidence):
