@@ -14,6 +14,7 @@ import article as articles
 import chat
 import detector
 import figures
+import numbers_asked
 import mailer
 import language
 import llm
@@ -345,10 +346,10 @@ def _add_headline_support(result, cross, page, headline=None, lead=""):
             cross["searched"] = True
 
 
-def analyze_text(text: str):
+def analyze_text(text: str, given=None):
     """Check pasted text, and ask fact-checkers whether its main claim has been checked already
     (most viral fakes, e.g. WhatsApp forwards, are debunked within hours)."""
-    result = detector.analyze(text)
+    result = detector.analyze(text, given=given) if given else detector.analyze(text)
     segments = [segment.strip() for segment in detector._segments(text) if len(segment.strip()) >= 25]
     fact_checks = detector.fact_checker_lookup(segments[0], segments[1] if len(segments) > 1 else "") if segments else []
     result["fact_checks"] = fact_checks
@@ -695,7 +696,72 @@ def _confirms(result: dict, question: str, answer: str) -> bool:
     for claim in result.get("claims") or []:
         shown.append((claim.get("explanation") or {}).get("why") or "")
         shown += [item.get("snippet") or "" for item in claim.get("evidence") or [] if item.get("stance") == "SUPPORTS"]
-    return not figures.unstated(answer, "\n".join(shown))
+    return not figures.unstated(answer, "\n".join(shown)) and not _narrower(answer, "\n".join(shown[1:]))
+
+
+_MOST = re.compile(r"\b(?P<most>(?!(?:west|east|forest|interest|rest|test|guest|request|harvest|honest|northwest|southwest|northeast|southeast)\b)\w{2,}est|most\s+\w+)\s+(?P<thing>[a-z]{3,})\b", re.I)
+
+
+def _narrower(answer: str, shown: str) -> bool:
+    """Does the evidence give the title only with a limit? "The Sahara is the largest hot desert" doesn't make it the
+    largest desert. "The largest and deepest ocean" sets no limit."""
+    match = _MOST.search(answer)
+    if not match:
+        return False
+    most, thing = re.escape(match["most"]), re.escape(match["thing"].rstrip("s"))
+    # "the third-largest desert overall" is another title, not this one.
+    shown = re.sub(rf"\b(?:second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|\d+(?:st|nd|rd|th))[\s-]+{most}\b", "", shown, flags=re.I) if not re.search(rf"\b(?:\w+th|second|third)[\s-]+{most}\b", answer, re.I) else shown
+    if re.search(rf"\b{most}\s+(?:(?:and|or)\s+[\w-]+\s+|(?:known|single|overall)\s+)*{thing}", shown, re.I):
+        return False
+    limit = re.search(rf"\b{most},?\s+(?!(?:and|or|of|in)\b)((?:[\w-]+,?\s+){{1,3}}?){thing}", shown, re.I)
+    return bool(limit) and not set(re.findall(r"[\w-]+", limit[1].casefold())) <= set(re.findall(r"[\w-]+", answer.casefold()))
+
+
+def _number_answer(question: str, drafted: str) -> dict | None:
+    """The answer to "How many bones are in the human body?", read from the sentences that give that number."""
+    try:
+        asked, found = detector.number_sentences(question, drafted if drafted != question else "")
+    except Exception:  # noqa: BLE001 - the ordinary search still follows
+        logging.getLogger("verifyai").exception("Looking for a number failed")
+        return None
+    if not found:
+        return None
+    text = "\n".join(sentence for _, _, sentence, _ in found)
+    answer = drafted if drafted != question and not figures.unstated(drafted, text) else ""
+    if not answer or not numbers_asked.says(asked, answer, found):      # "11,034 feet" is not the "11,034 m" of the source
+        answer = chat.read_answer(question, [(f"Wikipedia: {page[0]}", sentence) for _, page, sentence, _ in found])
+    if not answer or numbers_asked.says(asked, answer, found) is False:
+        return None
+    result = analyze_text(answer, given=(asked, tuple(found)))
+    if not _confirms(result, question, answer):
+        return None
+    result.update(question=question, reply=answer)
+    return result
+
+
+def _said_elsewhere(question: str, drafted: str) -> dict | None:
+    """The drafted answer, checked with the sentences of Wikipedia that hold both the question's words and the answer."""
+    try:
+        found = detector.answer_sentences(question, drafted)
+    except Exception:  # noqa: BLE001 - the question itself is still searched for
+        logging.getLogger("verifyai").exception("Looking for an answer's sentence failed")
+        return None
+    result = analyze_text(drafted, given=(None, tuple(found))) if found else {}
+    if not _confirms(result, question, drafted):
+        return None
+    result.update(question=question, reply=drafted)
+    return result
+
+
+def _outdated(question: str, answer: str) -> bool:
+    """Do the clearest sentences give another number? The language model remembers 79 moons of Jupiter, and an old
+    sentence in the article ("in July 2018 ... 79") seems to confirm it, but today it has more."""
+    try:
+        asked, found = detector.number_sentences(question, every=True)
+    except Exception:  # noqa: BLE001 - the check before this one stands
+        logging.getLogger("verifyai").exception("Comparing a number failed")
+        return False
+    return bool(asked) and numbers_asked.contradicted(asked, found, answer)
 
 
 def answer_question(question: str, drafted: str) -> dict:
@@ -704,17 +770,25 @@ def answer_question(question: str, drafted: str) -> dict:
     question = chat.without_opening(question)
     if figures.asked(drafted):      # "how many people live there?" with its country filled in: no answer yet
         question = drafted
-    drafted = detector.figure_reply(question, drafted) or drafted
+    drafted = known if (known := detector.figure_reply(question, drafted)) else drafted
     result = analyze_text(drafted) if drafted != question else {}
-    if not _confirms(result, question, drafted):
+    old = drafted if _confirms(result, question, drafted) and _outdated(question, drafted) else None
+    if old or not _confirms(result, question, drafted):
+        if answered := _number_answer(question, drafted):
+            return answered
+        if answered := _said_elsewhere(question, drafted) if not old else None:
+            return answered
         # The model's memory was wrong or empty: let it read the answer in the evidence, and check that.
         found = [item for claim in result.get("claims") or [] for item in claim.get("evidence") or []]
         about = "" if drafted == question else ", ".join(detector._entity_mentions(drafted)[:2])
         answer = chat.read_answer(question, _passages_for(question, found, "" if drafted == question else drafted), about)
         if answer and answer != drafted:
             drafted, result = answer, analyze_text(answer)
-    if _confirms(result, question, drafted):
+    if drafted != old and _confirms(result, question, drafted):
         result.update(question=question, reply=drafted)
+        year, given = figures.year_asked(question), figures.claimed(drafted) if known else None
+        if year and given and given.year and given.year < year:
+            result["note"] = f"We found no trusted figure for {year} yet. This is the newest one, from {given.year}."
         return result
     closest = next(({"source": item["source"], "url": item["url"], "quote": detector._quote(item["snippet"])}
                     for claim in result.get("claims") or [] for item in claim.get("evidence") or []), None)

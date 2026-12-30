@@ -135,13 +135,16 @@ def test_rewriting_keeps_the_meaning(message, statement, kept):
 
 
 def test_question_gets_a_drafted_answer_to_check(monkeypatch):
-    says(monkeypatch, claim("", "question"), "Canberra is the capital of Australia.", claim("", "question"), "UNKNOWN")
+    says(monkeypatch, claim("", "question"), "Canberra is the capital of Australia.", claim("", "question"), "UNKNOWN", "UNKNOWN")
     assert chat.understand("What is the capital of Australia?") == {
         "kind": "question", "statement": "Canberra is the capital of Australia.", "reply": ""}
     # Not known from memory: the evidence is searched with the question itself.
     assert chat.understand("Who is the mayor of Smalltown?")["statement"] == "Who is the mayor of Smalltown?"
     says(monkeypatch, claim("", "question"), "UNKNOWN")
     assert chat.understand("who built it?")["reply"] == chat.NO_ANSWER
+    # It says UNKNOWN too easily: asked again, it guesses, and the guess is checked like any answer.
+    says(monkeypatch, claim("", "question"), "UNKNOWN", "Mandarin Chinese has the most native speakers.")
+    assert chat.understand("Which language has the most native speakers?")["statement"] == "Mandarin Chinese has the most native speakers."
 
 
 def test_predictions_and_advice_are_not_checked(monkeypatch):

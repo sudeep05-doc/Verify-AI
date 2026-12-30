@@ -25,6 +25,7 @@ def no_model(monkeypatch):
 def india(monkeypatch):
     monkeypatch.setattr(detector.websearch, "country_figures", lambda name: RECORD if name == "India" else None)
     monkeypatch.setattr(detector.wikilocal, "get", lambda: object())
+    monkeypatch.setattr(detector.websearch, "news_headlines", lambda *_, **__: [])
     monkeypatch.setattr(detector, "_opening_sentences", lambda title, size: ((title, INDIA[1]), INDIA[2]) if title == "India" else (None, []))
     monkeypatch.setattr(detector, "WEB_SEARCH", True)
 
@@ -143,3 +144,90 @@ def test_an_old_unclear_fact_check_does_not_explain_the_answer():
     ("The Boeing 767 is only a personal aircraft.", False), ("India won 3 matches in a year.", False)])
 def test_what_counts_as_a_rate(claim, rate):
     assert figures.is_rate(claim) is rate
+
+
+SAID = ["so what is the current population of india ?", "India had a population of about 1.464 billion in 2025.",
+        "where it stands in asia level ?", "India is the most populous country in Asia."]
+
+
+@pytest.mark.parametrize("message, full", [
+    ("what about according to 2026 latest report ?", "what is the population of India in 2026?"),
+    ("what about China?", "what is the population of China?"), ("and in 2015?", "what is the population of India in 2015?"),
+    ("what about the density?", "what is the population density of India?"),
+    ("what about cricket?", ""), ("What about the Taj Mahal in 2020?", ""), ("in which year was Gandhi born?", "")])
+def test_a_follow_up_keeps_the_topic(message, full):
+    assert figures.continued(message, SAID) == full
+
+
+def test_a_follow_up_is_not_tied_to_an_old_topic():
+    assert figures.continued("what about 2026?", [*SAID, "who wrote Hamlet?", "William Shakespeare was the author of Hamlet."]) == ""
+
+
+def headline(text, published="2026-11-20"):
+    return {"source": "News: The Times of India", "url": "n", "snippet": text, "_published": published}
+
+
+@pytest.mark.parametrize("text, published, value", [
+    ("UNFPA puts India's population at 1.47 billion in 2026, calls for investment", "2026-11-20", 1.47e9),
+    ("1.48 Billion And Counting: Delhi Billboard Showing India's Population Goes Viral", "2026-11-11", None),
+    ("India's population crosses 1.48 billion in 2026, says viral post", "2026-11-11", None),          # no official body
+    ("Is India's population at 1.6 billion in 2026? UN report explained", "2026-11-11", None),
+    ("India's Population To Hit 1.6 Billion In 2047: UN Report", "2026-06-10", None),                  # a forecast
+    ("UN: China's population at 1.40 billion in 2026", "2026-06-10", None)])
+def test_only_an_official_figure_in_the_news_counts(text, published, value):
+    known = figures.Figure(1.464e9, 2025, "1.464 billion", "", "", "")
+    found = figures.in_headlines("India", [headline(text, published)], known)
+    assert (found.value if found else None) == value
+
+
+def test_the_newest_report_answers_and_a_missing_year_is_said(india, no_model, monkeypatch):
+    class Today(detector.date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 30)
+    monkeypatch.setattr(detector, "date", Today)
+    monkeypatch.setattr(detector.websearch, "news_headlines", lambda *_, **__: [headline("UNFPA puts India's population at 1.47 billion in 2026")])
+    assert detector.figure_reply("what is the population of India in 2026?") == "India had a population of about 1.47 billion in 2026."
+    assert detector.figure_reply("what is the population of India in 2018?") == "India had a population of about 1,349,217,956 in 2018."
+    assert detector.figure_reply("what is the population of India in 2030?") == ""
+    monkeypatch.setattr(detector.websearch, "news_headlines", lambda *_, **__: [])
+    evidence = [{"source": "Wikipedia: India", "url": "u", "stance": "SUPPORTS", "snippet": INDIA[2][0]}]
+    monkeypatch.setattr(main, "analyze_text", lambda text, given=None: {
+        "plain": {"answer": "Likely REAL", "tone": "real"}, "claims": [{"claim": text, "evidence": evidence}]})
+    out = main.answer_question("what is the population of India in 2026?", "what is the population of India in 2026?")
+    assert "1.464 billion in 2025" in out["reply"] and out["note"].startswith("We found no trusted figure for 2026 yet")
+
+
+def test_other_topics_can_be_continued_too(monkeypatch):
+    turns = [{"role": "user", "text": "How tall is Mount Everest?"}, {"role": "assistant", "text": "Mount Everest is 8,849 metres tall."}]
+    replies = ["How tall is K2?", {"kind": "question", "statement": ""}, "K2 is 8,611 metres tall."]
+    monkeypatch.setattr(llm, "ask", lambda *_, **__: replies.pop(0))
+    out = chat.understand("what about K2?", turns, True)
+    assert out["question"] == "How tall is K2?" and out["statement"] == "K2 is 8,611 metres tall."
+    # A rewrite that drops what was asked, or brings in something new, is not used.
+    for wrong in ("How tall is Mount Everest?", "How tall is K2 in Pakistan's Karakoram?", "UNKNOWN"):
+        monkeypatch.setattr(llm, "ask", lambda *_, **__: wrong)
+        assert chat._full_question("what about K2?", turns, "user: How tall is Mount Everest?") == ""
+
+
+QUOTES = [("News: The Times of India", "UNFPA puts India's population at 1.47 billion in 2026"),
+          ("Wikipedia: India", "India's population grew from 361 million in 1951 to approximately 1.464 billion in 2025."),
+          ("Wikipedia: List of countries by population", "As of 2026, India and China both exceed 1.4 billion.")]
+
+
+@pytest.mark.parametrize("text, right", [
+    ("The Times of India reports 1.47 billion in 2026. Wikipedia states that as of 2026 it is 1.47 billion.", False),
+    ("The Times of India reports 1.47 billion in 2026. Wikipedia (India) gives 1.464 billion in 2025.", True),
+    ("Wikipedia (India) states 1.4 billion as of 2026.", False),        # that is the other page
+    ("Wikipedia (India) gives 1.464 billion in 2025. It adds that it was 1.47 billion in 2026.", False),
+    ("Two sources agree. The Times of India says 1.47 billion.", True)])
+def test_a_number_is_credited_to_the_source_that_gives_it(text, right):
+    assert chat._credits_right(text, QUOTES) is right
+
+
+def test_an_explanation_with_a_false_credit_is_not_shown(monkeypatch):
+    result = {"reply": "India had a population of about 1.47 billion in 2026.", "question": "what about 2026?",
+              "plain": {"summary": "Trusted sources confirm this."}, "claims": [{"claim": "c", "label": "SUPPORTS", "evidence": [
+                  {"source": source, "snippet": text, "stance": "SUPPORTS"} for source, text in QUOTES]}]}
+    monkeypatch.setattr(llm, "ask", lambda *_, **__: "Wikipedia states that India's population is 1.47 billion in 2026.")
+    assert chat.explain(result, "Likely REAL", "real") == ("Trusted sources confirm this.", False)

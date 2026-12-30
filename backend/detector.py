@@ -1,6 +1,6 @@
 """Claim verification using free public evidence sources and a writing-style model."""
 import contextvars
-from datetime import datetime
+from datetime import date, datetime
 from collections import Counter
 from contextlib import contextmanager
 import json
@@ -19,6 +19,7 @@ import article as articles
 import citizenship
 import counts
 import figures
+import numbers_asked
 import oneanswer
 import quantities
 import websearch
@@ -2909,6 +2910,100 @@ def _opening_sentences(name, count=15):
     return ((page[0], page[1]), _split_evidence_sentences(body[3])[:count]) if body else (None, [])
 
 
+NUMBER_SEARCH_SECONDS = 4
+
+
+def number_sentences(question, drafted="", every=False):
+    """(what is asked, [(score, (title, url), sentence, value)]) for "How many bones are in the human body?": the sentences
+    of Wikipedia that give that number and agree on it (every: also those that don't). (None, []) for other questions, or when nothing gives it."""
+    asked, local = numbers_asked.parse(question), wikilocal.get()
+    if not asked or not local or not asked.subject:
+        return None, []
+    words = lambda text: {_stem(word) for word in _content_words(text)} | {
+        name.casefold() for name in re.findall(r"\b[A-Z]+\d+\b", text)}       # K2 is a name, however short
+    looked, pages, found, start = set(), [], [], time.monotonic()
+
+    def read(results):
+        nonlocal found
+        for title, url, page_id in results:
+            if page_id not in looked and not _DISAMBIGUATION.search(title):
+                looked.add(page_id)
+                pages.append(((title, url), title, _split_evidence_sentences((local.page(page_id) or ("",) * 4)[3])))
+        found = numbers_asked.answers(asked, pages, words)
+
+    queries = numbers_asked.queries(asked)
+    # Articles titled like the subject first: at once, and the likeliest to say it.
+    exact = [page for name in queries if (page := _page_titled(name))]
+    if asked.kind == "count":
+        exact = [*filter(None, map(_page_titled, local.about_things_of(asked.thing, asked.subject, 2))), *exact]
+    read(exact)
+    for query in queries:
+        if len([one for one in found if one[0] >= 2.5]) >= 2 or time.monotonic() - start > NUMBER_SEARCH_SECONDS:
+            break
+        if min(map(local._doc_count, wikilocal.search_terms(query)), default=wikilocal.COMMON_TERM) < wikilocal.COMMON_TERM / 4:
+            read(local.search(query, limit=5))       # only very common words ("football team") take many seconds
+    return asked, found if every else numbers_asked.agreed(asked, found, drafted)
+
+
+_LINKING = set("known called named used term considered regarded commonly also mainly many official officially".split())
+
+
+def answer_sentences(question, drafted):
+    """[(score, (title, url), sentence, None)] that say what an unconfirmed answer says: "The tiger is the national animal of
+    Bangladesh and India" for "The national animal of India is the tiger." The question's own search opens the articles
+    about India's symbols and tigers in India; the sentence is in "Bengal tiger"."""
+    local = wikilocal.get()
+    if not local or not drafted or drafted == question:
+        return []
+    words = lambda text: {_stem(word) for word in _content_words(text) - _LINKING}
+    asked, said = words(question), words(drafted)
+    answer = said - asked
+    if not answer or not asked & said:
+        return []
+    names = [*_entity_mentions(drafted)[:3], " ".join(word for word in re.findall(r"[\w'-]+", drafted) if _stem(word.casefold()) in answer)]
+    pages = [*filter(None, map(_page_titled, names)), *local.search(" ".join(
+        word for word in re.findall(r"[\w'-]+", drafted) if _stem(word.casefold()) in said), limit=12)]
+    found = []
+    for title, url, page_id in dict.fromkeys(pages):
+        if _DISAMBIGUATION.search(title):
+            continue
+        titled = words(title)
+        for place, sentence in enumerate(_split_evidence_sentences((local.page(page_id) or ("",) * 4)[3])):
+            here = words(sentence)
+            if not answer <= here or len(said & here) < 0.8 * len(said):
+                continue
+            score = 2 * len(said & here) / len(said) + (0.5 if titled <= said else 0) + (0.3 if place < 6 else 0)
+            found.append((score - 0.5 * min(len(sentence), 600) / 600, (title, url), sentence, None))
+    return sorted(found, key=lambda one: -one[0])[:4]
+
+
+_GIVEN = contextvars.ContextVar("given", default=(None, ()))     # number_sentences() for the question being answered
+
+
+def _with_given(claim, evidence):
+    """An answer to "How many ...?" is checked against the very sentences that give the number. A passage about
+    something near it ("the two upper chambers of the heart") says nothing against "four chambers"."""
+    asked, found = _GIVEN.get()
+    if not found or asked and numbers_asked.says(asked, claim, found) is False:
+        return evidence
+    rows = found[:4]
+    premises, hypothesis = [_same_number_style(row[2]) for row in rows], _same_number_style(claim)
+    first = _scored_as({"source": "Wikipedia"}, _nli_batch, premises, hypothesis)
+    second = _nli_batch(premises, hypothesis)
+    good = [_fact_item(row[1], row[2], a) for row, a, b in zip(rows, first, second)
+            if a["entailment"] >= LOOK_CONFIRM and b["entailment"] >= LOOK_CONFIRM_SECOND]
+    if not good:
+        return evidence
+    for item in good[1:]:
+        item["_primary"] = False
+    quoted = {item["snippet"] for item in good}
+    if not asked:       # not a number: what speaks against the answer still counts
+        return good + [item for item in evidence if item["snippet"] not in quoted]
+    against = lambda item: item["_scores"]["contradiction"] >= BLOCKING_STANCE and (
+        _is_wikipedia(item) or item["source"].startswith(("News:", "GDELT:"))) and numbers_asked.says(asked, item["snippet"], found) is not False
+    return good + [_silenced(item) if against(item) else item for item in evidence if item["snippet"] not in quoted]
+
+
 def _fact_item(page, sentence, scores):
     title, url = page
     return {"source": f"Wikipedia: {title}", "url": url, "snippet": sentence, "stance": _passage_stance(scores),
@@ -3152,8 +3247,9 @@ def _citizenship(claim, evidence):
              "_scores": scores, "_primary": True, "_fresh": True, "_title": name}] + others
 
 
-def country_people(name):
-    """(newest population as a figures.Figure, area in square kilometres, Wikidata's record), or None."""
+def country_people(name, year=None):
+    """(newest population as a figures.Figure, area in square kilometres, Wikidata's record), or None.
+    year: the figure of that year, if there is one."""
     try:
         record = websearch.country_figures(name)
     except Exception:  # noqa: BLE001 - live records are optional
@@ -3167,9 +3263,19 @@ def country_people(name):
             page, sentences = _opening_sentences(title, 3000)
             if page:
                 pages.append((f"Wikipedia: {page[0]}", page[1], sentences))
-    found = figures.newest(record["populations"], figures.populations(name, pages))
+    written = figures.populations(name, pages)
+    found = figures.newest(record["populations"], written)
     if not found:
         return None
+    if year and year < found.year:
+        then = figures.newest([one for one in record["populations"] if one[1] <= year], [one for one in written if one.year <= year])
+        found = then if then and then.year == year else found
+    elif found.year < date.today().year:
+        try:        # an encyclopedia is a year behind the newest report
+            found = figures.in_headlines(name, websearch.news_headlines(
+                f"{name} population {date.today().year} {'billion' if found.value >= 1e9 else 'million'}", limit=10), found) or found
+        except Exception:  # noqa: BLE001 - live news is optional
+            logger.warning("Population headlines unavailable", exc_info=True)
     if not found.sentence:
         found = found._replace(source=f"Wikidata: {record['label']}", url=record["url"],
                                sentence=f"The population of {the} is {found.text} (as of {found.year}).")
@@ -3205,7 +3311,7 @@ def _country_figures(claim, evidence):
             bool(figures.numbers(claim) & figures.numbers(text)))
         evidence = [_silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE and not states(item["snippet"]) else item for item in evidence]
     said = figures.claimed(claim) if WEB_SEARCH and not _NEWS_MODE.get() else None
-    known = country_people(said.country) if said else None
+    known = country_people(said.country, said.year) if said else None
     if not known or (said.kind == "density" and not known[1]):
         return evidence
     figure, area, record = known
@@ -3232,11 +3338,14 @@ def _country_figures(claim, evidence):
 def figure_reply(question, drafted=""):
     """"India had a population of about 1.464 billion in 2025." for a question about a country's people, or "".
     drafted: the language model's guess, which shows what "its population" is about. Its number is not used."""
-    if not FEATURES["figures"] or not WEB_SEARCH or re.search(r"\d{4}", question):
+    if not FEATURES["figures"] or not WEB_SEARCH:
         return ""
+    year = figures.year_asked(question)
     said = figures.claimed(drafted) if re.search(r"populat|densit|people", question, re.I) else None
     wanted = figures.asked(question) or (said and (said.kind, said.country))
-    known = country_people(wanted[1]) if wanted else None
+    known = country_people(wanted[1], year) if wanted else None
+    if known and year and (year < known[0].year or (year > known[0].year and year > date.today().year)):
+        return ""       # nothing for that year, or a year still to come
     return figures.reply(*wanted, known[0], known[1]) if known and (wanted[0] == "population" or known[1]) else ""
 
 
@@ -3615,7 +3724,7 @@ def _check_claim(claim):
     evidence = _measured(normalized_claim, _counted(normalized_claim, _one_answer(normalized_claim, _without_unbacked_support(
         normalized_claim, _known_myth(normalized_claim, _second_look(normalized_claim, evidence))))))
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
-    evidence = _first_in_the_world(normalized_claim, evidence)
+    evidence = _with_given(normalized_claim, _first_in_the_world(normalized_claim, evidence))
     evidence = _country_figures(normalized_claim, _citizenship(normalized_claim, _without_odd_headlines(normalized_claim, evidence)))
     evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)
@@ -3958,7 +4067,8 @@ def headline_check(headline, body):
     }
 
 
-def _verify_with_topic(claim, topic, exclude_site="", context=()):
+def _verify_with_topic(claim, topic, exclude_site="", context=(), given=(None, ())):
+    given_token = _GIVEN.set(given)
     token = _TOPIC.set(topic)
     context_token = _CONTEXT.set(tuple(context))
     site_token = _EXCLUDE_SITE.set(exclude_site)
@@ -3966,6 +4076,7 @@ def _verify_with_topic(claim, topic, exclude_site="", context=()):
     try:
         return _verify_claim(claim)
     finally:
+        _GIVEN.reset(given_token)
         _NEWS_MODE.reset(news_token)
         _EXCLUDE_SITE.reset(site_token)
         _CONTEXT.reset(context_token)
@@ -4468,7 +4579,8 @@ def warm_up():
         logger.exception("Model warm-up failed")
 
 
-def analyze(text: str, exclude_site: str = "") -> dict:
+def analyze(text: str, exclude_site: str = "", given=(None, ())) -> dict:
+    """given: number_sentences() of the question this text answers, if it does."""
     segments = _segments(text)
     indices = [i for i, segment in enumerate(segments) if len(segment.strip()) >= 25][:15]
     pairs = _claims_with_topics(text)
@@ -4477,7 +4589,7 @@ def analyze(text: str, exclude_site: str = "") -> dict:
     with ThreadPoolExecutor(max_workers=CLAIM_WORKERS + 1) as pool:
         style_future = pool.submit(_style_scores, text, segments, indices)
         claim_futures = [
-            pool.submit(_verify_with_topic, claim, topic, exclude_site, context) for claim, topic in pairs
+            pool.submit(_verify_with_topic, claim, topic, exclude_site, context, given) for claim, topic in pairs
         ]
         claims = [future.result() for future in claim_futures]
         style_risk, scores = style_future.result()

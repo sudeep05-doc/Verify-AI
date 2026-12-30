@@ -114,7 +114,7 @@ export default function Chat() {
       if (left !== null && left <= 0) { setPrompt(true); add({ text: 'Your free checks are used up. Create a free account to keep checking.' }); return false }
       setStep('check'); setChecking(plan.kind === 'claim' ? plan.statement : '')
       const r = await api('/verify', 'POST', plan.kind === 'link' ? { url: plan.statement }
-        : { text: plan.statement, chat: true, question: plan.kind === 'question' ? message.slice(0, 500) : null })
+        : { text: plan.statement, chat: true, question: plan.kind === 'question' ? (plan.question || message).slice(0, 500) : null })
       if (r.guest) { setGuest(r.guest); left = r.guest.remaining }
       setStep('write')
       const told = await explain(r).catch(() => ({ text: r.plain?.summary || '' }))
