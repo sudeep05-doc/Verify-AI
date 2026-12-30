@@ -46,6 +46,7 @@ function Answer({ m }) {
             <AnswerChip answer={r.answer} tone={r.answer_tone} />
             {m.checked && <span className="min-w-0 text-sm text-mut">Checked: &ldquo;{m.checked}&rdquo;</span>}
           </div>}
+          {m.about && <p className="mb-1 text-sm text-mut">&ldquo;{m.about}&rdquo;</p>}
           {r?.reply && <p className="mb-1 font-semibold leading-7 text-ink">{r.reply}</p>}
           <p className="leading-7 whitespace-pre-wrap">{m.text}</p>
           {proof && <Proof proof={proof} label={r.closest ? 'The closest thing I found' : 'Evidence'} />}
@@ -84,13 +85,25 @@ export default function Chat() {
   const send = async given => {
     const message = (given ?? text).trim()
     if (!message || busy) return
-    const last = [...messages].reverse().find(m => m.result)?.result
-    const turns = messages.slice(-6).map(m => ({ role: m.role, text: (m.checked || m.result?.reply || m.text).slice(0, 600) }))
-    const add = m => alive.current && setMessages(list => [...list, { role: 'assistant', ...m }].slice(-KEEP))
+    let last = [...messages].reverse().find(m => m.result)?.result
+    const said = [...messages]      // what was said so far, also while a message with several questions is answered
     setMessages(list => [...list, { role: 'user', text: message }].slice(-KEEP))
-    setText(''); setStep('think'); setChecking('')
-    try {
+    setText('')
+    let left = guest ? guest.remaining : null
+    // False when the rest of the message shouldn't be tried.
+    const reply = async (message, about = '') => {
+      const add = m => {
+        said.push({ role: 'user', text: message }, { role: 'assistant', ...m })
+        if (m.result) last = m.result
+        if (alive.current) setMessages(list => [...list, { role: 'assistant', about, ...m }].slice(-KEEP))
+      }
+      const turns = said.slice(-6).map(m => ({ role: m.role, text: (m.checked || m.result?.reply || m.text).slice(0, 600) }))
+      setStep('think'); setChecking('')
       const plan = await api('/chat/understand', 'POST', { message, turns, has_result: !!last })
+      if (plan.kind === 'several' && !about) {
+        for (const part of plan.parts) if (await reply(part, part) === false) break
+        return
+      }
       if (plan.kind === 'say') { add({ text: plan.reply }); return }
       const explain = r => api('/chat/explain', 'POST', { check_id: r.id ?? null, result_key: r.result_key ?? null, question: plan.kind === 'followup' ? message.slice(0, 500) : '' })
       if (plan.kind === 'followup') {
@@ -98,18 +111,21 @@ export default function Chat() {
         add({ text: (await explain(last)).text })
         return
       }
-      if (guest && guest.remaining <= 0) { setPrompt(true); add({ text: 'Your free checks are used up. Create a free account to keep checking.' }); return }
+      if (left !== null && left <= 0) { setPrompt(true); add({ text: 'Your free checks are used up. Create a free account to keep checking.' }); return false }
       setStep('check'); setChecking(plan.kind === 'claim' ? plan.statement : '')
       const r = await api('/verify', 'POST', plan.kind === 'link' ? { url: plan.statement }
         : { text: plan.statement, chat: true, question: plan.kind === 'question' ? message.slice(0, 500) : null })
-      if (r.guest) setGuest(r.guest)
+      if (r.guest) { setGuest(r.guest); left = r.guest.remaining }
       setStep('write')
       const told = await explain(r).catch(() => ({ text: r.plain?.summary || '' }))
       add({ text: told.text, result: r, checked: plan.kind === 'claim' && plan.statement.length < 200 ? plan.statement : '' })
+    }
+    try {
+      await reply(message)
     } catch (x) {
       if (x.status === 403 && !user) { setGuest(g => g && { ...g, remaining: 0 }); setPrompt(true) }
       if (x.status === 401) setUser(null)
-      add({ text: x.message, error: true })
+      if (alive.current) setMessages(list => [...list, { role: 'assistant', text: x.message, error: true }].slice(-KEEP))
     } finally {
       if (alive.current) { setStep(''); setChecking(''); box.current?.focus() }
     }

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 import article as articles
 import chat
 import detector
+import figures
 import mailer
 import language
 import llm
@@ -685,18 +686,34 @@ def _passages_for(question: str, found: list, drafted: str) -> list:
     return list({text: (source, text) for source, text in facts + searched + first}.values())
 
 
+def _confirms(result: dict, question: str, answer: str) -> bool:
+    """Is the answer true, and is every number in it given by the evidence shown? The evidence model may find
+    "450 people per square kilometre" likely from a total alone, which proves nothing."""
+    if not result or answer_of(result)[1] != "real":
+        return False
+    shown = [question] + [item.get("title") or "" for item in result.get("fact_checks") or []]
+    for claim in result.get("claims") or []:
+        shown.append((claim.get("explanation") or {}).get("why") or "")
+        shown += [item.get("snippet") or "" for item in claim.get("evidence") or [] if item.get("stance") == "SUPPORTS"]
+    return not figures.unstated(answer, "\n".join(shown))
+
+
 def answer_question(question: str, drafted: str) -> dict:
     """Check an answer the language model drafted from memory. Unless the evidence confirms it, the
     draft is dropped: a guess must never be shown, saved or shared as if somebody had claimed it."""
+    question = chat.without_opening(question)
+    if figures.asked(drafted):      # "how many people live there?" with its country filled in: no answer yet
+        question = drafted
+    drafted = detector.figure_reply(question, drafted) or drafted
     result = analyze_text(drafted) if drafted != question else {}
-    if not result or answer_of(result)[1] != "real":
+    if not _confirms(result, question, drafted):
         # The model's memory was wrong or empty: let it read the answer in the evidence, and check that.
         found = [item for claim in result.get("claims") or [] for item in claim.get("evidence") or []]
         about = "" if drafted == question else ", ".join(detector._entity_mentions(drafted)[:2])
         answer = chat.read_answer(question, _passages_for(question, found, "" if drafted == question else drafted), about)
         if answer and answer != drafted:
             drafted, result = answer, analyze_text(answer)
-    if result and answer_of(result)[1] == "real":
+    if _confirms(result, question, drafted):
         result.update(question=question, reply=drafted)
         return result
     closest = next(({"source": item["source"], "url": item["url"], "quote": detector._quote(item["snippet"])}

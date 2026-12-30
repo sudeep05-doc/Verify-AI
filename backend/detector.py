@@ -18,6 +18,7 @@ import httpx
 import article as articles
 import citizenship
 import counts
+import figures
 import oneanswer
 import quantities
 import websearch
@@ -231,6 +232,7 @@ FEATURES = {
     "general_facts": True,     # one club's page says nothing about what all teams are like
     "one_answer": True,        # who painted / won / was first, and "X is taller than Y", from the other thing's article
     "citizenship": True,       # "Elon Musk is a European citizen" compared with the countries on record
+    "figures": True,           # a country's newest population, and its density worked out from it
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
     "sentence_nli": os.getenv("SENTENCE_NLI", "0") == "1",       # the 8 best sentences per page scored one by one
     "meaning_variants": os.getenv("MEANING_VARIANTS", "0") == "1",  # "Soul Food (film)" vs "Soul food"
@@ -3150,6 +3152,94 @@ def _citizenship(claim, evidence):
              "_scores": scores, "_primary": True, "_fresh": True, "_title": name}] + others
 
 
+def country_people(name):
+    """(newest population as a figures.Figure, area in square kilometres, Wikidata's record), or None."""
+    try:
+        record = websearch.country_figures(name)
+    except Exception:  # noqa: BLE001 - live records are optional
+        logger.warning("Population record unavailable", exc_info=True)
+        return None
+    if not record or citizenship._NAMES.get(citizenship._plain(record["label"])) != name:
+        return None
+    pages, the = [], figures._the(name)
+    if wikilocal.get() is not None:
+        for title in (name, f"Demographics of {the}"):
+            page, sentences = _opening_sentences(title, 3000)
+            if page:
+                pages.append((f"Wikipedia: {page[0]}", page[1], sentences))
+    found = figures.newest(record["populations"], figures.populations(name, pages))
+    if not found:
+        return None
+    if not found.sentence:
+        found = found._replace(source=f"Wikidata: {record['label']}", url=record["url"],
+                               sentence=f"The population of {the} is {found.text} (as of {found.year}).")
+    return found, record["area"], record
+
+
+def _first_in_the_world(claim, evidence):
+    """"India is the most populous country in Asia": its own article says "the world's most populous", which settles it."""
+    top = figures.top_of_continent(claim) if FEATURES["figures"] else None
+    if not top:
+        return evidence
+    name, wider, continent = top
+    found = []
+    for item in evidence:
+        if item["source"] in (f"Wikipedia: {name}", f"Wikipedia: Demographics of {figures._the(name)}") and item["_scores"]["entailment"] < 0.9:
+            scores = _scored_as(item, _nli_scores, item["snippet"], wider)
+            if scores["entailment"] >= 0.8:
+                scores = {**scores, "_because": f"{_source_name(item['source'])} says this for the whole world, so it is also true for {continent}."}
+                item = {**item, "stance": _passage_stance(scores), "_scores": scores,
+                        "scores": {key: round(value, 4) for key, value in scores.items() if not key.startswith("_")}}
+        found.append(item)
+    return found
+
+
+def _country_figures(claim, evidence):
+    """"India has 450 people per square kilometre": worked out from its newest population and its area. A passage that
+    gives only a total does not confirm a rate, however sure the model is."""
+    if not FEATURES["figures"]:
+        return evidence
+    if figures.is_rate(claim):
+        number = quantities.find_quantities(claim)
+        states = lambda text: any(quantities.same_figure(one, other) for one in number for other in quantities.find_quantities(text)) or (
+            bool(figures.numbers(claim) & figures.numbers(text)))
+        evidence = [_silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE and not states(item["snippet"]) else item for item in evidence]
+    said = figures.claimed(claim) if WEB_SEARCH and not _NEWS_MODE.get() else None
+    known = country_people(said.country) if said else None
+    if not known or (said.kind == "density" and not known[1]):
+        return evidence
+    figure, area, record = known
+    holds = figures.judge(said, figure, area)
+    # An older total ("1,326,093,247 as of July 2020") is no evidence once a newer one is known.
+    evidence = [item for item in evidence if item["url"] != record["url"] and item["snippet"] != figure.sentence]
+    if holds is None:
+        return evidence
+    scores = {"entailment": 0.97 if holds else 0.01, "neutral": 0.02, "contradiction": 0.01 if holds else 0.97}
+    if said.kind == "density":
+        scores["_because"], scores["_worked_out"] = figures.worked_out(said.country, figure, area), True
+    elif not holds:
+        scores["_because"] = f"{_source_name(figure.source)} gives {figure.text} for {figure.year}."
+    against = "contradiction" if holds else "entailment"
+    shown = [(figure.source, figure.url, figure.sentence)]
+    if said.kind == "density":
+        shown.append((f"Wikidata: {record['label']}", record["url"], f"The area of {figures._the(said.country)} is {area:,.0f} square kilometres."))
+    items = [{"source": source, "url": url, "snippet": text, "stance": _passage_stance(scores), "_scores": scores, "_primary": place == 0,
+              "scores": {key: value for key, value in scores.items() if not key.startswith("_")}, "_fresh": True, "_title": said.country}
+             for place, (source, url, text) in enumerate(shown)]
+    return items + [_silenced(item) if item["_scores"][against] >= BLOCKING_STANCE else item for item in evidence]
+
+
+def figure_reply(question, drafted=""):
+    """"India had a population of about 1.464 billion in 2025." for a question about a country's people, or "".
+    drafted: the language model's guess, which shows what "its population" is about. Its number is not used."""
+    if not FEATURES["figures"] or not WEB_SEARCH or re.search(r"\d{4}", question):
+        return ""
+    said = figures.claimed(drafted) if re.search(r"populat|densit|people", question, re.I) else None
+    wanted = figures.asked(question) or (said and (said.kind, said.country))
+    known = country_people(wanted[1]) if wanted else None
+    return figures.reply(*wanted, known[0], known[1]) if known and (wanted[0] == "population" or known[1]) else ""
+
+
 # Wikidata measures and the words a claim uses for each: "1,642 metres deep" is a depth,
 # so "The elevation of Lake Baikal is 456 metres" must not be compared with it.
 _MEASURE_WORDS = {
@@ -3525,7 +3615,8 @@ def _check_claim(claim):
     evidence = _measured(normalized_claim, _counted(normalized_claim, _one_answer(normalized_claim, _without_unbacked_support(
         normalized_claim, _known_myth(normalized_claim, _second_look(normalized_claim, evidence))))))
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
-    evidence = _citizenship(normalized_claim, _without_odd_headlines(normalized_claim, evidence))
+    evidence = _first_in_the_world(normalized_claim, evidence)
+    evidence = _country_figures(normalized_claim, _citizenship(normalized_claim, _without_odd_headlines(normalized_claim, evidence)))
     evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)
     boast = _boast_limit(normalized_claim) if FEATURES["ranking_check"] else 0
@@ -3686,7 +3777,9 @@ def _explain(claim, label, evidence, source_error, reason=None):
     amount = scores.get("_amount")
     quote = _scored_as(deciding, _key_sentence, claim, deciding,
                        amount[0] if amount else scores.get("_same_amount"), label)
-    if label == "SUPPORTS":
+    if scores.get("_because"):
+        why = scores["_because"]
+    elif label == "SUPPORTS":
         why = f"{source} confirms this."
     elif amount:
         why = f"Wrong amount: {source} says \u201c{amount[0]}\u201d, not \u201c{amount[1]}\u201d."
@@ -3704,6 +3797,7 @@ def _explain(claim, label, evidence, source_error, reason=None):
         "quote": _quote(quote),
         "source": source,
         "url": deciding["url"],
+        **({"worked_out": True} if scores.get("_worked_out") else {}),
     }
 
 

@@ -371,6 +371,27 @@ def _value_text(value, labels):
     return str(value) if isinstance(value, str) else ""
 
 
+def country_figures(name):
+    """{"label", "url", "populations": [(value, year)], "area": square kilometres or None} for a country, or None."""
+    bucket = _time_bucket()
+    ids = _wikidata_entity_ids(name, bucket)
+    entity = _wikidata_entities(ids, bucket).get(ids[0], {}) if ids else {}
+    claims = entity.get("claims", {})
+    if not claims.get("P297"):      # the two-letter code only countries and territories have
+        return None
+
+    def amounts(prop):
+        for statement in claims.get(prop, []):
+            value = statement.get("mainsnak", {}).get("datavalue", {}).get("value")
+            if statement.get("rank") != "deprecated" and isinstance(value, dict) and value.get("amount"):
+                yield float(value["amount"]), value.get("unit", "").rsplit("/", 1)[-1], statement
+
+    years = [(value, re.search(r"\d{4}$", _qualifier_date(statement, "P585"))) for value, _, statement in amounts("P1082")]
+    areas = sorted(((statement.get("rank") != "preferred", -value) for value, unit, statement in amounts("P2046") if unit == "Q712226"))
+    return {"label": entity.get("labels", {}).get("en", {}).get("value") or name, "url": f"https://www.wikidata.org/wiki/{ids[0]}",
+            "populations": [(value, int(year.group())) for value, year in years if year], "area": -areas[0][1] if areas else None}
+
+
 def citizenships(name):
     """(label, url, [(country, ended?)]) for the person Wikidata finds under `name`, or None if it finds no person."""
     bucket = _time_bucket()
