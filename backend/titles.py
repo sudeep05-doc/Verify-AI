@@ -142,3 +142,20 @@ def stated(asked, who, sentences):
                     or asked.thing in ("country", "continent", "ocean", "planet") and not re.match(r"\W*(?:in|on|within|among)\b", before, re.I)):
                 return sentence
     return ""
+
+
+_SAME_THING = {"building": "building|structure|skyscraper|tower", "tower": "tower|structure|building"}
+_LOST = r"(?:until|lost\s+the\s+(?:title|record)|surpassed|overtaken|superseded)"
+
+
+def lost(asked, sentences):
+    """The sentence of the subject's own article that says it no longer holds the title, or "": "In 1930, the tower lost the
+    title of the world's tallest structure when the Chrysler Building was completed"."""
+    if asked.where:
+        return ""
+    thing = _SAME_THING.get(asked.thing, re.escape(asked.thing))
+    most = rf"\b{asked.top}\s+(?:[\w-]+\s+){{0,2}}?(?:{thing})s?\b"
+    told = re.compile(rf"\b(?:it|the\s+\w+)\s+(?:lost|was\s+stripped\s+of)\s+the\s+(?:title|record)\s+of\s+(?:the\s+)?world['\u2019]s\s+{most}"
+                      rf"|\b(?:was|were|had\s+been|remained|became|become)\s+(?:by\s+far\s+)?the\s+(?:world['\u2019]s\s+)?{most}(?=[^.;]*\bworld\b|[^.;]*)[^.;]*?\b"
+                      rf"(?:until|retained\s+until|held\s+(?:it\s+)?(?:for|until))\b", re.I)
+    return next((sentence for sentence in sentences if told.search(sentence) and re.search(r"\bworld\b", sentence, re.I)), "")
