@@ -16,6 +16,7 @@ from functools import lru_cache
 import httpx
 
 import article as articles
+import beliefs
 import citizenship
 import counts
 import figures
@@ -1899,7 +1900,9 @@ def _second_look_pages(claim, evidence):
 def _second_look_sentences(claim, title, text):
     """The sentences of a page that share most with the claim, each readable on its own."""
     named = {_stem(word) for word in _content_words(title)}
-    wanted = {_stem(word) for word in _content_words(claim)} - named
+    # "Bats" on the page "Bat" says nothing new: the telling word is "blind".
+    wanted = {word for word in {_stem(word) for word in _content_words(claim)} - named
+              if not any(beliefs._bare(word) == beliefs._bare(name) for name in named)}
     ranked = []
     for position, sentence in enumerate(_split_evidence_sentences(text)):
         words = {_stem(word) for word in _content_words(sentence)}
@@ -2708,19 +2711,32 @@ def _second_look(claim, evidence):
     """Read more pages, one sentence at a time, for a claim the first passages left open. Returns the evidence,
     with the deciding sentence in it when there is one and nothing found here says the opposite."""
     if (not FEATURES["second_look"] or wikilocal.get() is None or _NEWS_MODE.get() or _TIME_SENSITIVE.search(claim)
-            or _is_breaking(claim) or _extraordinary_events(claim)
+            or (_is_breaking(claim) and not (beliefs.general(claim) and _kind_of_thing(claim))) or _extraordinary_events(claim)
             or _aggregate_stance([item["_scores"] for item in evidence])[0] in ("SUPPORTS", "REFUTES")):
         return evidence
     subject, context = _wikipedia_subject(claim, _TOPIC.get()), _context_terms(claim)
     pages = _second_look_pages(claim, evidence)
     if FEATURES["paragraph_context"] and context and pages and subject and _title_matches_subject(pages[0][0], subject):
         pages = _in_context(pages, subject, context)
-    rows = []
+    rows, kind, own = [], None, None
+    if FEATURES["myths"]:
+        own = _opening_kind(claim)
+        if own or beliefs.of_many(claim) and _kind_of_thing(claim):
+            kind = _claimed_class(claim)
+            pages = [page for page in pages if not beliefs.named_work(page[0])] or pages
+        elif subject and not beliefs.named_work(subject) and _kind_of_thing(claim):
+            own = next((page[:2] for page in pages if page[0].casefold() == _singular(subject) or page[0].casefold() == subject.casefold()), None)
+        if own and own[0] not in [page[0] for page in pages]:
+            pages = [_page_titled(own[0])] + pages[:SECOND_LOOK_PAGES - 1]
     for title, url, page_id in pages:
         page = wikilocal.get().page(page_id)
-        for shared, text in _second_look_sentences(claim, title, page[3] if page else ""):
-            rows.append((shared, {"source": f"Wikipedia: {title}", "url": url, "snippet": text, "_title": title, "_claim": "",
-                                  "_rating": "", "_primary": _title_matches_subject(title, subject)}))
+        passage = lambda text: {"source": f"Wikipedia: {title}", "url": url, "snippet": text, "_title": title, "_claim": "", "_rating": "",
+                                "_primary": bool(own and title == own[0]) or _title_matches_subject(title, subject)}
+        chosen = _second_look_sentences(claim, title, page[3] if page else "")
+        rows += [(shared, passage(text)) for shared, text in chosen]
+        if own and title == own[0]:
+            read = " ".join(text for _, text in chosen)
+            rows += [(near, {**passage(sentence), "_near": True}) for near, sentence in _nearest_in_meaning(claim, own) if sentence not in read]
     if not rows:
         return evidence
     hypothesis = _same_number_style(claim)
@@ -2736,6 +2752,10 @@ def _second_look(claim, evidence):
     for (shared, _), other, item in zip(strong, second, _score_passages(claim, [item for _, item in strong])):
         scores = item["_scores"]
         if (scores["entailment"] >= LOOK_CONFIRM and other["entailment"] >= LOOK_CONFIRM_SECOND
+                and (not kind or not beliefs.only_mentions(kind[1], item["snippet"]))
+                and not (own and (beliefs.takes_back(claim, item["snippet"]) or beliefs.goes_further(claim, item["snippet"])))
+                # Close in meaning is not the same.
+                and not item.get("_near")
                 and not _year_elsewhere(claim, item["snippet"])):
             confirming.append((scores["entailment"], item))
         elif (scores["contradiction"] >= LOOK_REFUTE and other["contradiction"] >= LOOK_REFUTE_SECOND
@@ -2816,7 +2836,7 @@ _MYTH_LISTS = tuple(f"List of common misconceptions about {topic}" for topic in 
     "history", "the Middle Ages", "science, technology, and mathematics", "arts and culture", "language learning"))
 _MYTH_PAGES = ("Flat Earth", "Vaccines and autism")     # articles of their own, whose opening denies the myth outright
 _DENIES = re.compile(r"\b(?:disproven|conspiracy theor\w+|(?:does|do|did) not cause|no (?:credible )?link|debunked)\b", re.I)
-_ABOUT_A_MYTH = re.compile(r"\b(?:myths?|misconceptions?|conspiracy|hoax(?:es)?|urban legends?|denial|pseudoscience)\b", re.I)
+_ABOUT_A_MYTH = re.compile(r"\b(?:myths?|paradox(?:es)?|misconceptions?|conspiracy|hoax(?:es)?|urban legends?|denial|pseudoscience)\b", re.I)
 MYTH_WORDS, MYTH_SURE, MYTH_SENTENCES = 0.6, 0.95, 8
 
 
@@ -2842,6 +2862,77 @@ def _silenced(item):
     return {**item, "stance": _passage_stance(neutral), "scores": dict(neutral), "_scores": neutral}
 
 
+MYTH_SAID = 0.9
+
+
+def _told_as_a_myth(claim, evidence):
+    """The sentence that calls the claim itself a myth, when both models read the myth as the claim, or None: "The
+    ten-percent-of-the-brain myth states that humans generally use only one-tenth of their brains"."""
+    if _ABOUT_A_MYTH.search(claim) or _NEGATED.search(claim):
+        return None
+    told = []
+    for title in dict.fromkeys(item["_title"] for item in evidence if _is_wikipedia(item) and item.get("_title")):
+        page, sentences = _opening_sentences(title, 400)
+        told += [(said, sentence, page) for said, sentence in beliefs.myth_told(title, sentences)][:MYTH_SENTENCES] if page else []
+    if not told:
+        return None
+    hypothesis, premises = _same_number_style(claim), [_same_number_style(said[0].upper() + said[1:] + ".") for said, _, _ in told]
+    first, second = _scored_as({"source": "Wikipedia"}, _nli_batch, premises, hypothesis), _nli_batch(premises, hypothesis)
+    level, (_, sentence, page) = max(((min(a["entailment"], b["entailment"]), row) for row, a, b in zip(told, first, second)), key=lambda found: found[0])
+    return _fact_item(page, sentence, {"entailment": 0.01, "neutral": 0.02, "contradiction": 0.97}) if level >= MYTH_SAID else None
+
+
+def _about_the_kind(claim, evidence):
+    """For a claim about a kind of thing ("Spiders are insects"): a song, a film or a game called "Spider" is no evidence, nor
+    is a sentence that only mentions insects. "Unlike insects, spiders ..." in its own article settles it."""
+    if not FEATURES["myths"] or wikilocal.get() is None or _NEWS_MODE.get() or not beliefs.of_many(claim) or not _kind_of_thing(claim):
+        return evidence
+    kind = _claimed_class(claim)
+    evidence = [_silenced(item) if _is_wikipedia(item) and max(item["_scores"]["entailment"], item["_scores"]["contradiction"]) >= BLOCKING_STANCE
+                and (beliefs.named_work(item.get("_title") or "") or kind and item["_scores"]["entailment"] >= BLOCKING_STANCE
+                     and beliefs.only_mentions(kind[1], item["snippet"])) else item for item in evidence]
+    if kind:
+        page, sentences = _kind_page(kind[0], 400)
+        if page and (sentence := beliefs.denies_membership(*kind, sentences)):
+            return [_fact_item(page, sentence, {"entailment": 0.01, "neutral": 0.02, "contradiction": 0.97})] + [
+                _silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE else item for item in evidence]
+    return evidence
+
+
+def _opening_kind(claim):
+    """The page of the kind of thing the claim opens with: "Penguin" for "Penguins live at the North Pole", or None."""
+    match = beliefs._MANY.match(claim.strip()) if beliefs.of_many(claim) else None
+    if not match:
+        return None
+    page, sentences = _kind_page(match["who"], 80)
+    # Its own article writes it in small letters; "Rangers" and "Guardians" are names.
+    small = re.compile(rf"\b{re.escape(_singular(match['who']))}")
+    return page if page and sum(bool(small.search(sentence)) for sentence in sentences) >= 2 else None
+
+
+# A sentence that settles the claim may share no word with it: "Dogs' vision is dichromatic" for "Dogs see only in black and
+# white". Such a sentence may refute the claim, never confirm it.
+MEANING_SENTENCES, MEANING_READ, MEANING_NEAR = 12, 400, 0.5
+
+
+def _nearest_in_meaning(claim, page):
+    """[(similarity, sentence)] of the article: those closest in meaning to the claim."""
+    sentences = [one for one in _opening_sentences(page[0], MEANING_READ)[1] if len(one.split()) >= 4]
+    found = sorted(zip(_similarities(claim, sentences), sentences), key=lambda row: row[0], reverse=True)[:MEANING_SENTENCES]
+    return [(near, sentence) for near, sentence in found if near >= MEANING_NEAR]
+
+
+def _claimed_class(claim):
+    """("Spiders", "insects"), when the second word is itself a kind of thing with an article; "blind" is not."""
+    kind = beliefs.membership(claim)
+    return kind if kind and re.search(r"[^s]s$", claim.strip(" .!"), re.I) and _kind_page(kind[1])[0] else None
+
+
+def _kind_page(name, count=1):
+    """The article about a kind of thing: "Spiders" is titled "Spider"."""
+    return next((found for one in dict.fromkeys((_singular(name), name)) if (found := _opening_sentences(one, count))[0]), (None, []))
+
+
 def _known_myth(claim, evidence):
     """Popular myths, settled by Wikipedia's corrections of them. A page about a myth quotes it, which is no support."""
     if not FEATURES["myths"] or wikilocal.get() is None or _NEWS_MODE.get():
@@ -2849,13 +2940,19 @@ def _known_myth(claim, evidence):
     if not _ABOUT_A_MYTH.search(claim):
         evidence = [_silenced(item) if _is_wikipedia(item) and _ABOUT_A_MYTH.search(item["source"])
                     and item["_scores"]["entailment"] >= BLOCKING_STANCE else item for item in evidence]
-    words = {_stem(word) for word in _content_words(claim)}
+    if told := _told_as_a_myth(claim, evidence):
+        return [told] + [_silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE else item for item in evidence]
+    words = beliefs.telling({_stem(word) for word in _content_words(claim)})
     if len(words) < 2:
         return evidence
     # "Arizona is not a state" shares two words with a sentence about something else: a denial needs more in common.
     shared = max(4 if _NEGATED.search(claim) else 2, MYTH_WORDS * len(words))
-    rows = sorted(((len(words & theirs) / len(words), -len(theirs), sentence, page) for sentence, theirs, page in _corrections()
-                   if len(words & theirs) >= shared), key=lambda row: row[:2], reverse=True)[:MYTH_SENTENCES]
+    # A correction found only through other forms of the words must be about the same thing: "originating from the working
+    # class, many were Indian" is not about Diwali.
+    subject = next((_stem(word) for word in re.findall(r"[a-z0-9]+", claim.casefold()) if _stem(word) in words), "")
+    rows = sorted(((common / len(words), -len(theirs), sentence, page) for sentence, theirs, page in _corrections()
+                   if (common := beliefs.shared(words, theirs)) >= shared
+                   and (len(words & theirs) >= shared or beliefs.shared({subject}, theirs))), key=lambda row: row[:2], reverse=True)[:MYTH_SENTENCES]
     if not rows:
         return evidence
     hypothesis, premises = _same_number_style(claim), [_same_number_style(row[2]) for row in rows]
@@ -3070,6 +3167,8 @@ def _title_told(claim):
     if asked and (sentence := titles.stated(asked, page[0], sentences)):
         return page, sentence, True
     if sentence := titles.lower_place(claim, sentences[:12]):
+        return page, sentence, False
+    if asked and (sentence := titles.lost(asked, sentences)):
         return page, sentence, False
     if not asked or asked.thing in ("city", "town"):     # the largest by area or by people? Another city's page can't say
         return None
@@ -3771,7 +3870,7 @@ def _check_claim(claim):
     retrieved = _without_own_site(retrieved)
     evidence = _story_gate(normalized_claim, _score_passages(normalized_claim, retrieved))
     evidence = _measured(normalized_claim, _counted(normalized_claim, _one_answer(normalized_claim, _without_unbacked_support(
-        normalized_claim, _known_myth(normalized_claim, _second_look(normalized_claim, evidence))))))
+        normalized_claim, _known_myth(normalized_claim, _second_look(normalized_claim, _about_the_kind(normalized_claim, evidence)))))))
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
     evidence = _titled_right(normalized_claim, evidence)
     evidence = _with_given(normalized_claim, _first_in_the_world(normalized_claim, evidence))
