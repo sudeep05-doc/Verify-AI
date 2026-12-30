@@ -4,6 +4,7 @@ import pytest
 import chat
 import detector
 import main
+import titles
 
 
 class Local:
@@ -54,7 +55,7 @@ def test_what_speaks_against_an_answer_still_counts(monkeypatch):
     ("K2 is the second highest mountain.", "K2 is the second-highest mountain on Earth.", False),
     ("Canberra is the capital of Australia.", "Canberra is the capital.", False)])
 def test_a_title_with_a_limit_is_not_the_whole_title(answer, evidence, narrower):
-    assert main._narrower(answer, evidence) is narrower
+    assert titles.limited(answer, evidence) is narrower
 
 
 def test_an_answer_confirmed_only_with_a_limit_is_not_given():

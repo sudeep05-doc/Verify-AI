@@ -21,6 +21,7 @@ import counts
 import figures
 import numbers_asked
 import oneanswer
+import titles
 import quantities
 import websearch
 import wikilocal
@@ -3040,6 +3041,23 @@ def _compared(claim, evidence):
     return [item] + others
 
 
+def _titled_right(claim, evidence):
+    """"The Sahara is the largest desert in the world": the models take "the largest hot desert" for a yes, though the
+    same article calls it the third-largest desert overall."""
+    evidence = [_silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE and titles.limited(claim, item["snippet"])
+                else item for item in evidence]
+    names = titles.subjects(claim)
+    if not names or wikilocal.get() is None or _NEWS_MODE.get():
+        return evidence
+    page, sentences = next((found for name in names if (found := _opening_sentences(name, 12))[0]), (None, []))
+    sentence = titles.lower_place(claim, sentences) if page else ""
+    if not sentence:
+        return evidence
+    against = _fact_item(page, sentence, {"entailment": 0.01, "neutral": 0.02, "contradiction": 0.97})
+    return [against] + [_silenced(item) if item["_scores"]["entailment"] >= BLOCKING_STANCE else item
+                        for item in evidence if item["snippet"] != sentence]
+
+
 def _one_answer(claim, evidence):
     """"Vincent van Gogh painted the Mona Lisa": his article is silent, the painting's names the painter."""
     if (not FEATURES["one_answer"] or wikilocal.get() is None or _NEWS_MODE.get()
@@ -3724,6 +3742,7 @@ def _check_claim(claim):
     evidence = _measured(normalized_claim, _counted(normalized_claim, _one_answer(normalized_claim, _without_unbacked_support(
         normalized_claim, _known_myth(normalized_claim, _second_look(normalized_claim, evidence))))))
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
+    evidence = _titled_right(normalized_claim, evidence)
     evidence = _with_given(normalized_claim, _first_in_the_world(normalized_claim, evidence))
     evidence = _country_figures(normalized_claim, _citizenship(normalized_claim, _without_odd_headlines(normalized_claim, evidence)))
     evidence = _story_gate(normalized_claim, evidence)

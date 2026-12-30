@@ -15,6 +15,7 @@ import chat
 import detector
 import figures
 import numbers_asked
+import titles
 import mailer
 import language
 import llm
@@ -696,25 +697,7 @@ def _confirms(result: dict, question: str, answer: str) -> bool:
     for claim in result.get("claims") or []:
         shown.append((claim.get("explanation") or {}).get("why") or "")
         shown += [item.get("snippet") or "" for item in claim.get("evidence") or [] if item.get("stance") == "SUPPORTS"]
-    return not figures.unstated(answer, "\n".join(shown)) and not _narrower(answer, "\n".join(shown[1:]))
-
-
-_MOST = re.compile(r"\b(?P<most>(?!(?:west|east|forest|interest|rest|test|guest|request|harvest|honest|northwest|southwest|northeast|southeast)\b)\w{2,}est|most\s+\w+)\s+(?P<thing>[a-z]{3,})\b", re.I)
-
-
-def _narrower(answer: str, shown: str) -> bool:
-    """Does the evidence give the title only with a limit? "The Sahara is the largest hot desert" doesn't make it the
-    largest desert. "The largest and deepest ocean" sets no limit."""
-    match = _MOST.search(answer)
-    if not match:
-        return False
-    most, thing = re.escape(match["most"]), re.escape(match["thing"].rstrip("s"))
-    # "the third-largest desert overall" is another title, not this one.
-    shown = re.sub(rf"\b(?:second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|\d+(?:st|nd|rd|th))[\s-]+{most}\b", "", shown, flags=re.I) if not re.search(rf"\b(?:\w+th|second|third)[\s-]+{most}\b", answer, re.I) else shown
-    if re.search(rf"\b{most}\s+(?:(?:and|or)\s+[\w-]+\s+|(?:known|single|overall)\s+)*{thing}", shown, re.I):
-        return False
-    limit = re.search(rf"\b{most},?\s+(?!(?:and|or|of|in)\b)((?:[\w-]+,?\s+){{1,3}}?){thing}", shown, re.I)
-    return bool(limit) and not set(re.findall(r"[\w-]+", limit[1].casefold())) <= set(re.findall(r"[\w-]+", answer.casefold()))
+    return not figures.unstated(answer, "\n".join(shown)) and not titles.limited(answer, "\n".join(shown[1:]))
 
 
 def _number_answer(question: str, drafted: str) -> dict | None:
