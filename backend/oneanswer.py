@@ -123,7 +123,7 @@ _ORDINALS = {"second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seve
 _RANK = re.compile(rf"\b(?:(?P<nth>{'|'.join(_ORDINALS)}|\d+(?:st|nd|rd|th))[\s-]+)?"
                    r"(?P<top>largest|biggest|smallest|highest|tallest|lowest|longest|shortest|deepest|shallowest)\b(?P<rest>[^.;]*)", re.I)
 _EVERY_RANK = re.compile(_RANK.pattern.replace("(?P<rest>[^.;]*)", "(?=(?P<rest>[^.;]*))"), re.I)
-_KINDS = ("planet", "mountain", "ocean", "country", "continent", "river", "lake", "island", "desert", "sea", "building", "animal")
+_KINDS = ("planet", "mountain", "ocean", "country", "continent", "river", "lake", "island", "desert", "sea", "building", "animal", "bird")
 _WHOLE_WORLD = re.compile(r"\b(?:world|earth|overall|solar\s+system|planet)(?:'s|\u2019s)?\b", re.I)
 
 Comparison = namedtuple("Comparison", "a b scale a_is_more")

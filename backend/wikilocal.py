@@ -104,6 +104,12 @@ class LocalWikipedia:
         except sqlite3.OperationalError:
             return []
 
+    def with_title(self, top, thing, limit=60):
+        """Pages that write "largest ... island" within a few words: somewhere among them is the holder of that title."""
+        forms = {thing, f"{thing}s", re.sub(r"y$", "ies", thing)}
+        near = " OR ".join(f"NEAR({_quoted(top)} {_quoted(form)}, 3)" for form in sorted(forms))
+        return tuple(map(self._result, self._ranked(near, limit)))
+
     def search(self, query, limit=3):
         """Best pages for a query, in milliseconds even on the full copy.
 
