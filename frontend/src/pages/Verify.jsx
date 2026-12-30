@@ -9,7 +9,7 @@ import Result from '../Result.jsx'
 import { Icon, Pill } from '../ui.jsx'
 
 const MAX = 8000
-const MIN = 30
+const MIN = 10
 const EXAMPLES = [
   { label: 'Science', text: 'DNA, or deoxyribonucleic acid, is a molecule that carries the genetic instructions of all known living organisms. It is composed of two polynucleotide chains that coil around each other to form a double helix. The double helix structure of DNA was discovered by James Watson and Francis Crick in 1953.' },
   { label: 'Landmark', text: 'The Eiffel Tower (completed in 1889) is located in Paris, is 330 metres tall, and was designed by the company of Gustave Eiffel.' },
@@ -267,7 +267,7 @@ export default function Verify() {
         <div className="relative">
           <textarea className="field min-h-52 resize-y !rounded-2xl text-[15px] leading-7" value={text} maxLength={MAX}
             onChange={e => setText(e.target.value)} onKeyDown={onKey} disabled={busy}
-            placeholder="Paste text here (at least 30 characters)…" aria-label="Text to verify" />
+            placeholder="Paste text or type a claim, for example: Bats are blind." aria-label="Text to verify" />
           {text && !busy && (
             <button onClick={() => { setText(''); setRes(null); setErr('') }} aria-label="Clear text"
               className="absolute top-3 right-3 grid h-8 w-8 place-items-center rounded-lg bg-white/90 text-slate-400 shadow-sm hover:text-ink">

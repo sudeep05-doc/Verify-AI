@@ -995,10 +995,11 @@ class _WikipediaCache:
         )
         self.db.commit()
 
-    def get(self, key):
+    def get(self, key, expired=False):
+        """The saved answer, or None. `expired`: an old one will do."""
         with self.lock:
             row = self.db.execute("SELECT saved, body FROM responses WHERE key = ?", (key,)).fetchone()
-        if row and time.time() - row[0] < self.ttl:
+        if row and (expired or time.time() - row[0] < self.ttl):
             return json.loads(row[1])
         return None
 
@@ -1056,6 +1057,11 @@ def _wikipedia_get(params, purpose):
                 _wikipedia_cache.put(key, data)
         return data
     except Exception as error:
+        # The website refuses or is silent: what it said last time is better than nothing.
+        if _wikipedia_cache and (old := _wikipedia_cache.get(key, expired=True)) is not None:
+            if leader:
+                event.result = old
+            return old
         if leader:
             event.error = error
         raise
@@ -1066,10 +1072,41 @@ def _wikipedia_get(params, purpose):
             event.set()
 
 
+# With the local copy, the website only adds extras (today's title of a renamed page). When it refuses or does not answer,
+# those are skipped for a while: retrying each of them, one after another, kept visitors waiting 30 seconds or more.
+WIKIPEDIA_EXTRA_TIMEOUT = 2.5
+WIKIPEDIA_COOLDOWN, WIKIPEDIA_MAX_COOLDOWN = 30, 60     # after 403 / 429 / 5xx: as long as asked, within these limits
+WIKIPEDIA_SLOW_COOLDOWN = 15                            # after no answer
+_wikipedia_down_until = 0.0
+_wikipedia_misses = 0       # lookups that failed or were skipped: an answer found meanwhile is not kept
+
+
 def _wikipedia_fetch(params, purpose):
-    """GET the Wikipedia API, retrying (briefly) when rate-limited."""
-    for attempt in range(3):
+    """GET the Wikipedia API. Without a local copy it is the main source, so a refused request is (briefly) retried."""
+    global _wikipedia_down_until, _wikipedia_misses
+    if wikilocal.get() is None:
+        return _wikipedia_request(params, purpose, attempts=3, timeout=SOURCE_TIMEOUT)
+    try:
+        return _wikipedia_request(params, purpose, attempts=1, timeout=WIKIPEDIA_EXTRA_TIMEOUT)
+    except httpx.HTTPError as error:
+        _wikipedia_misses += 1
+        status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else 0
+        if status in (403, 429) or status >= 500:
+            try:
+                asked = float(error.response.headers.get("Retry-After", WIKIPEDIA_COOLDOWN))
+            except ValueError:
+                asked = WIKIPEDIA_COOLDOWN
+            _wikipedia_down_until = time.time() + min(max(asked, 1), WIKIPEDIA_MAX_COOLDOWN)
+        elif isinstance(error, httpx.TransportError):
+            _wikipedia_down_until = time.time() + WIKIPEDIA_SLOW_COOLDOWN
+        raise
+
+
+def _wikipedia_request(params, purpose, attempts, timeout):
+    for attempt in range(attempts):
         with _wikipedia_slots:
+            if attempts == 1 and time.time() < _wikipedia_down_until:
+                raise httpx.HTTPError("Wikipedia asked us to slow down; skipped for now")
             response = httpx.get(
                 "https://en.wikipedia.org/w/api.php",
                 params=params,
@@ -1077,9 +1114,9 @@ def _wikipedia_fetch(params, purpose):
                     f"VerifyAI/1.0 ({WIKIPEDIA_CONTACT}; {purpose})"
                     if WIKIPEDIA_CONTACT else f"VerifyAI/1.0 ({purpose})"
                 )},
-                timeout=SOURCE_TIMEOUT,
+                timeout=timeout,
             )
-        if getattr(response, "status_code", 200) != 429 or attempt == 2:
+        if getattr(response, "status_code", 200) != 429 or attempt == attempts - 1:
             break
         try:
             delay = min(float(response.headers.get("Retry-After", 1)), 2.0)
@@ -1539,7 +1576,11 @@ def _wikipedia_passages(claim, pages):
 
 def _cached_wikipedia(claim):
     """Wikipedia evidence for a claim: (page title, url, 1-3 sentence premise) per page."""
-    return _cached_wikipedia_for_topic(claim, _TOPIC.get(), _context_terms(claim))
+    misses = _wikipedia_misses
+    found = _cached_wikipedia_for_topic(claim, _TOPIC.get(), _context_terms(claim))
+    if misses != _wikipedia_misses:     # looked up without the website's help: look again next time
+        _cached_wikipedia_for_topic.cache_clear()
+    return found
 
 
 _cached_wikipedia.cache_clear = lambda: _cached_wikipedia_for_topic.cache_clear()
@@ -1742,9 +1783,33 @@ def _opening_title(claim):
         if re.search(r"['’]s?$", words[end - 1]) or _is_verb(words[end], words[end + 1] if end + 1 < len(words) else ""):
             core = words[1:end] if words[0].casefold() in ("the", "a", "an") else words[:end]
             if core and any(w[:1].isupper() for w in core):
+                if title := _own_form(core, words[end]):
+                    return title
                 return _renamed_title(tuple(dict.fromkeys(_name_forms(words[:end])))) or bracketed
             break
     return bracketed
+
+
+_ODD_PLURALS = {"mice": "mouse", "geese": "goose", "oxen": "ox", "wolves": "wolf", "calves": "calf", "leaves": "leaf",
+                "teeth": "tooth", "feet": "foot", "children": "child", "men": "man", "women": "woman", "lice": "louse"}
+_OF_MANY = {"are", "were", "have", "can", "cannot", "can't", "aren't", "don't", "do", "live", "eat", "lay", "make", "need"}
+
+
+def _own_form(core, verb):
+    """A title the local copy has under another common form: "Mice are" -> "Mouse", "Juventus F.C." -> "Juventus FC".
+    Saves asking the website. Only before a verb of many: "Williams was born ..." is not about "William"."""
+    local = wikilocal.get()
+    if core[-1] in ("F.C.", "FC", "F.C") and len(core) > 1:
+        other = " ".join(core[:-1] + ["FC" if "." in core[-1] else "F.C."])
+        return local.title_of(other)
+    word = core[0].casefold()
+    if len(core) != 1 or verb.casefold() not in _OF_MANY or not word.isalpha():
+        return ""
+    forms = [_ODD_PLURALS[word]] if word in _ODD_PLURALS else (
+        [word[:-3] + "y"] if word.endswith("ies") and len(word) > 5 else
+        [word[:-1], word[:-2]] if word.endswith("es") else
+        [word[:-1]] if word.endswith("s") and not word.endswith("ss") else [])
+    return next((title for form in forms if len(form) > 1 and (title := local.title_of(form))), "")
 
 
 def _renamed_title(names):

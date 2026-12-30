@@ -119,8 +119,10 @@ class LoginIn(BaseModel):
     email: str = Field(max_length=120)
     password: str = Field(max_length=128)
 
-MIN_TEXT = 30
-MIN_CHAT_TEXT = 10     # "Earth is flat.": a short statement is normal in a conversation
+MIN_TEXT = 10           # "Bats are blind.": a short claim is as good as a long one
+SHORT_TEXT = 30         # below this, it must hold a claim; words read from an image are often scraps, so they need this much
+NO_SHORT_CLAIM = ("Please write a full statement to check, for example \u201cBats are blind.\u201d "
+                  "To ask a question, use the Chat page.")
 
 
 class PhotoInfoIn(BaseModel):
@@ -588,12 +590,14 @@ def verify(body: VerifyIn, u: User | None = Depends(optional_user), db: Session 
         text = (body.text or "").strip()
         image = body.image or ""
         question = (body.question or "").strip()
-        shortest = MIN_CHAT_TEXT if body.chat else MIN_TEXT
-        if not url and not image and len(text) < shortest:
-            raise HTTPException(422, f"Please enter at least {shortest} characters, or a news link.")
+        if not url and not image and len(text) < MIN_TEXT:
+            raise HTTPException(422, f"Please enter at least {MIN_TEXT} characters, or a news link.")
         # Before the free-check count and the request limit: this uses up nothing.
         if not url and not image and language.uses_other_alphabet(text):
             raise HTTPException(422, f"{language.ENGLISH_ONLY} Please paste the English version of this news.")
+        # "Hello there": nothing to check, so no free check is used either. The chat has read the message already.
+        if not url and not image and not body.chat and len(text) < SHORT_TEXT and not detector.extract_claims(text):
+            raise HTTPException(422, NO_SHORT_CLAIM)
         if image and language.uses_other_alphabet(body.caption):
             raise HTTPException(422, f"{language.ENGLISH_ONLY} Please write the caption in English, "
                                      "or leave it empty to look for the photo only.")
@@ -798,13 +802,13 @@ def analyze_image(image: str, caption: str, info: PhotoInfoIn | None = None):
         reading, looking = pool.submit(_image_text, data, bool(caption)), pool.submit(_photo_search, data)
         found, matches = reading.result(), looking.result()
     words = ocr.join_caption(caption, found)
-    if len(words) >= MIN_TEXT:
+    if len(words) >= SHORT_TEXT:
         result = analyze_text(words)
     elif matches:
         result = _photo_only_result()    # nothing to check but the photo is known: still worth showing
     else:
         raise HTTPException(422, NO_WORDS if not caption else
-                            f"Please write at least {MIN_TEXT} characters about what the post says.")
+                            f"Please write at least {SHORT_TEXT} characters about what the post says.")
     result["source"] = {"type": "image", "text": found, "caption": caption, "note": IMAGE_NOTE,
                         "info": info.model_dump(exclude_none=True) if info else {}}
     _apply_photo(result, words, matches)
