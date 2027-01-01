@@ -25,6 +25,7 @@ import measures
 import reasons
 import subjects
 import numbers_asked
+import occasions
 import oneanswer
 import titles
 import quantities
@@ -1574,6 +1575,83 @@ def who_is(question):
     return (statement, page[:2], _quote(more[0]) if more else "") if statement else None
 
 
+def when_it_happened(question):
+    """(answer, [given sentences], years) for "when was the Titanic launched?", from the thing's own article. answer is ""
+    when its sentences disagree. None: not such a question, or the article does not date it."""
+    asked = occasions.when_asked(question)
+    if not asked:
+        return None
+    thing, pattern, said = asked
+    def read(page):
+        sentences = _split_evidence_sentences(re.sub(r"[ \t]+", " ", _whole_text(page)))
+        names = [re.sub(r"^the\s+", "", thing, flags=re.I), re.sub(r"\s*\(.*\)$|,.*$", "", page[0])]
+        names += [name.split(" ", 1)[1] for name in names if name.split(" ")[0] in occasions.SHIPS and " " in name]     # "Victory was floated out"
+        names += re.findall(r"\(([A-Z]{2,6})\b", sentences[0] if sentences else "")      # the RBI
+        return occasions.dated(sentences, pattern, [name for name in names if name])
+
+    page = _page_of(thing)
+    found = read(page) if page else []
+    local = wikilocal.get()
+    if not found and local and said in ("launched", "sank", "sunk"):
+        # "Lusitania" is a Roman province; what was launched is the "RMS Lusitania". A small ship of 1804 had that name
+        # too: the famous one has by far the longest article.
+        plain = re.sub(r"^the\s+", "", thing, flags=re.I)
+        ships = {item[2]: (len(_whole_text(item)), item) for item in (_page_titled(f"{kind} {plain}") for kind in occasions.SHIPS)
+                 if item and not subjects.lists_names(_opening(item[2]))}
+        ships = list(ships.values())
+        ships.sort(key=lambda one: -one[0])
+        dates = [(item, read(item)) for _, item in ships[:3]]
+        if ships and (len(ships) == 1 or ships[0][0] >= 2 * ships[1][0]):
+            page, found = dates[0]
+        elif years := {occasions.YEAR.search(one[2]).group() for _, rows in dates for one in rows}:
+            return "", [], years
+    if not found:
+        return None
+    date = occasions.settled(found)
+    good = [one for one in found if not date or occasions.YEAR.search(date).group() in one[2]][:3]
+    return (occasions.happened(thing, said, date) if date else "", [(score, page[:2], sentence, None) for score, sentence, _ in good],
+            {occasions.YEAR.search(one[2]).group() for one in found})
+
+
+def who_wrote(question):
+    """(answer, [given sentence]) for "who wrote Pather Panchali?": from the book's own article, or from the film's when
+    that names the book it is based on. None when neither does."""
+    work = occasions.work_asked(question)
+    if not work:
+        return None
+    page = _page_of(work)
+    if page and not subjects.words(work) - {"the"} <= subjects.words(page[0]):
+        page = None             # "The Alchemist" is not "Alchemy"
+    # "Macbeth" is the play: a later novel of that name is asked for as "the novel Macbeth".
+    itself = bool(page) and occasions.written_work(_opening(page[2], 400))
+    books = [] if itself else [item for item in _bracketed_titles(re.sub(r"\s*\([^()]*\)$", "", page[0]) if page else work)
+                               if occasions.ANY_BOOK.search(item[0])][:5]
+    read = lambda item, book: occasions.author(_split_evidence_sentences(re.sub(r"[ \t]+", " ", _whole_text(item)))[:12], work, book)
+    # "Twilight" is a short story by one writer and a series of novels by another: then nothing is settled here.
+    writers = {found[0].split()[-1] for item in books if (found := read(item, True))}
+    if len(writers) > 1:
+        return None
+    books = [item for item in books if occasions.BOOK_BRACKET.search(item[0])]
+    for book, item in [*((True, item) for item in books[:1]), *([(itself, page)] if page else [])]:
+        if found := read(item, book):
+            name, sentence = found
+            title = re.sub(r"\s*\([^()]*\)$", "", item[0])
+            return f"{title} was written by {name}.", [(9.0, item[:2], sentence, None)]
+    return None
+
+
+def _page_of(thing):
+    """The article a question's words name, also in small letters, by its title or the name readers mean."""
+    plain = re.sub(r"^the\s+", "", thing, flags=re.I)
+    return _page_titled(thing) or _page_titled(plain) or name_meant(plain[:1].upper() + plain[1:])[0]
+
+
+def _whole_text(page):
+    local = wikilocal.get()
+    found = local.page(page[2]) if local else None
+    return found[3] if found else ""
+
+
 def question_passages(question, drafted=""):
     """[(source, text)] for a question: the sentences of the best pages that share its words, and hold a date
     for "when" or a number for "how many". drafted: an unconfirmed answer; the names in it are looked up too,
@@ -2543,7 +2621,8 @@ def _year_checked_scores(item, claim, scores):
 # Things that happen to a subject once. "The sinking of the Titanic in 1912" has the right year for
 # "The Titanic was launched in 1912" but is about another event, so it confirms nothing.
 _EVENTS = {
-    "launch": r"launch\w*|maiden\s+voyage|set\s+sail",
+    "launch": r"launch\w*|floated|floating\s+out|maiden\s+voyage|set\s+sail",
+    "keel": r"laid\s+down|keel",        # a ship's building starts; it is launched years later
     "end": r"sank|sunk|sink\w*|wreck\w*|destroy\w*|collaps\w*|demolish\w*|disaster",
     "death": r"died|dies|death|killed|assassinat\w*|murder\w*",
     "birth": r"born|birth",
