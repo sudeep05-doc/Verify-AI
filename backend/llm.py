@@ -4,14 +4,17 @@ It is llama.cpp's `llama-server` with Qwen3-4B, started the first time someone u
 reachable only from this machine. After a few idle minutes it frees its memory by itself. Nothing a
 visitor types is sent to any outside company.
 
-The model never decides whether something is true (see chat.py): it understands the message and
-puts the evidence into words. Everything still works, in plainer words, when it is missing or busy.
+In the chat the model never decides whether something is true (see chat.py): it understands the message
+and puts the evidence into words. Everything still works, in plainer words, when it is missing or busy.
+With our trained add-on switched on, for single requests only, it is the judge of judge.py.
 
-Settings (backend/.env): CHAT_LLM=0 switches it off, CHAT_LLM_MODEL points at another .gguf file.
+Settings (backend/.env): CHAT_LLM=0 switches it off, CHAT_LLM_MODEL points at another .gguf file,
+JUDGE_ADDON at the trained add-on.
 """
 import atexit
 import json
 import logging
+import math
 import os
 import secrets
 import shutil
@@ -27,6 +30,7 @@ logger = logging.getLogger(__name__)
 MODEL = Path(__file__).with_name("llm_models") / "Qwen3-4B-Q4_K_M.gguf"
 if os.getenv("CHAT_LLM_MODEL"):
     MODEL = (Path(__file__).parent / os.environ["CHAT_LLM_MODEL"]).resolve()
+ADDON = (Path(__file__).parent / os.environ["JUDGE_ADDON"]).resolve() if os.getenv("JUDGE_ADDON") else None
 ENABLED = os.getenv("CHAT_LLM", "1") != "0"
 CONTEXT = 4096            # tokens: enough for a few turns and the quotes, small enough for 8 GB
 SLEEP_AFTER = int(os.getenv("CHAT_LLM_SLEEP", "180"))   # idle seconds before its memory is freed
@@ -55,6 +59,10 @@ def _program():
 
 def installed():
     return ENABLED and MODEL.exists() and _program() is not None
+
+
+def can_judge():
+    return ADDON is not None and ADDON.exists() and installed()
 
 
 def _free_port():
@@ -89,7 +97,8 @@ def _start():
         port, key = _free_port(), secrets.token_urlsafe(24)
         _process = subprocess.Popen(
             [_program(), "-m", str(MODEL), "--host", "127.0.0.1", "--port", str(port), "-c", str(CONTEXT), "-np", "1",
-             "--reasoning", "off", "--no-ui", "--cache-ram", "0", "--sleep-idle-seconds", str(SLEEP_AFTER)],
+             "--reasoning", "off", "--no-ui", "--cache-ram", "0", "--sleep-idle-seconds", str(SLEEP_AFTER),
+             *(["--lora-scaled", f"{ADDON}:0"] if can_judge() else [])],      # loaded, but off unless a request asks for it
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "LLAMA_API_KEY": key})
         _address, _headers = f"http://127.0.0.1:{port}", {"Authorization": f"Bearer {key}"}
         deadline = time.time() + START_TIMEOUT
@@ -125,6 +134,30 @@ def ask(messages, schema=None, max_tokens=220, timeout=45):
         return text
     except (httpx.HTTPError, ValueError, KeyError, IndexError, OSError) as error:
         logger.warning("The language model failed (%s)", type(error).__name__)
+        raise Unavailable(type(error).__name__) from error
+    finally:
+        _turn.release()
+
+
+def chances(prompt, words, timeout=20):
+    """{word: chance that the judge's one-word answer is that word}, with the trained add-on switched on."""
+    began = time.monotonic()
+    if not _turn.acquire(timeout=timeout):
+        raise Unavailable("busy")
+    try:
+        _start()
+        reply = httpx.post(f"{_address}/completion", headers=_headers, json={
+            "prompt": prompt, "n_predict": 1, "temperature": 0, "n_probs": 40, "lora": [{"id": 0, "scale": 1.0}]},
+            timeout=max(1, timeout - (time.monotonic() - began)))
+        reply.raise_for_status()
+        first = reply.json()["completion_probabilities"][0]["top_logprobs"]
+        found = {item["token"]: math.exp(item["logprob"]) for item in first}
+        total = sum(found.get(word, 0.0) for word in words)
+        if total < 0.5:      # it wanted to say something else
+            raise Unavailable("no clear answer")
+        return {word: found.get(word, 0.0) / total for word in words}
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, OSError) as error:
+        logger.warning("The judge failed (%s)", type(error).__name__)
         raise Unavailable(type(error).__name__) from error
     finally:
         _turn.release()

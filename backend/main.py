@@ -94,6 +94,7 @@ def health():
         "wikipedia_local": {"snapshot": local.snapshot, "pages": local.pages} if local else None,
         "web_search": detector.WEB_SEARCH,
         "chat_llm": llm.installed(),
+        "judge": llm.can_judge(),
     }
 
 
@@ -676,7 +677,8 @@ def _analyze(url: str, text: str, image: str = "", caption: str | None = None, i
     if image:
         return analyze_image(image, caption or "", info)
     if question:
-        return "text", question, answer_question(question, text), None
+        with detector.without_judge():
+            return "text", question, answer_question(question, text), None
     return "text", text, analyze_text(text), None
 
 

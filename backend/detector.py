@@ -20,6 +20,7 @@ import beliefs
 import citizenship
 import counts
 import figures
+import judge
 import numbers_asked
 import oneanswer
 import titles
@@ -191,6 +192,8 @@ _TOPIC = contextvars.ContextVar("claim_topic", default="")
 _EXCLUDE_SITE = contextvars.ContextVar("exclude_site", default="")
 # News mode (claims from a news link): background sources may only decide claims about their own story.
 _NEWS_MODE = contextvars.ContextVar("news_mode", default=False)
+# Off while an answer drafted by the chat's language model is checked: the judge is the same model underneath.
+_JUDGE_ALLOWED = contextvars.ContextVar("judge_allowed", default=True)
 # Names and places from the whole pasted paragraph ("India", "West Bengal"): pages that only
 # share the subject's name ("Brainware", a US company) are dropped unless they mention one.
 _CONTEXT = contextvars.ContextVar("paragraph_context", default=())
@@ -235,6 +238,7 @@ FEATURES = {
     "general_facts": True,     # one club's page says nothing about what all teams are like
     "one_answer": True,        # who painted / won / was first, and "X is taller than Y", from the other thing's article
     "citizenship": True,       # "Elon Musk is a European citizen" compared with the countries on record
+    "judge": True,             # undecided claims: our fine-tuned judge reads the same passages (needs JUDGE_ADDON)
     "figures": True,           # a country's newest population, and its density worked out from it
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
     "sentence_nli": os.getenv("SENTENCE_NLI", "0") == "1",       # the 8 best sentences per page scored one by one
@@ -4098,7 +4102,7 @@ def _explain(claim, label, evidence, source_error, reason=None):
     scores = deciding["_scores"]
     source = _source_name(deciding["source"])
     amount = scores.get("_amount")
-    quote = _scored_as(deciding, _key_sentence, claim, deciding,
+    quote = scores.get("_quote") or _scored_as(deciding, _key_sentence, claim, deciding,
                        amount[0] if amount else scores.get("_same_amount"), label)
     if scores.get("_because"):
         why = scores["_because"]
@@ -4124,8 +4128,40 @@ def _explain(claim, label, evidence, source_error, reason=None):
     }
 
 
+@contextmanager
+def without_judge():
+    token = _JUDGE_ALLOWED.set(False)
+    try:
+        yield
+    finally:
+        _JUDGE_ALLOWED.reset(token)
+
+
+def _judged(result):
+    """An undecided claim, read once more by our fine-tuned judge (judge.py). It sees only the evidence already found."""
+    claim = result["claim"]      # in the writer's words: the search form may have filled in the wrong name
+    if (result["label"] != "NOT ENOUGH INFO" or not FEATURES["judge"] or not _JUDGE_ALLOWED.get()
+            or _NEWS_MODE.get() or judge.todays_news(claim) or _is_breaking(claim) and _extraordinary_events(claim)):
+        return result      # today's news: an encyclopedia can't settle it
+    evidence = result["_evidence"]
+    found = judge.read(claim, evidence, _split_evidence_sentences)
+    if not found:
+        return result
+    label, chances, deciding, quote = found
+    source = _source_name(deciding["source"])
+    because = (f"From what {source} says, this appears to be true." if label == "SUPPORTS"
+               else f"From what {source} says, this appears to be false.")
+    read = {"entailment": chances["true"], "neutral": chances["unknown"], "contradiction": chances["false"]}
+    shown = {**deciding, "stance": label, "scores": {key: round(value, 4) for key, value in read.items()}, "_primary": True,
+             "_scores": {**deciding["_scores"], **read, "_because": because, "_quote": quote}}
+    evidence = [shown] + [{**item, "_primary": False} for item in evidence if item is not deciding]
+    return {**result, "_evidence": evidence, "evidence": _public_evidence(evidence), "label": label,
+            "confidence": round(max(chances.values()), 4), "evidence_status": _evidence_status(label, evidence, False)[0],
+            "decided_by": "judge"}
+
+
 def _verify_claim(claim):
-    result = _check_claim(claim)
+    result = _judged(_check_claim(claim))
     evidence = result.pop("_evidence")
     source_error = result.pop("_source_error")
     result["explanation"] = _explain(
@@ -4281,7 +4317,8 @@ def headline_check(headline, body):
     }
 
 
-def _verify_with_topic(claim, topic, exclude_site="", context=(), given=(None, ())):
+def _verify_with_topic(claim, topic, exclude_site="", context=(), given=(None, ()), may_judge=True):
+    judge_token = _JUDGE_ALLOWED.set(may_judge)
     given_token = _GIVEN.set(given)
     token = _TOPIC.set(topic)
     context_token = _CONTEXT.set(tuple(context))
@@ -4290,6 +4327,7 @@ def _verify_with_topic(claim, topic, exclude_site="", context=(), given=(None, (
     try:
         return _verify_claim(claim)
     finally:
+        _JUDGE_ALLOWED.reset(judge_token)
         _GIVEN.reset(given_token)
         _NEWS_MODE.reset(news_token)
         _EXCLUDE_SITE.reset(site_token)
@@ -4803,7 +4841,8 @@ def analyze(text: str, exclude_site: str = "", given=(None, ())) -> dict:
     with ThreadPoolExecutor(max_workers=CLAIM_WORKERS + 1) as pool:
         style_future = pool.submit(_style_scores, text, segments, indices)
         claim_futures = [
-            pool.submit(_verify_with_topic, claim, topic, exclude_site, context, given) for claim, topic in pairs
+            pool.submit(_verify_with_topic, claim, topic, exclude_site, context, given, _JUDGE_ALLOWED.get())
+            for claim, topic in pairs
         ]
         claims = [future.result() for future in claim_futures]
         style_risk, scores = style_future.result()
