@@ -5,7 +5,7 @@ import { Icon } from './ui.jsx'
 // Which result the server should rate or share: a saved check, or a guest's recent check.
 const target = r => (r.id != null ? { check_id: r.id } : { result_key: r.result_key })
 
-function Feedback({ r }) {
+function Feedback({ r, compact }) {
   const [vote, setVote] = useState(null)
   const [comment, setComment] = useState('')
   const [state, setState] = useState('idle')  // idle | sending | sent | error
@@ -24,7 +24,7 @@ function Feedback({ r }) {
   const button = (v, icon, label) => (
     <button type="button" onClick={() => (v === 'up' ? send('up') : (setVote('down'), setState('idle')))}
       aria-pressed={vote === v} disabled={state === 'sending'}
-      className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-sm font-semibold ring-1 transition ${
+      className={`inline-flex items-center gap-1.5 rounded-xl font-semibold ring-1 transition ${compact ? 'px-2.5 py-1.5 text-xs' : 'px-3 py-2 text-sm'} ${
         vote === v ? (v === 'up' ? 'bg-emerald-500 text-white ring-emerald-500' : 'bg-rose-500 text-white ring-rose-500')
           : 'bg-white text-slate-700 ring-line hover:ring-slate-300'}`}>
       <Icon name={icon} className="h-4 w-4" /> {label}
@@ -32,9 +32,10 @@ function Feedback({ r }) {
   )
 
   return (
-    <div className="min-w-0 flex-1">
-      <div className="text-sm font-semibold">Was this answer right?</div>
-      <div className="mt-2 flex flex-wrap items-center gap-2">
+    <div className={compact ? 'min-w-0' : 'min-w-0 flex-1'}>
+      {!compact && <div className="text-sm font-semibold">Was this answer right?</div>}
+      <div className={`flex flex-wrap items-center gap-2 ${compact ? '' : 'mt-2'}`}>
+        {compact && <span className="text-sm text-mut">Was this right?</span>}
         {button('up', 'thumbUp', 'Yes')}
         {button('down', 'thumbDown', 'No')}
         {state === 'sent' && <span className="text-sm text-emerald-700">Thanks! This helps us improve.</span>}
@@ -55,7 +56,7 @@ function Feedback({ r }) {
   )
 }
 
-function Share({ r }) {
+function Share({ r, compact }) {
   const [link, setLink] = useState('')
   const [state, setState] = useState('idle')  // idle | working | copied | ready | error
   const [error, setError] = useState('')
@@ -78,16 +79,17 @@ function Share({ r }) {
 
   const whatsapp = link && `https://wa.me/?text=${encodeURIComponent(`${r.answer || 'Verify AI result'}: ${link}`)}`
   return (
-    <div className="min-w-0 flex-1">
-      <div className="text-sm font-semibold">Share this result</div>
-      <div className="mt-2 flex flex-wrap items-center gap-2">
+    <div className={compact ? 'min-w-0 max-w-full' : 'min-w-0 flex-1'}>
+      {!compact && <div className="text-sm font-semibold">Share this result</div>}
+      <div className={`flex flex-wrap items-center gap-2 ${compact ? '' : 'mt-2'}`}>
         <button type="button" onClick={share} disabled={state === 'working'}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3 py-2 text-sm font-semibold text-white transition hover:opacity-90">
+          title="Anyone with the link can see the text you checked and this answer."
+          className={`inline-flex items-center gap-1.5 rounded-xl font-semibold transition ${compact ? 'bg-white px-2.5 py-1.5 text-xs text-slate-700 ring-1 ring-line hover:ring-slate-300' : 'bg-ink px-3 py-2 text-sm text-white hover:opacity-90'}`}>
           <Icon name="share" className="h-4 w-4" /> {state === 'working' ? 'Creating link…' : link ? 'Share again' : 'Get share link'}
         </button>
         {whatsapp && (
           <a href={whatsapp} target="_blank" rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-600">
+            className={`inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 font-semibold text-white hover:bg-emerald-600 ${compact ? 'px-2.5 py-1.5 text-xs' : 'px-3 py-2 text-sm'}`}>
             WhatsApp
           </a>
         )}
@@ -104,17 +106,18 @@ function Share({ r }) {
           </button>
         </div>
       )}
-      <p className="mt-2 text-xs text-mut">Anyone with the link can see the text you checked and this answer.</p>
+      {(!compact || link) && <p className="mt-2 text-xs text-mut">Anyone with the link can see the text you checked and this answer.</p>}
     </div>
   )
 }
 
-export default function ResultActions({ r }) {
+// compact: one quiet line inside a chat answer.
+export default function ResultActions({ r, compact = false }) {
   if (r.shared || (r.id == null && !r.result_key)) return null
   return (
-    <div className="glass flex flex-col gap-6 rounded-2xl p-5 sm:flex-row">
-      <Feedback r={r} />
-      <Share r={r} />
+    <div className={compact ? 'mt-4 flex flex-wrap items-start gap-x-5 gap-y-3 border-t border-line pt-3' : 'glass flex flex-col gap-6 rounded-2xl p-5 sm:flex-row'}>
+      <Feedback r={r} compact={compact} />
+      <Share r={r} compact={compact} />
     </div>
   )
 }

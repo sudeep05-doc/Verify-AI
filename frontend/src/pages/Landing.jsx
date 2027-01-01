@@ -71,7 +71,7 @@ export default function Landing() {
 
   return (
     <div className="overflow-x-clip">
-      <Navbar links={[{ label: 'How it works', href: '#how' }, { label: 'Features', href: '#features' }, { label: 'Verify', to: '/verify' }, { label: 'Chat', to: '/chat' }]} right={right} />
+      <Navbar links={[{ label: 'How it works', href: '#how' }, { label: 'Features', href: '#features' }, { label: 'Verify', to: '/verify' }]} right={right} />
 
       {/* Hero */}
       <section className="mx-auto grid max-w-6xl items-center gap-14 px-6 pt-14 pb-16 md:grid-cols-[1.1fr_1fr] md:pt-20">

@@ -86,8 +86,9 @@ export function Methodology() {
           Not finding a photo doesn't mean it is genuine: new photos usually have no fact-check yet. We can't yet tell whether a picture is real, edited or AI-made.</p>
       </Section>
 
-      <Section title="The chat">
-        <p>In the <Link to="/chat">chat</Link>, a small AI language model (Qwen3-4B) works out what you're asking and explains the result in plain words.
+      <Section title="The conversation">
+        <p>On the <Link to="/verify">Verify page</Link>, a small AI language model (Qwen3-4B) works out what you're asking and explains the result in plain words.
+          Long texts, links and images go straight to the evidence check.
           It never answers from memory: what's true is always decided by the same evidence check described above.</p>
         <p>If you ask an open question, the language model suggests an answer from memory. We show it only if the evidence confirms it.
           We also throw away an explanation that mentions a number, name or verdict the evidence doesn't contain, and use fixed wording instead.
@@ -130,7 +131,7 @@ export function Privacy() {
             the day it was taken and the program that saved it. We never read the photo's location. If you share a result, the day and program are left out.</li>
           <li><b>Our photo library</b> holds photos' measurements from public fact-check articles, not the pictures, and nothing from your uploads.</li>
           <li><b>Feedback</b>: your 👍/👎, any comment, and the text of that check, so we can find and fix wrong answers.</li>
-          <li><b>Chat</b>: the conversation stays in your browser tab and is gone when you close it. If you're logged in, each check made in the chat is saved to your History like any other.</li>
+          <li><b>Conversation</b>: what you write on the Verify page stays in your browser tab and is gone when you close it. If you're logged in, each check is saved to your History.</li>
           <li><b>Share links</b>: if you share a result, a copy of that result is public to anyone with the link.</li>
           <li><b>Contact messages</b>: your name, email and message, used only to answer you.</li>
           <li><b>Usage counts</b>: for each check, its kind, time taken and the answer shown, with no text, to keep the site running well.</li>
@@ -148,7 +149,7 @@ export function Privacy() {
         <p>No advertising or tracking cookies, and no analytics services.</p>
       </Section>
       <Section title="Services we contact">
-        <p>The chat's language model runs on our own computer, so your messages are not sent to any AI company.</p>
+        <p>Our language model runs on our own computer, so your messages are not sent to any AI company.</p>
         <p>When our local Wikipedia copy isn't enough, short search phrases taken from your claims are sent to Wikipedia, Wikidata and Google News
           to find evidence. For news links, we fetch the article from its website. Your name and email are never sent to these services.</p>
       </Section>

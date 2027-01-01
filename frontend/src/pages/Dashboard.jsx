@@ -39,7 +39,7 @@ export default function Dashboard() {
           <h1 className="font-display text-3xl font-extrabold sm:text-4xl">Hello, {user.name.split(' ')[0]}</h1>
           <p className="mt-1 text-mut">Here is your verification activity at a glance.</p>
         </div>
-        <Link to="/verify" className="btn-primary"><Icon name="check" className="h-4 w-4" /> Verify new text</Link>
+        <Link to="/verify" className="btn-primary"><Icon name="check" className="h-4 w-4" /> New check</Link>
       </div>
 
       <div className="mt-8 grid grid-cols-2 gap-4 lg:grid-cols-4">
@@ -88,7 +88,7 @@ export default function Dashboard() {
             <span className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-indigo-50 text-brand"><Icon name="search" /></span>
             <p className="mt-3 font-semibold">No checks yet</p>
             <p className="text-sm text-mut">Run your first check to see it here.</p>
-            <Link to="/verify" className="btn-primary mt-5">Verify text</Link>
+            <Link to="/verify" className="btn-primary mt-5">Start a check</Link>
           </div>
         ) : (
           <div className="space-y-3">
