@@ -149,7 +149,7 @@ def test_question_gets_a_drafted_answer_to_check(monkeypatch):
 
 def test_predictions_and_advice_are_not_checked(monkeypatch):
     says(monkeypatch)
-    assert chat.understand("who will win the next election?")["reply"] == chat.NOT_A_FACT
+    assert chat.understand("who will win the next election?")["reply"] == chat.NOT_YET
     assert chat.understand("which phone should i buy?")["reply"] == chat.NOT_A_FACT
 
 

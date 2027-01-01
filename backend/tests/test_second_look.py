@@ -180,6 +180,7 @@ def test_the_subjects_own_page_may_say_no_with_one_shared_word(wiki, monkeypatch
 def test_another_page_still_needs_more_to_say_no(wiki, monkeypatch):
     models(monkeypatch, {"twin towers": scores(contradiction=0.975)}, {"twin towers": scores(contradiction=0.96)})
     monkeypatch.setattr(detector, "_title_matches_subject", lambda *a: False)
+    monkeypatch.setattr(detector, "_is_subject_page", lambda *a: False)
     before = [item(BORN)]
     assert detector._second_look("World Trade Center featured triplet towers.", before) is before
 
