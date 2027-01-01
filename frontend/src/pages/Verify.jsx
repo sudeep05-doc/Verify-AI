@@ -44,7 +44,7 @@ const newId = () => `${Date.now()}-${count++}`
 function proofOf(r) {
   if (r.closest) return r.closest
   const told = (r.claims || []).map(c => c.explanation).find(e => e?.quote)
-  if (told) return { quote: told.quote, url: told.url, source: told.source }
+  if (told) return { quote: told.quote, url: told.url, source: told.source, closest: told.closest }
   const check = (r.fact_checks || []).find(f => f.title && f.url)
   return check ? { quote: check.title, url: check.url, source: check.name } : null
 }
@@ -76,7 +76,7 @@ function Answer({ m }) {
           {m.about && <p className="mb-1 text-sm text-mut">&ldquo;{m.about}&rdquo;</p>}
           {r?.reply && <p className="mb-1 font-semibold leading-7 text-ink">{r.reply}</p>}
           {m.writing ? <p className="animate-pulse leading-7 text-mut">{STEPS.write[0]}…</p> : <p className="leading-7 break-words whitespace-pre-wrap">{m.text}</p>}
-          {proof && <Proof proof={proof} label={r.closest ? 'The closest thing I found' : 'Evidence'} />}
+          {proof && <Proof proof={proof} label={r.closest || proof.closest ? 'The closest thing I found' : 'Evidence'} />}
           {(r?.claims?.length > 0 || m.full) && <button onClick={() => setOpen(!open)} aria-expanded={open}
             className="mt-3 inline-flex items-center gap-1 text-sm font-semibold text-brand hover:underline">
             {open ? 'Hide full report' : 'See full report'} <Icon name="chevron" className={`h-4 w-4 transition ${open ? 'rotate-180' : ''}`} />

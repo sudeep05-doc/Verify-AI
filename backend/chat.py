@@ -15,7 +15,9 @@ import re
 import detector
 import figures
 import llm
+import measures
 import wikilocal
+import reasons
 
 MAX_MESSAGE = 8000
 LONG_TEXT = 220          # a pasted post or paragraph is checked exactly as written
@@ -36,6 +38,10 @@ MODEL = ("I'm Verify AI, not ChatGPT or Gemini. A small open language model (Qwe
          "your message, and our evidence checker compares it with Wikipedia, news reports and fact-checks.")
 NOT_A_FACT = ("I can only check facts, so I can't help with that one. Try a statement such as "
               "\u201cThe Eiffel Tower is in Paris\u201d, or paste a news link.")
+NOT_YET = ("That hasn't happened yet, so there is no evidence to check. I can only check things that have already "
+           "happened, for example \u201cIndia won the 2011 Cricket World Cup\u201d.")
+OPINION = ("That depends on opinion, so evidence can't prove it right or wrong. Ask me about a fact instead, for example "
+           "\u201cKolkata is the capital of West Bengal\u201d.")
 NO_LAST = "I don't have an earlier result to explain yet. Send me something to check first."
 NO_ANSWER = ("I couldn't work out an answer to check. If you've heard one, tell me and I'll look for evidence, "
              "for example \u201cCanberra is the capital of Australia.\u201d")
@@ -316,7 +322,7 @@ def understand(message, turns=(), has_result=False):
     if len(message) >= LONG_TEXT or _several_statements(message):
         return {"kind": "claim", "statement": message, "reply": ""}
     if _PREDICTION.search(message):
-        return say(NOT_A_FACT)
+        return say(NOT_YET if reasons.future(message) else NOT_A_FACT)
     message = without_opening(message)
     said = [turn["text"] for turn in turns]
     about = figures.with_country(message, said) if _POINTS_BACK.search(message) else message
@@ -325,6 +331,11 @@ def understand(message, turns=(), has_result=False):
         return {"kind": "question", "statement": about, "reply": "", "question": about}    # answered from the records, not from memory
     if first := figures.rank_asked(message, said) if _WH.match(message) else "":
         return {"kind": "question", "statement": first, "reply": ""}
+    message = measures.continued(message, [turn["text"] for turn in turns if turn["role"] != "assistant"]) or message       # "in feet ?"
+    if size := measures.asked(message):
+        message = measures.question(size)       # "i mean Eiffel tower height in feet ?"
+        if detector.size_of(message):           # the article and the record say it: nothing to remember
+            return {"kind": "question", "statement": message, "reply": "", "question": message}
     before = "\n".join(f"{turn['role']}: {turn['content']}" for turn in _history(turns))
     if full := _full_question(message, turns, before):
         return {**understand(full, turns, has_result), "question": full}
@@ -352,11 +363,12 @@ def understand(message, turns=(), has_result=False):
         return {"kind": "claim", "statement": _with_names(statement, message), "reply": ""}
     if kind == "question":
         # Without an answer from memory, the evidence itself is searched for one (main.answer_question).
-        return _draft_answer(message, before) or (
-            say(NO_ANSWER) if _POINTS_BACK.search(message) else {"kind": "question", "statement": message, "reply": ""})
+        return {**(_draft_answer(message, before) or (
+            say(NO_ANSWER) if _POINTS_BACK.search(message) else {"kind": "question", "statement": message, "reply": ""})),
+                **({"question": message} if size else {})}
     if kind == "followup":
         return {"kind": "followup", "statement": "", "reply": ""} if has_result else say(NO_LAST)
-    return say(NOT_A_FACT)
+    return say(OPINION if reasons.opinion(message) else NOT_A_FACT)
 
 
 def _draft_answer(question, before):
@@ -416,6 +428,15 @@ def _full_answer(question, answer):
     thing = re.match(r"^\W*(?:who|what|which)\s+(is|are|was|were)\s+(the\s+.+?)\W*$", question, re.I)
     if thing and len(answer.split()) <= 6:      # "who is the author of Hamlet?" -> "The author of Hamlet is ..."
         return f"{thing.group(2)[:1].upper()}{thing.group(2)[1:]} {thing.group(1).lower()} {answer.rstrip('.')}."
+    # "where was modi born?" -> "Modi was born in Vadnagar."
+    place = re.match(r"^\W*(where|when)\s+(is|are|was|were)\s+(.+?)(?:\s+(born|built|founded|established|held|launched|opened|"
+                     r"completed|located|situated|buried|killed|assassinated|invented|discovered|published|released))?\W*$", question, re.I)
+    if place and len(answer.split()) <= 12 and (place.group(4) or place.group(1).casefold() == "where"):
+        joined = "" if re.match(r"(?:in|on|at|near|off|between|around|during)\b", answer, re.I) else (
+            "on " if re.match(r"\d{1,2}\s+[A-Z]|[A-Z][a-z]+\s+\d{1,2}\b", answer) else "in ")
+        answer = answer[:1].lower() + answer[1:] if not joined else answer
+        verb = f"{place.group(4).lower()} " if place.group(4) else ""
+        return f"{place.group(3)[:1].upper()}{place.group(3)[1:]} {place.group(2).lower()} {verb}{joined}{answer.rstrip('.')}."
     verb = re.match(r"^\W*who\s+(?!(?:is|are|was|were|do|does|did|has|have|had)\b)(\w+\s+.+?)\W*$", question, re.I)
     return f"{answer.rstrip('.')} {verb.group(1)}." if verb and len(answer.split()) <= 6 else ""
 
@@ -498,6 +519,8 @@ def _explained(result, answer, tone, question):
                        if (claim.get("explanation") or {}).get("worked_out")), "")
     if worked_out:
         return worked_out, False      # a sum is shown as it was done
+    if result.get("said") and not question:
+        return result["said"], False      # the sentence with the number is shown below: nothing to put into other words
     quotes, plain = _quotes(result, tone), plain_words(result)
     if not quotes or tone not in ("real", "fake", "mixed"):
         return plain, False      # nothing found: there is nothing to explain, only a chance to invent

@@ -392,6 +392,44 @@ def country_figures(name):
             "populations": [(value, int(year.group())) for value, year in years if year], "area": -areas[0][1] if areas else None}
 
 
+# A size of one part ("applies to part") is not the size of the thing, except up to its tip or its roof.
+_WHOLE = {"Q26970842", "Q24192182", "Q2247332"}
+
+
+@lru_cache(maxsize=256)
+def _wikidata_of_article(title, _bucket):
+    """The entity of exactly this Wikipedia article: a search for "Nile" may find a person of that name."""
+    data = _wikidata({"action": "wbgetentities", "sites": "enwiki", "titles": title, "props": "labels|claims", "languages": "en"})
+    return next((entity for key, entity in data.get("entities", {}).items() if key.startswith("Q")), {})
+
+
+def article_of(name):
+    """The Wikipedia article of a thing under another name ("qutub minar" -> "Qutb Minar"), or ""."""
+    ids = _wikidata_entity_ids(name, _time_bucket())
+    data = _wikidata({"action": "wbgetentities", "ids": ids[0], "props": "sitelinks", "sitefilter": "enwiki"}) if ids else {}
+    title = next((entity.get("sitelinks", {}).get("enwiki", {}).get("title", "") for entity in data.get("entities", {}).values()), "")
+    return "" if "(" in title else title        # not "Kilimanjaro (The Teardrop Explodes album)"
+
+
+def sizes(title, props, units):
+    """(url, [(metres, marked as the current one?)]) that Wikidata records for the subject of a Wikipedia article.
+    props: the properties to try, the first one with a value counts. units: {unit's id: its length in metres}."""
+    entity = _wikidata_of_article(title, _time_bucket())
+    url = f"https://www.wikidata.org/wiki/{entity.get('id', '')}"
+    for prop in props:
+        found = []
+        for statement in _current_statements(entity.get("claims", {}).get(prop, [])):
+            value = statement.get("mainsnak", {}).get("datavalue", {}).get("value")
+            size = units.get(value.get("unit", "").rsplit("/", 1)[-1]) if isinstance(value, dict) else None
+            parts = [part.get("datavalue", {}).get("value", {}).get("id") for part in statement.get("qualifiers", {}).get("P518", [])]
+            preferred = statement.get("rank") == "preferred"
+            if size and (preferred or not parts or set(parts) & _WHOLE):
+                found.append((float(value["amount"]) * size, preferred))
+        if found:
+            return url, found
+    return url, []
+
+
 def citizenships(name):
     """(label, url, [(country, ended?)]) for the person Wikidata finds under `name`, or None if it finds no person."""
     bucket = _time_bucket()

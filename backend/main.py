@@ -14,6 +14,7 @@ import article as articles
 import chat
 import detector
 import figures
+import measures
 import numbers_asked
 import titles
 import mailer
@@ -754,6 +755,64 @@ def _outdated(question: str, answer: str) -> bool:
 
 
 def answer_question(question: str, drafted: str) -> dict:
+    """The answer to a question, in the unit it asks for ("How tall is the Eiffel Tower in feet?")."""
+    wanted = measures.unit_asked(question)
+    result = _size_answer(question) or _who_answer(question) or _answer_question(measures.without_unit(question), drafted)
+    result["question"] = question
+    if result.get("reply") and not result.get("said"):
+        remark, apart = detector.size_remark(question, result["reply"])
+        if apart > 1.25:       # the size of one wall, or of a copy: no answer to "how tall is Angkor Wat?"
+            result = _no_answer(question, result, "Our sources give very different sizes for this, perhaps of different parts of it. "
+                                                  "We can't tell which one answers your question, so we'd rather not guess.")
+        elif remark:
+            result["note"] = remark
+    if result.get("reply") and wanted and (said := measures.converted(result["reply"], wanted)):
+        result["reply"], result["note"] = said[0], " ".join(filter(None, (said[1], result.get("note"))))
+    return result
+
+
+def _who_answer(question: str) -> dict | None:
+    """Who somebody is, as their own article introduces them. The language model's memory mixes up relatives."""
+    try:
+        found = detector.who_is(question)
+    except Exception:  # noqa: BLE001 - the ordinary search still follows
+        logging.getLogger("verifyai").exception("Looking up a person failed")
+        return None
+    if found == ():
+        return _no_answer(question, {})
+    if not found:
+        return None
+    answer, page, more = found
+    result = analyze_text(answer)
+    if not _confirms(result, question, answer):
+        return None
+    result.update(question=question, reply=answer, said=f"This is how Wikipedia's own article, {page[0]}, introduces them."
+                  + (f" It goes on: \u201c{more}\u201d" if more else ""))
+    return result
+
+
+def _size_answer(question: str) -> dict | None:
+    """How tall, long or deep something is, as its own article says it."""
+    try:
+        found = detector.size_of(question)
+    except Exception:  # noqa: BLE001 - the ordinary search still follows
+        logging.getLogger("verifyai").exception("Looking for a size failed")
+        return None
+    if not found:
+        return None
+    answer, page, sentence, metres = found
+    result = analyze_text(answer, given=(numbers_asked.parse(question), ((9.0, page, sentence, metres),)))
+    if not _confirms(result, question, answer):
+        return None
+    # Wikidata alone gives Tokyo Tower 399.6 metres; its article says 333.
+    if page[0].startswith("Wikidata: ") and any(item.get("stance") == "REFUTES" for claim in result["claims"] for item in claim["evidence"]):
+        return None
+    where = f"{page[0]}, the public record behind Wikipedia" if page[0].startswith("Wikidata: ") else f"Wikipedia's own article, {page[0]}"
+    result.update(question=question, reply=answer, said=f"This is the size given by {where}.")
+    return result
+
+
+def _answer_question(question: str, drafted: str) -> dict:
     """Check an answer the language model drafted from memory. Unless the evidence confirms it, the
     draft is dropped: a guess must never be shown, saved or shared as if somebody had claimed it."""
     question = chat.without_opening(question)
@@ -779,12 +838,22 @@ def answer_question(question: str, drafted: str) -> dict:
         if year and given and given.year and given.year < year:
             result["note"] = f"We found no trusted figure for {year} yet. This is the newest one, from {given.year}."
         return result
-    closest = next(({"source": item["source"], "url": item["url"], "quote": detector._quote(item["snippet"])}
-                    for claim in result.get("claims") or [] for item in claim.get("evidence") or []), None)
+    return _no_answer(question, result)
+
+
+def _no_answer(question: str, result: dict, why: str = "") -> dict:
+    """No confirmed answer, and the reason. The guess itself is never shown."""
+    found = [item for claim in result.get("claims") or [] for item in claim.get("evidence") or [] if item.get("snippet")]
+    told = {}
+    try:
+        told = detector.why_unproven("", found, question)
+    except Exception:  # noqa: BLE001 - the plain sentence below still says what happened
+        logging.getLogger("verifyai").exception("Could not say why a question stayed open")
+    closest = {key: told[key] for key in ("source", "url", "quote")} if told.get("quote") else None
     return {"verdict": "Uncertain", "probability": 0.0, "claims": [], "overall_verdict": "Not enough evidence",
             "verdict_summary": "No confirmed answer", "fact_checks": [], "question": question, "closest": closest,
             "plain": {"tone": "unclear", "answer": "Can't tell", "breakdown": "",
-                      "summary": "We couldn't confirm an answer to this question from trusted sources."}}
+                      "summary": why or told.get("why") or "We couldn't confirm an answer to this question from trusted sources."}}
 
 
 IMAGE_NOTE = ("We checked the words, and whether the photo is in our library of fact-checked photos. "

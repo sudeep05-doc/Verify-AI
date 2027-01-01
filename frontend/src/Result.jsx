@@ -61,6 +61,7 @@ function WhyList({ claims }) {
                   <p className="mt-1.5 font-semibold leading-6 text-ink">{e.why}</p>
                   {e.quote && (
                     <blockquote className="mt-2 border-l-4 border-slate-200 pl-3 text-sm leading-6 text-slate-600 italic">
+                      {e.closest && <span className="block text-xs font-semibold text-mut not-italic">The closest thing we found</span>}
                       &ldquo;{e.quote}&rdquo;
                       {e.url && <a className="ml-1.5 inline-flex items-center gap-1 font-semibold text-brand not-italic hover:underline"
                         href={e.url} target="_blank" rel="noopener noreferrer">{e.source} <Icon name="link" className="h-3.5 w-3.5" /></a>}

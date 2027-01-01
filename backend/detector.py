@@ -21,6 +21,9 @@ import citizenship
 import counts
 import figures
 import judge
+import measures
+import reasons
+import subjects
 import numbers_asked
 import oneanswer
 import titles
@@ -238,6 +241,7 @@ FEATURES = {
     "general_facts": True,     # one club's page says nothing about what all teams are like
     "one_answer": True,        # who painted / won / was first, and "X is taller than Y", from the other thing's article
     "citizenship": True,       # "Elon Musk is a European citizen" compared with the countries on record
+    "exact_subject": True,     # "PM Modi" is Narendra Modi: films, copies and other people of that name are left out
     "judge": True,             # undecided claims: our fine-tuned judge reads the same passages (needs JUDGE_ADDON)
     "figures": True,           # a country's newest population, and its density worked out from it
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
@@ -876,6 +880,99 @@ def _page_titled(name):
                  if parts[2] and parts[0].casefold() == title.casefold()), None)
 
 
+def _opening(page_id, length=700):
+    local = wikilocal.get()
+    page = local.page(page_id) if local else None
+    return re.sub(r"\s+", " ", page[3][:length]) if page else ""
+
+
+@lru_cache(maxsize=1024)
+def _name_meant(name):
+    """(page, others): the article a name means, as Wikipedia itself settles it ("Modi" leads to Narendra Modi), or None.
+    others: well-known people of a surname when nobody stands out."""
+    name = re.sub(r"^the\s+", "", name.strip(), flags=re.I)
+    if not name:
+        return None, ()
+    short = subjects.without_role(name)
+    for called in dict.fromkeys((name, short)):
+        page = _page_titled(called)
+        opening = _opening(page[2]) if page else ""
+        # "CM Yogi" is a person: the article on yogis is not meant.
+        if page and not subjects.lists_names(opening) and (called == name or subjects.person(opening)):
+            return page, ()
+        if not WIKIPEDIA_ONLINE:
+            continue
+        if not page:
+            page = _page_titled(_leads_to(called))
+            if page and not subjects.lists_names(_opening(page[2])):
+                return page, ()
+        if page and " " not in called and subjects.surname(_opening(page[2])):       # a surname's own page: whom do readers look for?
+            data = _wikipedia_get({"action": "query", "generator": "search", "gsrsearch": f"intitle:{called[:60]}", "gsrlimit": 10,
+                                   "gsrsort": "incoming_links_desc", "prop": "pageviews", "pvipdays": 14, "format": "json"}, "name lookup")
+            title, others = subjects.most_read(called, [
+                (item.get("title", ""), sum(views or 0 for views in (item.get("pageviews") or {}).values()))
+                for item in (data.get("query") or {}).get("pages", {}).values()])
+            return (_page_titled(title) if title else None), tuple(others)
+    if short != name and WIKIPEDIA_ONLINE:      # "CM Yogi" -> Yogi Adityanath
+        data = _wikipedia_get({"action": "query", "list": "search", "srsearch": subjects.role_in_full(name)[:120], "srlimit": 3,
+                               "format": "json"}, "name lookup")
+        for item in (data.get("query") or {}).get("search", []):
+            page = _page_titled(item.get("title", "")) if subjects.words(short) <= subjects.words(item.get("title", "")) else None
+            if page and subjects.person(_opening(page[2])):
+                return page, ()
+    return None, ()
+
+
+def _leads_to(name):
+    """The title Wikipedia sends readers to for this name ("Modi" -> "Narendra Modi"), or ""."""
+    try:
+        data = _wikipedia_get({"action": "query", "titles": name[:120], "redirects": 1, "format": "json"}, "name lookup")
+    except (httpx.HTTPError, ValueError) as error:
+        logger.info("Wikipedia's website didn't say what %r means (%s); asking Wikidata", name, type(error).__name__)
+        return websearch.article_of(name)
+    found = next(iter((data.get("query") or {}).get("pages", {}).values()), {})
+    title = "" if "missing" in found or "invalid" in found else found.get("title", "")
+    return "" if title.startswith("List of") else title
+
+
+def name_meant(name):
+    """As _name_meant, for a name as written in a claim. Never fails a check."""
+    if not FEATURES["exact_subject"] or wikilocal.get() is None or not name or not re.search(r"[A-Z]", name):
+        return None, ()
+    try:
+        return _name_meant(name)
+    except Exception as error:  # noqa: BLE001 - without it the ordinary search still finds pages
+        logger.warning("Could not look up whom a name means (%s)", type(error).__name__)
+        return None, ()
+
+
+def _is_subject_page(title, subject):
+    """Is this the article about the claim's subject ("Narendra Modi" for "PM Modi")?"""
+    if _title_matches_subject(title, subject):
+        return True
+    meant = name_meant(subject)[0]
+    return bool(meant) and meant[0] == title
+
+
+def _only_meant(claim, subject, pages):
+    """The pages about the thing the claim means, its own article first; films, copies and other people of that name go."""
+    if not subject or not FEATURES["exact_subject"] or wikilocal.get() is None:
+        return pages
+    # A page already found under exactly this name ("Paro, Bhutan" for Paro) is what it means.
+    town = pages[0] if pages and pages[0][0].casefold().startswith(subject.strip().casefold() + ", ") else None
+    own = next((page for page in pages[:1] if _title_matches_subject(page[0], subject) and "(" not in page[0]
+                and not subjects.lists_names(_opening(page[2]))), None)
+    meant = town or (own if own and " " in subject.strip() else name_meant(subject)[0] or own)
+    if not meant:
+        # Nobody stands out ("Ambani"): read about each of the best known, never a list of the surname.
+        known = [page for page in map(_page_titled, name_meant(subject)[1]) if page]
+        ids = {page[2] for page in known}
+        return known + [page for page in pages if page[2] not in ids and not (known and subjects.lists_names(_opening(page[2])))]
+    others = [page for page in pages if page[2] != meant[2]
+              and not subjects.namesake(page[0], _opening(page[2]), subject, meant[0], claim)]
+    return [meant] + others
+
+
 def _answer_page(claim):
     """"The first president of India was Rajendra Prasad": his own article says so, and the claim opens
     with his office, which has none."""
@@ -922,6 +1019,14 @@ def normalize_claim(claim):
         if (known := wikilocal.get()) and known.has_title(re.sub(r"^the\s+", "", mention.strip(), flags=re.I)):
             continue
         if _part_of_longer_name(normalized, mention):
+            continue
+        if meant := name_meant(mention)[0]:     # Wikipedia knows this name: nothing to guess from a search
+            short = subjects.without_role(re.sub(r"^the\s+", "", mention.strip(), flags=re.I))
+            full = re.sub(r"\s*\([^)]*\)$", "", meant[0]).strip()
+            if (full.split()[-1:] == short.split()[-1:] and len(full.split()) > len(short.split())
+                    and subjects.words(short) <= subjects.words(full) and not subjects.words(full) & _TITLE_JOINERS
+                    and ", " not in full and full.casefold() not in normalized.casefold()):
+                normalized = re.sub(rf"\b{re.escape(short)}\b", full, normalized, count=1)
             continue
         try:
             matches = _cached_wikipedia_search(mention)
@@ -1440,13 +1545,42 @@ _LENGTH_GIVEN = re.compile(r"\d\s*(?:-\s*)?(?:m|km|cm|mm|ft|feet|foot|metres?|me
 _NUMBER_GIVEN = re.compile(r"\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|no)\b", re.I)
 
 
+def _question_subject(question, asked):
+    """Whom or what a question is about. asked: the question without "who is". Names are often typed in small
+    letters: "who is cm yogi ?" is about Yogi Adityanath."""
+    named = re.match(r"^\W*(?:who|where)(?:'s|\s+(?:is|are|was|were))\s+(?:the\s+)?([\w.' -]+?)\W*$", question, re.I)
+    if named and len(named.group(1).split()) <= 4:
+        name = " ".join(word.upper() if word.casefold() in ("pm", "cm") else word[:1].upper() + word[1:] for word in named.group(1).split())
+        page, others = name_meant(name)
+        if page or others:
+            return page[0] if page else name
+    return _wikipedia_subject(f"{asked[:1].upper()}{asked[1:]}.", "") if asked else ""
+
+
+def who_is(question):
+    """(statement, (title, url), what comes next when that says little), () when it could be several people, for "who is rahul gandhi ?": how the person's own article introduces them, or None."""
+    asked = re.match(r"^\W*who(?:'s|\s+(?:is|was))\s+([\w.' -]+?)\W*$", question, re.I)
+    if not asked:
+        return None
+    title = _question_subject(question, asked.group(1))
+    if name_meant(title)[1] and not name_meant(title)[0]:
+        return ()               # "who is ambani?": several people, and nobody stands out
+    page = _page_titled(title) if title else None
+    opening = _opening(page[2], 900) if page else ""
+    if not page or not subjects.person(opening) or not subjects.words(subjects.without_role(asked.group(1))) <= subjects.words(title):
+        return None             # "who is the wife of obama?" is not answered by who Obama is
+    statement = subjects.introduced(opening, title)
+    more = [text for text in _split_evidence_sentences(opening)[1:2] if text.endswith((".", "\u201d"))] if len(statement) < 90 else []
+    return (statement, page[:2], _quote(more[0]) if more else "") if statement else None
+
+
 def question_passages(question, drafted=""):
     """[(source, text)] for a question: the sentences of the best pages that share its words, and hold a date
     for "when" or a number for "how many". drafted: an unconfirmed answer; the names in it are looked up too,
     because people type "who was the first president of india?" without capitals."""
     asked = re.sub(r"^\W*(?:who|whom|whose|what|which|when|where|why|how)\b(?:\s+(?:is|are|was|were|do|does|did|has|have|had))?\s*",
                    "", question.strip(), flags=re.I).rstrip("?!. ")
-    subject = _wikipedia_subject(f"{asked[:1].upper()}{asked[1:]}.", "") or _wikipedia_subject(drafted, "")
+    subject = _question_subject(question, asked) or _wikipedia_subject(drafted, "")
     wanted = {_stem(word) for word in _content_words(asked)}
     needs = (_YEAR if re.match(r"\W*(?:when|(?:in\s+)?(?:what|which)\s+year)\b", question, re.I) else
              _LENGTH_GIVEN if re.match(r"\W*how\s+(?:tall|high|long|deep|far|wide)\b", question, re.I) else
@@ -1455,7 +1589,10 @@ def question_passages(question, drafted=""):
     pages = _wikipedia_pages(question, subject, _build_retrieval_query(question), subject, asked)
     named_pages = [_page_titled(re.sub(r"^the\s+", "", name, flags=re.I)) for name in _entity_mentions(drafted)[:3]]
     named_pages += [_answer_page(drafted), _dated_event_page(drafted), _dated_event_page(question)]
-    pages = list({page[2]: page for page in [*filter(None, named_pages), *pages]}.values())[:4]
+    # The article on the person or thing asked about is read first: "where was modi born?" is answered on
+    # Narendra Modi's page, not on that of a place the first guess named.
+    own = [page for page in pages[:1] if subject and _is_subject_page(page[0], subject)]
+    pages = list({page[2]: page for page in [*own, *filter(None, named_pages), *pages]}.values())[:4]
     passages = []
     texts = {page_id: text for page_id, _, _, text in _cached_wikipedia_page_extracts(tuple(p[2] for p in pages))} if pages else {}
     for title, _, page_id in pages:
@@ -1555,7 +1692,7 @@ def _wikipedia_pages(claim, subject, *queries):
                 pages.append((title, url, page_id))
                 seen.add(page_id)
     # Only the subject page plus the best other results are fetched (rate limits).
-    return (([subject_page] if subject_page else []) + pages)[:MAX_EVIDENCE_PAGES]
+    return _only_meant(claim, subject, ([subject_page] if subject_page else []) + pages)[:MAX_EVIDENCE_PAGES]
 
 
 def _wikipedia_passages(claim, pages):
@@ -1869,6 +2006,8 @@ def _kind_variants(claim, subject):
             bracket = re.search(r"\(([^()]*)\)$", title)
             if page_id in {item[2] for _, item in found}:
                 continue
+            if own_article and "," in bracket.group(1) and FEATURES["exact_subject"]:
+                continue        # "Eiffel Tower (Paris, Texas)" is a copy, not the tower people mean
             words = {_singular(word) for word in re.findall(r"\w+", bracket.group(1))}
             score = 2 * len(words & wanted) + 2 * bool(words & kinds)
             if score or not own_article:
@@ -1963,7 +2102,7 @@ def _second_look_pages(claim, evidence):
             pages += [row for row in map(_search_result_parts, local.search(name, 1)) if _title_matches_subject(row[0], name)]
     for title in dict.fromkeys(item["_title"] for item in evidence if item.get("_title")):
         pages += [page for page in [_page_titled(title)] if page]
-    return list({page[2]: page for page in pages + later}.values())[:SECOND_LOOK_PAGES]
+    return _only_meant(claim, _wikipedia_subject(claim, _TOPIC.get()), list({page[2]: page for page in pages + later}.values()))[:SECOND_LOOK_PAGES]
 
 
 def _second_look_sentences(claim, title, text):
@@ -2233,7 +2372,7 @@ def _retrieve_evidence(claim):
                 "_claim": "",
                 "_rating": "",
                 # The article titled after the claim's subject is the primary source.
-                "_primary": _title_matches_subject(title, subject),
+                "_primary": _is_subject_page(title, subject),
             })
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
         logger.warning("Wikipedia retrieval failed (%s)", type(error).__name__)
@@ -2800,7 +2939,7 @@ def _second_look(claim, evidence):
     for title, url, page_id in pages:
         page = wikilocal.get().page(page_id)
         passage = lambda text: {"source": f"Wikipedia: {title}", "url": url, "snippet": text, "_title": title, "_claim": "", "_rating": "",
-                                "_primary": bool(own and title == own[0]) or _title_matches_subject(title, subject)}
+                                "_primary": bool(own and title == own[0]) or _is_subject_page(title, subject)}
         chosen = _second_look_sentences(claim, title, page[3] if page else "")
         rows += [(shared, passage(text)) for shared, text in chosen]
         if own and title == own[0]:
@@ -3088,12 +3227,17 @@ def number_sentences(question, drafted="", every=False):
         return None, []
     words = lambda text: {_stem(word) for word in _content_words(text)} | {
         name.casefold() for name in re.findall(r"\b[A-Z]+\d+\b", text)}       # K2 is a name, however short
+
+    def namesake(title):
+        """"Eiffel Tower (Paris, Texas)", when the question doesn't mention Texas and the Eiffel Tower has its own article."""
+        name, _, which = title.partition(" (")
+        return bool(which) and not words(which) <= words(question) and _page_titled(name) is not None
     looked, pages, found, start = set(), [], [], time.monotonic()
 
     def read(results):
         nonlocal found
         for title, url, page_id in results:
-            if page_id not in looked and not _DISAMBIGUATION.search(title):
+            if page_id not in looked and not _DISAMBIGUATION.search(title) and not namesake(title):
                 looked.add(page_id)
                 pages.append(((title, url), title, _split_evidence_sentences((local.page(page_id) or ("",) * 4)[3])))
         found = numbers_asked.answers(asked, pages, words)
@@ -3173,7 +3317,7 @@ def _with_given(claim, evidence):
 
 def _fact_item(page, sentence, scores):
     title, url = page
-    return {"source": f"Wikipedia: {title}", "url": url, "snippet": sentence, "stance": _passage_stance(scores),
+    return {"source": title if title.startswith("Wikidata: ") else f"Wikipedia: {title}", "url": url, "snippet": sentence, "stance": _passage_stance(scores),
             "scores": {key: round(value, 4) for key, value in scores.items()}, "_scores": scores, "_primary": True,
             "_fresh": False, "_title": title}
 
@@ -3552,6 +3696,65 @@ def _country_figures(claim, evidence):
     return items + [_silenced(item) if item["_scores"][against] >= BLOCKING_STANCE else item for item in evidence]
 
 
+def _recorded_size(kind, title):
+    try:
+        return websearch.sizes(title, measures.RECORDS[kind], measures.RECORD_UNITS) if WEB_SEARCH else ("", [])
+    except Exception:  # noqa: BLE001 - the article alone can be clear enough
+        logger.warning("Size record unavailable")
+        return "", []
+
+
+def size_remark(question, answer):
+    """"Sources differ: Wikidata gives 6,650 kilometres." when the answer to a question about a size says something else."""
+    asked = measures.asked(question)
+    page = next(filter(None, (_page_titled(name) for name, _ in measures.names(asked.subject))), None) if asked else None
+    return measures.differs(answer, _recorded_size(asked.kind, page[0])[1]) if page else ("", 1)
+
+
+@lru_cache(maxsize=256)
+def _size_of(question, _bucket):
+    """(statement, (title, url), sentence, metres) for "How tall is the Eiffel Tower in feet?": what the tower's own article says, where
+    the record agrees. Not a copy of it in Texas, not its height in 1889. None when that isn't clear."""
+    asked, local = measures.asked(question), wikilocal.get()
+    if not asked or not local:
+        return None
+    for name, place in measures.names(asked.subject):
+        page = _page_titled(name) or _page_titled(measures.FULL_NAMES.get(asked.kind, "{}").format(name))
+        if not page and WEB_SEARCH:     # "qutub minar" is another name of an article
+            try:
+                page = _page_titled(websearch.article_of(name))
+            except Exception:  # noqa: BLE001 - live records are optional
+                logger.warning("No record of another name")
+        if not page:
+            continue
+        title, url, page_id = page
+        sentences = _split_evidence_sentences((local.page(page_id) or ("",) * 4)[3])
+        if place and not {word.casefold() for word in _content_words(place)} <= {
+                word.casefold() for sentence in sentences[:12] for word in re.findall(r"\w+", sentence)}:
+            continue        # "the Eiffel Tower in Texas" is another tower
+        source, recorded = _recorded_size(asked.kind, title)
+        stated = measures.given(asked.kind, title, sentences)
+        found = measures.best(stated, recorded)
+        # The record alone counts only where the article's opening gives no other size.
+        if not found and not any(opening for _, _, opening in stated) and (found := measures.on_record(asked.kind, title, recorded)):
+            url, source = source, "Wikidata: " + title
+        else:
+            source = title
+        if found:
+            opening = " ".join(sentences[:2])
+            named = len(re.findall(rf"\b{re.escape(title)}\b", opening, re.I))
+            with_the = len(re.findall(rf"\bthe\s+{re.escape(title)}\b", opening, re.I))
+            the = with_the * 2 > named or bool(re.search(rf"\bthe\s+{re.escape(title)}\b", question, re.I))
+            many = bool(re.search(rf"\b{re.escape(title)}\b[^.]{{0,60}}?\bare\b", opening, re.I)) and title.endswith("s")
+            many = many or bool(re.search(r"\b(?:towers|pyramids|mountains|islands|caves|gardens)$", title, re.I))
+            return measures.statement(asked.kind, title, found, the, many), (source, url), found.sentence, found.metres
+    return None
+
+
+def size_of(question):
+    return _size_of(question, websearch._time_bucket())
+
+
 def figure_reply(question, drafted=""):
     """"India had a population of about 1.464 billion in 2025." for a question about a country's people, or "".
     drafted: the language model's guess, which shows what "its population" is about. Its number is not used."""
@@ -3777,6 +3980,11 @@ def _story_gate(claim, evidence):
     return gated
 
 
+_HELD_OFFICE = re.compile(
+    r"\b(?:was|were|served\s+as|used\s+to\s+be|became)\s+(?:once\s+)?(?:the\s+|an?\s+)?(?:\w+\s+){0,2}?(?:chief\s+minister|prime\s+minister|minister|"
+    r"president|governor|mayor|chancellor|ceo|chairman|chairperson|captain|coach|king|queen|leader)\b(?!.*\b(?:now|currently|today|still)\b)", re.I)
+
+
 def _fresh_override(claim, label, confidence, evidence):
     """Live sources outrank Wikipedia for things that change (leaders, populations) and when
     Wikipedia's strong passages come only from articles about something else."""
@@ -3784,6 +3992,10 @@ def _fresh_override(claim, label, confidence, evidence):
         return label, confidence
     if not _TIME_SENSITIVE.search(claim) and _decided_by_subject_article(evidence):
         return label, confidence
+    if _HELD_OFFICE.search(claim):
+        # Who leads Delhi today doesn't say who led it before.
+        past = [item["_scores"] for item in evidence if not (item.get("_fresh") and item["stance"] == "REFUTES")]
+        return _aggregate_stance(past) if past else (label, confidence)
     fresh = [item["_scores"] for item in evidence if item.get("_fresh")]
     if not fresh:
         return label, confidence
@@ -4082,6 +4294,52 @@ def _key_sentence(claim, item, amount_text=None, stance=None):
     return max(sentences, key=overlap)
 
 
+RARE_WORD = 50       # articles
+
+
+def why_unproven(claim, evidence, question=""):
+    """{"why", and the closest sentence found} for a claim, or a question, that the evidence did not settle.
+    evidence: the items as shown, with "source", "url" and "snippet"."""
+    text = question or claim
+    asked = re.sub(r"^\W*(?:(?:who|whom|whose|what|which|when|where|why|how)\b(?:\s+(?:is|are|was|were|do|does|did|has|have|had))?\s*)", "",
+                   question, flags=re.I).rstrip("?!. ")
+    subject = _question_subject(question, asked) or _wikipedia_subject(claim, _TOPIC.get())
+    subject = re.sub(r"\s*\([^)]*\)$", "", subject)
+    page, others = name_meant(subject)
+    # The page "Ambani" is only about the surname: it is not the person's article.
+    page = page or (_page_titled(subject) if subject and not others else None)
+    read = list(dict.fromkeys(item["source"] for item in evidence if ": List of" not in item["source"]))
+    if not page and not others:
+        # Pages about something else say nothing about a name that none of them uses.
+        shown = {_stem(word) for item in evidence for word in _content_words(f"{item['source']} {item['snippet']}")}
+        unknown = [word for word in re.findall(r"[^\W\d_]{3,}", subject or asked or claim) if {_stem(w) for w in _content_words(word)} - shown]
+        if not subject:         # typed in small letters: only a word hardly any article has is a name we don't know
+            unknown = [word for word in unknown if wikilocal.get() and wikilocal.get()._doc_count(word) < RARE_WORD]
+        if unknown:
+            subject, read, evidence = subject or unknown[0], [], []
+    article, missing = page[0] if page and question else "", []       # question_passages has read it
+    if page and any(item["source"] == f"Wikipedia: {page[0]}" for item in evidence):
+        article = page[0]
+        full = wikilocal.get().page(page[2])
+        said = {_stem(word) for word in _content_words(f"{article} {full[3]}")} if full else set()
+        named = {_stem(word) for word in _content_words(subject)}
+        # Only what the whole article never says, as far as its words show.
+        missing = [word for word in dict.fromkeys(re.findall(r"[^\W_]+(?:-[^\W_]+)*", claim))
+                   if len(word) > 3 and word not in reasons.MONTHS and {_stem(w) for w in _content_words(word)} - said - named] if full else []
+    scores = [item.get("_scores") or item.get("scores") or {} for item in evidence]
+    yes, no = (max((score.get(key, 0) for score in scores), default=0) for key in ("entailment", "contradiction"))
+    leaning = "" if question or max(yes, no) < 0.5 or min(yes, no) >= 0.3 else "true" if yes > no else "false"
+    local = wikilocal.get()
+    told = {"why": reasons.unproven(text, subject, others if not page else (), article, missing, read, leaning,
+                                    local.snapshot if local else "", bool(question))}
+    words = {_stem(word) for word in _content_words(asked or claim)} - {_stem(word) for word in _content_words(" ".join([subject, *read]))}
+    near = [(len(words & {_stem(word) for word in _content_words(sentence)}), item["source"] == f"Wikipedia: {article}", -number, item, sentence)
+            for number, item in enumerate(evidence) for sentence in _split_evidence_sentences(item["snippet"])]
+    if near and (best := max(near, key=lambda row: row[:3]))[0]:
+        told.update(quote=_quote(best[4]), source=_source_name(best[3]["source"]), url=best[3]["url"], closest=True)
+    return told
+
+
 def _explain(claim, label, evidence, source_error, reason=None):
     """A short plain-English reason for one claim's verdict, with the source sentence."""
     stance = {"SUPPORTS": "SUPPORTS", "REFUTES": "REFUTES"}.get(label)
@@ -4097,7 +4355,11 @@ def _explain(claim, label, evidence, source_error, reason=None):
         elif not evidence and source_error:
             why = "We couldn't reach our sources for this statement. Please try again in a minute."
         else:
-            why = "We couldn't find a trusted source that confirms or denies this."
+            try:
+                return {"result": "unclear", **why_unproven(claim, evidence)}
+            except Exception:  # the reason is an extra: never fail a check over it
+                logger.warning("Could not say why a claim stayed open", exc_info=True)
+                why = "We couldn't find a trusted source that confirms or denies this."
         return {"result": "unclear", "why": why}
     scores = deciding["_scores"]
     source = _source_name(deciding["source"])
@@ -4204,6 +4466,14 @@ def _plain_answer(claims, overall):
         f"We checked {counts['total']} {statements}: " + ", ".join(parts) + "."
         if counts["total"] else "We could not find any checkable statements in this text."
     )
+    if overall == "Not enough evidence" and claims:
+        # Say why, not only that we can't tell.
+        open_ones = [why for claim in claims if (why := (claim.get("explanation") or {}).get("why"))
+                     and claim["explanation"].get("result") == "unclear"]
+        if len(claims) == 1 and open_ones:
+            summary = open_ones[0]
+        elif open_ones:
+            summary = f"We couldn't prove {len(open_ones)} of the {len(claims)} statements. For the first one: {open_ones[0]}"
     return {"tone": tone, "answer": answer, "summary": summary, "breakdown": breakdown}
 
 
@@ -4875,6 +5145,8 @@ def analyze(text: str, exclude_site: str = "", given=(None, ())) -> dict:
         "verdict_summary": _verdict_summary(claims),
         "claim_counts": _claim_counts(claims),
     }
+    if not claims:
+        result["plain"]["summary"] = reasons.nothing_to_check(text)
     if style_risk is not None:
         result["style_risk"] = round(style_risk, 4)
     return result
