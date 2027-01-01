@@ -153,3 +153,60 @@ used (never the held-out test claims), against the first trained model:
 It fixed 21 answers and broke 15, so this difference may be chance (p about 0.4). The clear gain is on reversed
 statements ("The Earth orbits the Moon"): 17 of 24 caught, against 12, with no wrong answer from either model. All
 103 practice news links got the same answer. The held-out test has not been run with this model yet.
+
+## Fresh claims (`prepare_claims.py`, `check_claims.py`)
+
+Every labelled FEVER claim outside the held-out sample had been used by December 2026, so new claims come from two public sets
+none of our models was trained on. The files live in `.cache/new-claims/` and are not in git.
+
+| | Practice | Locked test | Licence |
+|---|---|---|---|
+| FoolMeTwice (dev / test) | 1,050 | 1,238 | Apache-2.0 |
+| CREAK dev, divided by subject | 684 | 675 | MIT |
+
+* `practice.jsonl` is for finding and fixing problems. `test-locked.jsonl` is scored once, at the very end, with
+  `--final-test`. Its claims must not be read. Its sha256 starts with `e786d32c02a0fe8d`.
+* Both parts were cleaned by the same rules: claims that never name their subject, repeats and claims close to our training
+  data are left out.
+* The labels are not perfect. Of 50 FoolMeTwice practice claims read against their evidence, 3 labels were wrong and about 8
+  were vague or a matter of opinion. Of 40 CREAK claims, about 10 cannot be settled by any source. So no checker can reach
+  100%, and the two sets are reported apart.
+* Every claim is labelled true or false; neither set has "not enough info".
+* FaVIQ was left out because it states no licence.
+
+## Teaching the chat's language model to judge evidence (`judge.py`)
+
+Qwen3-4B already understands questions and explains answers in the chat. This teaches it to judge evidence as well. The
+result is a small add-on (a LoRA adapter) for the Qwen file we already have: a request switches it on for judging and leaves
+it off for chatting, so the chat stays as it is and no second language model is needed.
+
+```bash
+cd backend
+python training/build_judge_set.py --out .cache/qwen-judge      # judge-train.jsonl and judge-val.jsonl
+```
+
+1. Train with `Verify_AI_train_Qwen.ipynb` on Kaggle (steps at its top). It holds a copy of `train_judge.py`.
+2. Unzip `qwen-judge.zip` and convert it: `python training/adapter_to_gguf.py qwen-judge llm_models/qwen-judge.gguf`.
+3. Check that the converted add-on gives the same answers as `validation-answers.jsonl`.
+4. Compare it with the current checker on practice claims neither has seen. Use it only if it is better, counting
+   confident mistakes as well as right answers.
+
+The prompt in `train_judge.py` is part of the training: the website has to send exactly that text.
+
+**Second training (1 Jan 2027).** The first add-on was too sure when the evidence proved only part of a claim, so `add_partly.py`
+adds such examples (two facts joined in one claim, a missing detail, and passages our own search found):
+
+```bash
+python training/add_partly.py --base .cache/qwen-judge --out .cache/qwen-judge-2
+```
+
+| | Before training | First add-on | Second add-on |
+|---|---|---|---|
+| 1,500 unseen examples: right | 75.8% | 91.5% | 91.3% |
+| 1,500 unseen examples: confident mistakes | 23.4% | 6.8% | 6.3% |
+| 300 new practice claims, where the checker can't tell: added right / wrong | | 38 / 6 | 38 / 4 |
+
+The rules for that last test were fixed before the second training ended: more right answers than the checker alone (115 to
+153), at least 85% of the added answers right (38 of 42), and at most 9 more confident mistakes (4). The add-on is used at a
+chance of 0.7 or more, only when the checker can't tell. On the Mac's compressed Qwen it gave the same answer as on Kaggle in
+125 of 132 examples. The held-out test has not been run with it yet.

@@ -131,7 +131,7 @@ through llama.cpp, so messages are not sent to any AI company.
 
 - `backend/chat.py` turns a message into one checkable statement. Code checks the rewording: if names, numbers or "not"
   changed, the visitor's own words are used.
-- **The verdict always comes from the evidence check**, never from the language model. For an open question the model
+- **The verdict always comes from the evidence check**, never from the language model's memory. For an open question the model
   drafts an answer, which is shown only when the evidence supports it.
 - The model then explains the result. An explanation with a number, name or verdict that isn't in the evidence is
   replaced by fixed wording.
@@ -140,6 +140,18 @@ through llama.cpp, so messages are not sent to any AI company.
 
 Setup: `brew install llama.cpp`, then put `Qwen3-4B-Q4_K_M.gguf` (2.5 GB, from the official `Qwen/Qwen3-4B-GGUF` page on
 Hugging Face) in `backend/llm_models/`. Turn it off with `CHAT_LLM=0`.
+
+## The judge
+
+When the evidence checker can't tell, `backend/judge.py` reads the same Wikipedia passages once more with our own
+fine-tuned model: the chat's Qwen3-4B plus a 132 MB add-on we trained (`backend/training/`). It answers true, false or
+unknown, and only an answer with a chance of at least 0.7 is used. On 300 practice claims that were not in its training,
+right answers rose from 115 to 153 and wrong ones from 11 to 15.
+
+- It never answers from memory and never overrules the checker.
+- It is not used for news links, breaking news, or answers the chat model drafted itself.
+- Switch it on with `JUDGE_ADDON=llm_models/verify-ai-judge-2.gguf` in `backend/.env`. Without the file, or while the
+  language model is busy, the answer stays "Can't tell".
 
 ## Admin page
 

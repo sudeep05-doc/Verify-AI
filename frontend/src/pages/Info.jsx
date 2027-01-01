@@ -68,6 +68,9 @@ export function Methodology() {
           <li>Passages that say nothing never outvote a passage that supports or refutes.</li>
           <li>Numbers, amounts and dates are also compared directly, because AI models often miss a wrong number.</li>
         </ul>
+        <p>When that leaves a claim undecided, a second AI model reads the same Wikipedia passages once more. It is Qwen3-4B, which we fine-tuned
+          only to judge evidence. We use its answer when it is at least 70% sure, and say "appears to be true" or "appears to be false".
+          On 300 practice claims it settled 42 more, and 38 of those were right. It isn't used for news links or today's news.</p>
         <p>The overall answer: <b>Likely REAL</b> when most claims (60%+) are supported and none refuted, <b>Likely FAKE</b> when most are refuted,
           <b> Partly false</b> when there's both, and <b>Can't tell</b> when the evidence isn't strong enough. We prefer saying "Can't tell" to guessing.</p>
       </Section>
@@ -85,7 +88,7 @@ export function Methodology() {
 
       <Section title="The chat">
         <p>In the <Link to="/chat">chat</Link>, a small AI language model (Qwen3-4B) works out what you're asking and explains the result in plain words.
-          It <b>never decides</b> what's true: the answer always comes from the same evidence check described above.</p>
+          It never answers from memory: what's true is always decided by the same evidence check described above.</p>
         <p>If you ask an open question, the language model suggests an answer from memory. We show it only if the evidence confirms it.
           We also throw away an explanation that mentions a number, name or verdict the evidence doesn't contain, and use fixed wording instead.
           The language model can still misread a message, so check the statement shown above each answer.</p>
