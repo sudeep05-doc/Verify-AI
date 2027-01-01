@@ -1,327 +1,321 @@
 import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
-import { Link } from 'react-router-dom'
 import { api } from '../api'
-import { useAuth } from '../auth.jsx'
+import { CHAT_STORE as STORE, useAuth } from '../auth.jsx'
+import ResultActions from '../Actions.jsx'
+import { GuestBanner, SignUpPrompt } from '../Guest.jsx'
 import { photoInfo } from '../photoInfo.js'
+import { loadImage, thumbnail } from '../picture.js'
 import Report from '../Report.jsx'
 import Result from '../Result.jsx'
-import { Icon, Pill } from '../ui.jsx'
+import { AnswerChip, Icon, Pill } from '../ui.jsx'
 
 const MAX = 8000
-const MIN = 10
-const EXAMPLES = [
-  { label: 'Science', text: 'DNA, or deoxyribonucleic acid, is a molecule that carries the genetic instructions of all known living organisms. It is composed of two polynucleotide chains that coil around each other to form a double helix. The double helix structure of DNA was discovered by James Watson and Francis Crick in 1953.' },
-  { label: 'Landmark', text: 'The Eiffel Tower (completed in 1889) is located in Paris, is 330 metres tall, and was designed by the company of Gustave Eiffel.' },
-  { label: 'Myth', text: 'The Great Wall of China is the only man-made structure visible from the Moon with the naked eye.' },
-  { label: 'Space', text: 'Mars has two moons, Phobos and Deimos. Jupiter is the largest planet in the Solar System.' },
-]
-const READ_STAGE = { icon: 'news', label: 'Reading the article' }
-const OCR_STAGE = { icon: 'image', label: 'Reading the image and looking for the photo' }
 const MAX_CAPTION = 2000
-const MAX_IMAGE = 5 * 1024 * 1024
-const MAX_SIDE = 2400
-
-// Big phone photos are shrunk in the browser first: faster upload and faster reading,
-// and still sharp enough for text.
-function loadImage(file) {
-  return new Promise((resolve, reject) => {
-    if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) return reject(new Error('Please choose a PNG, JPEG, WebP or GIF image.'))
-    const reader = new FileReader()
-    reader.onerror = () => reject(new Error("That file couldn't be opened."))
-    reader.onload = () => {
-      const img = new Image()
-      img.onerror = () => reject(new Error("That file couldn't be opened as an image."))
-      img.onload = () => {
-        const scale = Math.min(1, MAX_SIDE / Math.max(img.width, img.height))
-        if (scale === 1 && file.size <= MAX_IMAGE * 0.7) return resolve(reader.result)
-        const canvas = document.createElement('canvas')
-        canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale)
-        const ctx = canvas.getContext('2d')
-        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height)
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
-        const out = canvas.toDataURL('image/jpeg', 0.92)
-        if (out.length * 0.75 > MAX_IMAGE) return reject(new Error('That image is too large. Please use one under 5 MB.'))
-        resolve(out)
-      }
-      img.src = reader.result
-    }
-    reader.readAsDataURL(file)
-  })
-}
-
-function ImagePicker({ image, setImage, busy, setErr }) {
-  const input = useRef(null), [over, setOver] = useState(false)
-  const take = async file => {
-    if (!file) return
-    setErr('')
-    try {
-      const picture = await loadImage(file)
-      setImage(picture, photoInfo(await file.arrayBuffer()))   // before shrinking, which removes the hidden data
-    } catch (x) { setErr(x.message) }
-  }
-  useEffect(() => {
-    const onPaste = e => {
-      const file = [...(e.clipboardData?.files || [])].find(f => f.type.startsWith('image/'))
-      if (file && !busy) { e.preventDefault(); take(file) }
-    }
-    window.addEventListener('paste', onPaste)
-    return () => window.removeEventListener('paste', onPaste)
-  })
-  if (image) return (
-    <div className="relative overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-line">
-      <img src={image} alt="The image you chose to check" className="mx-auto max-h-80 object-contain" />
-      {!busy && <button onClick={() => { setImage(''); setErr('') }} aria-label="Remove image"
-        className="absolute top-3 right-3 grid h-8 w-8 place-items-center rounded-lg bg-white/90 text-slate-500 shadow-sm hover:text-ink">
-        <Icon name="close" className="h-4 w-4" /></button>}
-    </div>
-  )
-  return (
-    <button type="button" disabled={busy} onClick={() => input.current?.click()}
-      onDragOver={e => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)}
-      onDrop={e => { e.preventDefault(); setOver(false); take(e.dataTransfer.files?.[0]) }}
-      className={`flex min-h-52 w-full flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed p-6 text-center transition ${over ? 'border-indigo-400 bg-indigo-50/70' : 'border-slate-300 bg-white/60 hover:border-indigo-300'}`}>
-      <span className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-brand text-white"><Icon name="image" className="h-6 w-6" /></span>
-      <span className="font-semibold">Choose an image, drop it here, or paste it</span>
-      <span className="text-sm text-mut">A forwarded photo, a screenshot of a post, a headline. PNG, JPEG or WebP, up to 5 MB.</span>
-      <input ref={input} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden"
-        onChange={e => { take(e.target.files?.[0]); e.target.value = '' }} />
-    </button>
-  )
-}
-const STAGES = [
-  { icon: 'split', label: 'Splitting text into claims' },
-  { icon: 'search', label: 'Searching Wikipedia & news' },
-  { icon: 'scale', label: 'Scoring evidence with NLI' },
-  { icon: 'shield', label: 'Building the verdict' },
+const LONG = 220      // from here on a text is an article or post, and its full report opens by itself
+const KEEP = 30
+const WAYS = [
+  { icon: 'split', title: 'Ask or type a claim', text: 'A question, or something you heard.' },
+  { icon: 'link', title: 'Paste a post or news link', text: 'You get a full report, claim by claim.' },
+  { icon: 'image', title: 'Add an image', text: 'A forwarded photo or a screenshot.' },
 ]
+const EXAMPLES = ['Is the Earth larger than the Sun?', 'Bats are blind.', 'How tall is the Eiffel Tower?', 'The Great Wall of China is visible from the Moon.']
+const STEPS = {
+  think: ['Reading your message'],
+  check: ['Looking for evidence', 'Comparing what the sources say'],
+  text: ['Splitting the text into claims', 'Searching Wikipedia and news', 'Comparing each claim with the evidence', 'Building the report'],
+  link: ['Reading the article', 'Searching Wikipedia and news', 'Comparing each claim with the evidence', 'Building the report'],
+  image: ['Reading the image and looking for the photo', 'Searching Wikipedia and news', 'Comparing the words with the evidence', 'Building the report'],
+  write: ['Explaining what I found'],
+}
+const FULL = { text: 'Here is the full report on your text.', link: 'Here is the full report on this article.', image: 'Here is the full report on your image.' }
 
-function GuestBanner({ guest }) {
-  const left = guest.remaining
+// The conversation lives in this browser tab only; the server never stores it.
+// A page closed while an explanation was being written shows the short summary instead.
+const load = () => {
+  try {
+    return (JSON.parse(sessionStorage.getItem(STORE)) || [])
+      .map(m => (m.writing ? { ...m, writing: false, text: m.result?.plain?.summary || '' } : m))
+  } catch { return [] }
+}
+const save = messages => { try { sessionStorage.setItem(STORE, JSON.stringify(messages.slice(-KEEP))) } catch { /* storage full or blocked */ } }
+let count = 0
+const newId = () => `${Date.now()}-${count++}`
+
+function proofOf(r) {
+  if (r.closest) return r.closest
+  const told = (r.claims || []).map(c => c.explanation).find(e => e?.quote)
+  if (told) return { quote: told.quote, url: told.url, source: told.source }
+  const check = (r.fact_checks || []).find(f => f.title && f.url)
+  return check ? { quote: check.title, url: check.url, source: check.name } : null
+}
+
+function Proof({ proof, label }) {
   return (
-    <div className="mt-5 flex flex-wrap items-center gap-3 rounded-2xl bg-indigo-50/80 px-4 py-3 text-sm ring-1 ring-indigo-100">
-      <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-gradient-brand text-white"><Icon name="shield" className="h-4 w-4" /></span>
-      <span className="min-w-0 grow basis-56 text-slate-700">
-        <b className="text-ink">Guest mode:</b>{' '}
-        {guest.paused
-          ? <>Free guest checks are paused right now. Create a free account or log in to verify.</>
-          : left > 0
-          ? <>{left} of {guest.limit} free checks left. Create a free account for unlimited checks and a saved history.</>
-          : <>You've used your {guest.limit} free checks. Create a free account or log in to keep verifying.</>}
-      </span>
-      <span className="flex gap-2 max-sm:w-full max-sm:*:flex-1 max-sm:*:justify-center max-sm:*:text-center">
-        <Link to="/login?next=/verify" className="rounded-lg px-3 py-1.5 font-semibold text-slate-700 hover:bg-white">Log in</Link>
-        <Link to="/signup?next=/verify" className="btn-primary !px-3 !py-1.5 text-sm">Sign up free</Link>
-      </span>
+    <blockquote className="mt-3 rounded-2xl bg-slate-50 p-3 text-sm leading-6 text-slate-600 ring-1 ring-line">
+      <span className="block text-xs font-semibold text-mut not-italic">{label}</span>
+      &ldquo;{proof.quote}&rdquo;{' '}
+      {proof.url && <a href={proof.url} target="_blank" rel="noopener noreferrer"
+        className="inline-flex items-center gap-1 font-semibold text-brand hover:underline">{proof.source} <Icon name="link" className="h-3.5 w-3.5" /></a>}
+    </blockquote>
+  )
+}
+
+function Answer({ m }) {
+  const [open, setOpen] = useState(!!m.full)
+  const r = m.result
+  const proof = r && !m.full && proofOf(r)
+  return (
+    <div>
+      <div className="flex gap-3">
+        <span className="mt-1 grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-gradient-brand text-white"><Icon name="shield" className="h-4 w-4" /></span>
+        <div className={`min-w-0 flex-1 rounded-3xl rounded-tl-lg p-4 ring-1 ${m.error ? 'bg-rose-50 text-rose-800 ring-rose-200' : 'bg-white/90 ring-line'}`}>
+          {r && !r.question && <div className="mb-2 flex flex-wrap items-center gap-2">
+            <AnswerChip answer={r.answer} tone={r.answer_tone} />
+            {m.checked && <span className="min-w-0 text-sm text-mut">Checked: &ldquo;{m.checked}&rdquo;</span>}
+          </div>}
+          {m.about && <p className="mb-1 text-sm text-mut">&ldquo;{m.about}&rdquo;</p>}
+          {r?.reply && <p className="mb-1 font-semibold leading-7 text-ink">{r.reply}</p>}
+          {m.writing ? <p className="animate-pulse leading-7 text-mut">{STEPS.write[0]}…</p> : <p className="leading-7 break-words whitespace-pre-wrap">{m.text}</p>}
+          {proof && <Proof proof={proof} label={r.closest ? 'The closest thing I found' : 'Evidence'} />}
+          {(r?.claims?.length > 0 || m.full) && <button onClick={() => setOpen(!open)} aria-expanded={open}
+            className="mt-3 inline-flex items-center gap-1 text-sm font-semibold text-brand hover:underline">
+            {open ? 'Hide full report' : 'See full report'} <Icon name="chevron" className={`h-4 w-4 transition ${open ? 'rotate-180' : ''}`} />
+          </button>}
+          {r && <ResultActions r={r} compact />}
+        </div>
+      </div>
+      {open && r && <div className="-mt-4"><Result r={r} actions={false} /></div>}
     </div>
   )
 }
 
-export function SignUpPrompt({ limit, onClose, next = '/verify' }) {
-  const firstButton = useRef(null)
+function Said({ m }) {
+  return (
+    <div className="flex flex-col items-end gap-2">
+      {m.picture && <img src={m.picture} alt="The image you sent" className="max-h-56 max-w-[70%] rounded-3xl rounded-br-lg bg-white object-contain ring-1 ring-line" />}
+      {m.text && <p className={`max-w-[85%] overflow-y-auto rounded-3xl rounded-br-lg bg-ink px-4 py-3 leading-7 break-words whitespace-pre-wrap text-white ${m.text.length > 600 ? 'max-h-72' : ''}`}>{m.text}</p>}
+    </div>
+  )
+}
+
+function Working({ step, checking }) {
+  const [at, setAt] = useState(0)
   useEffect(() => {
-    firstButton.current?.focus()
-    const onKey = e => { if (e.key === 'Escape') onClose() }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [onClose])
-  // Rendered into <body>: the page's fade-in animation would otherwise trap the overlay.
-  return createPortal(
-    <div className="fixed inset-0 z-[60] grid place-items-center overflow-y-auto bg-slate-900/40 p-4 backdrop-blur-sm" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
-      <div role="dialog" aria-modal="true" aria-labelledby="signup-prompt-title"
-        className="relative w-full max-w-md animate-fade-up overflow-hidden rounded-3xl bg-white p-7 text-center shadow-2xl">
-        <button onClick={onClose} aria-label="Close" className="absolute top-3 right-3 grid h-9 w-9 place-items-center rounded-xl text-slate-400 hover:bg-slate-100 hover:text-ink">
-          <Icon name="close" className="h-4 w-4" />
-        </button>
-        <span className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-gradient-brand text-white shadow-lg"><Icon name="shield" className="h-7 w-7" /></span>
-        <h2 id="signup-prompt-title" className="mt-4 font-display text-2xl font-extrabold">You've used your {limit} free checks</h2>
-        <p className="mt-2 text-mut">Create a free account or log in to keep verifying facts. It takes less than a minute.</p>
-        <ul className="mx-auto mt-5 max-w-xs space-y-2 text-left text-sm">
-          {['Unlimited fact checks', 'Check news links and text', 'Your checks saved in History'].map(t => (
-            <li key={t} className="flex items-center gap-2"><Icon name="check" className="h-4 w-4 shrink-0 text-emerald-500" />{t}</li>
-          ))}
-        </ul>
-        <div className="mt-6 grid gap-2">
-          <Link ref={firstButton} to={`/signup?next=${next}`} className="btn-primary justify-center">Create free account</Link>
-          <Link to={`/login?next=${next}`} className="btn-ghost justify-center">I already have an account</Link>
-        </div>
-        <button onClick={onClose} className="mt-3 text-sm font-medium text-mut hover:text-ink">Maybe later</button>
-      </div>
-    </div>,
-    document.body,
+    setAt(0)
+    const t = setInterval(() => setAt(n => n + 1), 3000)
+    return () => clearInterval(t)
+  }, [step])
+  return (
+    <div className="flex items-center gap-3 text-sm text-mut">
+      <span className="grid h-8 w-8 shrink-0 animate-pulse place-items-center rounded-xl bg-gradient-brand text-white"><Icon name="shield" className="h-4 w-4" /></span>
+      <span className="min-w-0 break-words">{STEPS[step][Math.min(at, STEPS[step].length - 1)]}{checking && <>: &ldquo;{checking.slice(0, 140)}&rdquo;</>}…</span>
+    </div>
   )
 }
 
 export default function Verify() {
   const { user, setUser } = useAuth()
+  const [messages, setMessages] = useState(load), [text, setText] = useState('')
+  const [image, setImage] = useState(null)        // { picture, info }
+  const [note, setNote] = useState(''), [over, setOver] = useState(false)
+  const [step, setStep] = useState(''), [checking, setChecking] = useState('')
   const [guest, setGuest] = useState(null), [prompt, setPrompt] = useState(false)
-  const [mode, setMode] = useState('text'), [url, setUrl] = useState('')
-  const [image, setImage] = useState(''), [info, setInfo] = useState({}), [caption, setCaption] = useState('')
-  const [text, setText] = useState(''), [res, setRes] = useState(null)
-  const [err, setErr] = useState(''), [busy, setBusy] = useState(false), [stage, setStage] = useState(0)
-  const resultRef = useRef(null)
-  const stages = mode === 'url' ? [READ_STAGE, ...STAGES.slice(1)] : mode === 'image' ? [OCR_STAGE, ...STAGES.slice(1)] : STAGES
+  const list = useRef(null), end = useRef(null), box = useRef(null), picker = useRef(null), alive = useRef(true), seen = useRef(messages.length)
+  const busy = !!step
+  const limit = image ? MAX_CAPTION : MAX
 
+  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  useEffect(() => { save(messages) }, [messages])
+  const who = useRef(user)
   useEffect(() => {
-    if (!busy) return
-    setStage(0)
-    const t = setInterval(() => setStage(s => Math.min(s + 1, STAGES.length - 1)), mode === 'text' ? 2200 : 3000)
-    return () => clearInterval(t)
-  }, [busy, mode])
+    if (who.current && !user) { setMessages([]); setText(''); setImage(null) }   // logged out
+    who.current = user
+  }, [user])
+  useEffect(() => {
+    if (!messages.length && !step) return
+    const last = messages[messages.length - 1], fresh = messages.length !== seen.current
+    seen.current = messages.length
+    // A full report is read from its top; anything else from the end of the conversation.
+    if (last?.full) { if (fresh) list.current?.lastElementChild?.previousElementSibling?.scrollIntoView({ behavior: 'smooth', block: 'start' }); return }
+    end.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [messages, step])
   useEffect(() => {
     if (user) { setGuest(null); return }
     api('/guest').then(setGuest).catch(() => {})
   }, [user])
-  useEffect(() => { if (res) resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, [res])
+  useEffect(() => {      // the box grows with what is typed
+    const el = box.current
+    if (el) { el.style.height = 'auto'; el.style.height = text ? `${Math.min(el.scrollHeight + 2, 200)}px` : '' }
+  }, [text])
 
-  const run = async () => {
-    setErr('')
-    if (!user && guest && guest.remaining <= 0) return setPrompt(true)
-    if (mode === 'url' && !/^(https?:\/\/)?[^\s/]+\.[^\s]{2,}/i.test(url.trim())) return setErr('Please paste a full news link, for example https://www.example.com/news/story.')
-    if (mode === 'text' && text.trim().length < MIN) return setErr(`Please enter at least ${MIN} characters.`)
-    if (mode === 'image' && !image) return setErr('Please choose an image first.')
-    setBusy(true); setRes(null)
+  const take = async file => {
+    if (!file || busy) return
+    setNote('')
     try {
-      const out = await api('/verify', 'POST', mode === 'url' ? { url: url.trim() } : mode === 'image' ? { image, caption: caption.trim() || null, photo_info: info } : { text })
-      setRes(out)
-      if (out.guest) setGuest(out.guest)
+      const picture = await loadImage(file)
+      setImage({ picture, info: photoInfo(await file.arrayBuffer()) })   // read before shrinking, which removes the hidden data
+      setText(t => t.slice(0, MAX_CAPTION))
+      box.current?.focus({ preventScroll: true })
+    } catch (x) { setNote(x.message) }
+  }
+  useEffect(() => {
+    const onPaste = e => {
+      const file = [...(e.clipboardData?.files || [])].find(f => f.type.startsWith('image/'))
+      if (file && !e.clipboardData.getData('text/plain')) { e.preventDefault(); take(file) }
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  })
+
+  const put = m => { if (alive.current) setMessages(all => [...all, { id: newId(), ...m }].slice(-KEEP)) }
+  const spend = r => { if (r.guest) setGuest(r.guest); return r.guest ? r.guest.remaining : null }
+  const OUT = 'Your free checks are used up. Create a free account to keep checking.'
+
+  const checkImage = async (sent, caption) => {
+    setStep('image')
+    const r = await api('/verify', 'POST', { image: sent.picture, caption: caption || null, photo_info: sent.info })
+    spend(r)
+    put({ role: 'assistant', text: FULL.image, result: r, full: true })
+  }
+
+  const checkMessage = async message => {
+    let last = [...messages].reverse().find(m => m.result)?.result
+    const said = [...messages]      // what was said so far, also while a message with several questions is answered
+    let left = guest ? guest.remaining : null
+    // False when the rest of the message shouldn't be tried.
+    const reply = async (message, about = '') => {
+      const add = m => {
+        const id = newId()
+        said.push({ role: 'user', text: message }, { role: 'assistant', ...m })
+        if (m.result) last = m.result
+        put({ role: 'assistant', about, ...m, id })
+        return id
+      }
+      const turns = said.slice(-6).map(m => ({ role: m.role, text: (m.checked || m.result?.reply || m.text || '').slice(0, 600) }))
+      setStep('think'); setChecking('')
+      const plan = await api('/chat/understand', 'POST', { message, turns, has_result: !!last })
+      if (plan.kind === 'several' && !about) {
+        for (const part of plan.parts) if (await reply(part, part) === false) break
+        return
+      }
+      if (plan.kind === 'say') { add({ text: plan.reply }); return }
+      const explain = r => api('/chat/explain', 'POST', { check_id: r.id ?? null, result_key: r.result_key ?? null, question: plan.kind === 'followup' ? message.slice(0, 500) : '' })
+      if (plan.kind === 'followup') {
+        setStep('write')
+        add({ text: (await explain(last)).text })
+        return
+      }
+      if (left !== null && left <= 0) { setPrompt(true); add({ text: OUT }); return false }
+      const full = plan.kind === 'link' ? 'link' : plan.kind === 'claim' && plan.statement.length >= LONG ? 'text' : ''
+      setStep(full || 'check'); setChecking(plan.kind === 'claim' && !full ? plan.statement : '')
+      const r = await api('/verify', 'POST', plan.kind === 'link' ? { url: plan.statement }
+        : { text: plan.statement, chat: true, question: plan.kind === 'question' ? (plan.question || message).slice(0, 500) : null })
+      left = spend(r) ?? left
+      if (full) { add({ text: FULL[full], result: r, full: true }); return }
+      // The answer shows at once; its explanation follows a few seconds later.
+      const id = add({ text: '', writing: true, result: r, checked: plan.kind === 'claim' && plan.statement.length < 200 ? plan.statement : '' })
+      setStep('write')
+      const told = await explain(r).catch(() => null)
+      const words = told?.text || r.plain?.summary || ''
+      said[said.length - 1].text = words
+      if (alive.current) setMessages(all => all.map(m => (m.id === id ? { ...m, text: words, writing: false } : m)))
+    }
+    await reply(message)
+  }
+
+  const send = async given => {
+    const message = (given ?? text).trim(), sent = given ? null : image
+    if ((!message && !sent) || busy) return
+    setNote('')
+    if (sent && guest && guest.remaining <= 0) return setPrompt(true)
+    setStep(sent ? 'image' : 'think'); setChecking('')
+    put({ role: 'user', text: message, picture: sent ? await thumbnail(sent.picture) : undefined })
+    if (given == null) { setText(''); setImage(null) }
+    try {
+      await (sent ? checkImage(sent, message) : checkMessage(message))
     } catch (x) {
       if (x.status === 403 && !user) { setGuest(g => g && { ...g, remaining: 0, used: g.limit }); setPrompt(true) }
-      else if (x.status === 401) setUser(null)
-      else setErr(x.message)
+      if (x.status === 401) setUser(null)
+      if (alive.current) {
+        put({ role: 'assistant', text: x.message, error: true })
+        if (given == null) { setText(t => t || message); setImage(now => now || sent) }     // nothing has to be typed or chosen again
+      }
+    } finally {
+      if (alive.current) { setStep(''); setChecking(''); box.current?.focus({ preventScroll: true }) }
     }
-    setBusy(false)
   }
-  const onKey = e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); run() } }
-  const used = text.length / MAX
-  const words = text.trim() ? text.trim().split(/\s+/).length : 0
+  const onKey = e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }
+  const drop = e => { e.preventDefault(); setOver(false); take(e.dataTransfer.files?.[0]) }
+  const printed = [...messages].reverse().find(m => m.result && !m.result.question)?.result
 
   return (
-    <div>
-      <Pill>Claim verification</Pill>
-      <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Verify <span className="text-accent">{mode === 'url' ? 'a news link' : mode === 'image' ? 'an image' : 'text'}</span></h1>
-      <p className="mt-1 text-mut">{mode === 'url'
-        ? 'Paste a link to an English news article. We read it, check its claims and look at the headline, the website and the date.'
-        : mode === 'image'
-          ? 'Upload a photo or screenshot and add what the post says. We check the words, and whether fact-checkers have already seen the photo.'
-          : 'Paste a headline, social post or article in English.'}</p>
-
+    <div className="mx-auto max-w-3xl" onDragOver={e => { if ([...e.dataTransfer.types].includes('Files')) { e.preventDefault(); setOver(true) } }}
+      onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget)) setOver(false) }} onDrop={drop}>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <Pill>Claim verification</Pill>
+          <h1 className="mt-3 font-display text-3xl font-extrabold sm:text-4xl">Check it with <span className="text-accent">Verify AI</span></h1>
+        </div>
+        {messages.length > 0 && <button onClick={() => { setMessages([]); setNote(''); window.scrollTo({ top: 0 }); box.current?.focus({ preventScroll: true }) }} disabled={busy} className="btn-ghost !px-3 !py-1.5 text-sm">New chat</button>}
+      </div>
+      <p className="mt-1 text-mut">Ask a question, or send a claim, a post, a news link or an image. Answers come from evidence, and you can open every source.</p>
       {!user && guest && <GuestBanner guest={guest} />}
 
-      <div className="mt-6 inline-flex rounded-2xl bg-white/70 p-1 ring-1 ring-line" role="tablist" aria-label="What to verify">
-        {[['text', 'split', 'Text'], ['url', 'link', 'News link'], ['image', 'image', 'Image']].map(([m, icon, label]) => (
-          <button key={m} role="tab" aria-selected={mode === m} disabled={busy}
-            onClick={() => { setMode(m); setErr(''); setRes(null) }}
-            className={`flex items-center gap-1.5 rounded-xl px-4 py-2 text-sm font-semibold transition disabled:opacity-60 ${mode === m ? 'bg-ink text-white shadow' : 'text-slate-600 hover:text-ink'}`}>
-            <Icon name={icon} className="h-4 w-4" /> {label}
-          </button>
-        ))}
+      <div ref={list} className="mt-6 space-y-5" aria-live="polite">
+        {!messages.length && !busy && (
+          <div className="glass rounded-3xl p-5">
+            <ul className="grid gap-3 sm:grid-cols-3">
+              {WAYS.map(way => (
+                <li key={way.title} className="flex gap-3 rounded-2xl bg-white/80 p-3 ring-1 ring-line sm:flex-col">
+                  <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-gradient-brand text-white"><Icon name={way.icon} className="h-4 w-4" /></span>
+                  <span><span className="block font-semibold">{way.title}</span><span className="block text-sm text-mut">{way.text}</span></span>
+                </li>
+              ))}
+            </ul>
+            <p className="mt-5 text-sm text-mut">Try an example:</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {EXAMPLES.map(example => <button key={example} onClick={() => send(example)}
+                className="rounded-full bg-white/80 px-3.5 py-2 text-left text-sm font-medium text-slate-700 ring-1 ring-line transition hover:text-brand hover:ring-indigo-200">{example}</button>)}
+            </div>
+          </div>
+        )}
+        {messages.map((m, i) => <div key={m.id ?? i} className="scroll-mt-28">{m.role === 'user' ? <Said m={m} /> : <Answer m={m} />}</div>)}
+        {busy && step !== 'write' && <Working step={step} checking={checking} />}
+        {step === 'write' && !messages[messages.length - 1]?.writing && <Working step={step} />}
+        <div ref={end} className="scroll-mb-44" />
       </div>
 
-      {mode === 'image' ? (
-        <div className="glass mt-4 rounded-3xl p-4 sm:p-5">
-          <ImagePicker image={image} setImage={(picture, about) => { setImage(picture); setInfo(about || {}); setRes(null) }} busy={busy} setErr={setErr} />
-          <label className="mt-4 block">
-            <span className="text-sm font-semibold">What does the post say? <span className="font-normal text-mut">(optional, but it helps)</span></span>
-            <textarea className="field mt-1.5 min-h-24 resize-y !rounded-2xl text-[15px] leading-7" value={caption} maxLength={MAX_CAPTION}
-              onChange={e => setCaption(e.target.value)} onKeyDown={onKey} disabled={busy}
-              placeholder="Type or paste the caption or message that came with the photo, for example: Huge flood in Chennai this morning" />
-          </label>
-          <div className="mt-3 flex flex-wrap items-center gap-3">
-            <p className="min-w-0 flex-1 text-xs text-mut">We check the <b>words</b> (English) and look for the photo in our library of fact-checked photos. We can't yet tell whether a picture is real, edited or AI-made. The image isn't stored; only the words are saved with your result.</p>
-            <button onClick={run} disabled={busy || !image} className="btn-primary">
-              {busy ? <><span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" /> Checking…</> : <><Icon name="shield" className="h-4 w-4" /> Check image</>}
-            </button>
-          </div>
-          {err && <p role="alert" className="mt-3 flex items-center gap-2 rounded-xl bg-rose-50 px-3 py-2.5 text-sm text-rose-700 ring-1 ring-rose-200">
-            <Icon name="alert" className="h-4 w-4 shrink-0" />{err}</p>}
-        </div>
-      ) : mode === 'url' ? (
-        <div className="glass mt-4 rounded-3xl p-4 sm:p-5">
-          <div className="flex flex-col gap-3 sm:flex-row">
-            <div className="relative flex-1">
-              <Icon name="link" className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input type="url" inputMode="url" className="field !pl-10" value={url} maxLength={2000} disabled={busy}
-                onChange={e => setUrl(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); run() } }}
-                placeholder="https://www.example.com/news/story" aria-label="News article link" />
+      <div className="no-print sticky bottom-4 z-10 mt-6">
+        <div className={`rounded-3xl border bg-white/95 p-2 shadow-lg backdrop-blur ${over ? 'border-indigo-400 ring-4 ring-indigo-100' : 'border-white'}`}>
+          {note && <p role="alert" className="mb-2 flex items-center gap-2 rounded-2xl bg-rose-50 px-3 py-2 text-sm text-rose-700 ring-1 ring-rose-200">
+            <Icon name="alert" className="h-4 w-4 shrink-0" /><span className="min-w-0 flex-1">{note}</span>
+            <button onClick={() => setNote('')} aria-label="Close message"><Icon name="close" className="h-4 w-4" /></button></p>}
+          {image && (
+            <div className="relative mb-2 ml-1 inline-block">
+              <img src={image.picture} alt="The image you chose to check" className="max-h-28 max-w-48 rounded-2xl bg-slate-50 object-contain ring-1 ring-line" />
+              <button onClick={() => setImage(null)} disabled={busy} aria-label="Remove image"
+                className="absolute -top-2 -right-2 grid h-7 w-7 place-items-center rounded-full bg-white text-slate-600 shadow-md ring-1 ring-line hover:text-ink"><Icon name="close" className="h-3.5 w-3.5" /></button>
             </div>
-            <button onClick={run} disabled={busy} className="btn-primary justify-center">
-              {busy ? <><span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" /> Checking…</> : <><Icon name="shield" className="h-4 w-4" /> Check link</>}
-            </button>
-          </div>
-          <p className="mt-3 text-xs text-mut">Works with most English news websites. Pages behind a login or paywall can't be read; paste the text instead.</p>
-          {err && <p role="alert" className="mt-3 flex items-center gap-2 rounded-xl bg-rose-50 px-3 py-2.5 text-sm text-rose-700 ring-1 ring-rose-200">
-            <Icon name="alert" className="h-4 w-4 shrink-0" />{err}</p>}
-        </div>
-      ) : (
-      <div className="glass mt-4 rounded-3xl p-4 sm:p-5">
-        <div className="mb-3 flex flex-wrap items-center gap-2">
-          <span className="text-sm text-mut">Try an example:</span>
-          {EXAMPLES.map(ex => (
-            <button key={ex.label} onClick={() => { setText(ex.text); setErr('') }} disabled={busy}
-              className="rounded-full bg-white/80 px-3 py-1.5 text-xs font-semibold text-slate-700 ring-1 ring-line transition hover:text-brand hover:ring-indigo-200 disabled:opacity-50">
-              {ex.label}
-            </button>
-          ))}
-        </div>
-        <div className="relative">
-          <textarea className="field min-h-52 resize-y !rounded-2xl text-[15px] leading-7" value={text} maxLength={MAX}
-            onChange={e => setText(e.target.value)} onKeyDown={onKey} disabled={busy}
-            placeholder="Paste text or type a claim, for example: Bats are blind." aria-label="Text to verify" />
-          {text && !busy && (
-            <button onClick={() => { setText(''); setRes(null); setErr('') }} aria-label="Clear text"
-              className="absolute top-3 right-3 grid h-8 w-8 place-items-center rounded-lg bg-white/90 text-slate-400 shadow-sm hover:text-ink">
-              <Icon name="close" className="h-4 w-4" />
-            </button>
           )}
-        </div>
-        <div className="mt-3 flex flex-wrap items-center gap-4">
-          <div className="min-w-40 flex-1">
-            <div className="flex justify-between text-xs text-mut">
-              <span>{words} {words === 1 ? 'word' : 'words'}</span>
-              <span className="tabular-nums">{text.length.toLocaleString()} / {MAX.toLocaleString()}</span>
-            </div>
-            <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-slate-100">
-              <div className={`h-full rounded-full transition-all ${used > 0.9 ? 'bg-rose-400' : text.trim().length >= MIN ? 'bg-gradient-brand' : 'bg-amber-300'}`}
-                style={{ width: `${Math.max(used * 100, text ? 1 : 0)}%` }} />
-            </div>
+          <div className="flex items-end gap-2">
+            <button onClick={() => picker.current?.click()} disabled={busy} aria-label="Add an image" title="Add an image"
+              className="grid h-12 w-11 shrink-0 place-items-center rounded-2xl text-slate-500 transition hover:bg-indigo-50 hover:text-brand disabled:opacity-50"><Icon name="image" className="h-5 w-5" /></button>
+            <input ref={picker} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden" tabIndex={-1}
+              onChange={e => { take(e.target.files?.[0]); e.target.value = '' }} />
+            <textarea ref={box} rows={1} value={text} maxLength={limit} onChange={e => setText(e.target.value)} onKeyDown={onKey}
+              placeholder={image ? 'Caption (optional)' : 'Ask or paste here'} aria-label={image ? 'What the post with this image says' : 'Your message'}
+              className="field min-h-12 flex-1 resize-none !rounded-2xl" />
+            <button onClick={() => send()} disabled={busy || (!text.trim() && !image)} aria-label="Send" className="btn-primary h-12 w-12 shrink-0 justify-center !p-0">
+              <Icon name="up" className="h-5 w-5" /></button>
           </div>
-          <span className="hidden items-center gap-1 text-xs text-mut sm:flex">
-            <kbd className="rounded-md bg-white px-1.5 py-0.5 font-sans ring-1 ring-line">⌘/Ctrl</kbd>+<kbd className="rounded-md bg-white px-1.5 py-0.5 font-sans ring-1 ring-line">Enter</kbd>
-          </span>
-          <button onClick={run} disabled={busy} className="btn-primary">
-            {busy ? <><span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" /> Analyzing…</> : <><Icon name="shield" className="h-4 w-4" /> Verify text</>}
-          </button>
+          <p className="px-2 pt-2 pb-1 text-center text-xs text-mut">{text.length >= limit
+            ? `That's the limit of ${limit.toLocaleString()} characters. Anything after it was left out.`
+            : over ? 'Drop the image here.'
+            : image ? "We check the words and look for the photo among fact-checked ones. We can't tell if a picture is real, edited or AI-made. The image isn't stored."
+            : 'Evidence decides the answer, but it can still be wrong, so open the source.'}</p>
         </div>
-        {err && <p role="alert" className="mt-3 flex items-center gap-2 rounded-xl bg-rose-50 px-3 py-2.5 text-sm text-rose-700 ring-1 ring-rose-200">
-          <Icon name="alert" className="h-4 w-4 shrink-0" />{err}</p>}
       </div>
-      )}
-
-      {busy && (
-        <div className="glass mt-6 animate-fade-up rounded-3xl p-6" aria-live="polite">
-          <ol className="grid gap-3 sm:grid-cols-4">
-            {stages.map((s, i) => (
-              <li key={s.label} className={`flex items-center gap-3 rounded-2xl p-3 transition ${i === stage ? 'bg-white shadow-md' : ''} ${i > stage ? 'opacity-45' : ''}`}>
-                <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl text-white transition ${i < stage ? 'bg-emerald-500' : i === stage ? 'bg-gradient-brand animate-pulse' : 'bg-slate-300'}`}>
-                  <Icon name={i < stage ? 'check' : s.icon} className="h-4 w-4" />
-                </span>
-                <span className="text-sm font-medium">{s.label}</span>
-              </li>
-            ))}
-          </ol>
-          <div className="mt-5 space-y-3">{[0, 1, 2].map(i => <div key={i} className="h-14 rounded-2xl skeleton" />)}</div>
-          <p className="mt-4 text-center text-xs text-mut">The first check after a restart can take longer while the models load.</p>
-        </div>
-      )}
-
-      <div ref={resultRef} className="scroll-mt-28">{res && <><Result r={res} /><Report r={res} kind={res.source?.type || 'text'} created={res.created} /></>}</div>
-      {res?.guest && res.guest.remaining === 0 && (
-        <div className="glass mt-6 flex flex-wrap items-center gap-3 rounded-3xl p-5">
-          <span className="min-w-0 flex-1 text-sm"><b>That was your last free check.</b> Create a free account to keep verifying and save your results.</span>
-          <Link to="/signup?next=/verify" className="btn-primary text-sm">Sign up free</Link>
-        </div>
-      )}
+      {printed && <Report r={printed} kind={printed.source?.type || 'text'} created={printed.created} />}
       {prompt && guest && <SignUpPrompt limit={guest.limit} onClose={() => setPrompt(false)} />}
     </div>
   )

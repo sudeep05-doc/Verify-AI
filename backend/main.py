@@ -123,7 +123,7 @@ class LoginIn(BaseModel):
 MIN_TEXT = 10           # "Bats are blind.": a short claim is as good as a long one
 SHORT_TEXT = 30         # below this, it must hold a claim; words read from an image are often scraps, so they need this much
 NO_SHORT_CLAIM = ("Please write a full statement to check, for example \u201cBats are blind.\u201d "
-                  "To ask a question, use the Chat page.")
+                  "To ask a question, use the Verify page.")
 
 
 class PhotoInfoIn(BaseModel):
@@ -1121,7 +1121,7 @@ def recheck(cid: int, u: User = Depends(current_user), db: Session = Depends(get
             kind, content, result, extra = _recheck_image(c, first)
         elif (c.result or {}).get("question"):     # from the chat: the text is a question, not a claim
             if not c.result.get("reply"):
-                raise HTTPException(422, "Please ask this question again in the chat.")
+                raise HTTPException(422, "Please ask this question again on the Verify page.")
             kind, content, result, extra = _analyze("", c.result["reply"], question=c.result["question"])
         else:
             kind, content, result, extra = _analyze("", first.content, "")

@@ -30,6 +30,10 @@ HELLO = ("Hi! Tell me something you've heard, ask me a factual question, or past
 THANKS = "You're welcome! Send me anything else you'd like checked."
 ABOUT = ("I'm Verify AI. I look for evidence in Wikipedia, news reports and fact-checks, and compare it with what "
          "you send me. If I can't find proof, I'll say so instead of guessing. I can't give opinions or predictions.")
+MAKER = ("I was built by the Verify AI project team as a final-year student project at Brainware University. "
+         "You can write to them from the Contact page.")
+MODEL = ("I'm Verify AI, not ChatGPT or Gemini. A small open language model (Qwen3-4B) running on our own computer reads "
+         "your message, and our evidence checker compares it with Wikipedia, news reports and fact-checks.")
 NOT_A_FACT = ("I can only check facts, so I can't help with that one. Try a statement such as "
               "\u201cThe Eiffel Tower is in Paris\u201d, or paste a news link.")
 NO_LAST = "I don't have an earlier result to explain yet. Send me something to check first."
@@ -39,7 +43,19 @@ REPHRASE = "Please write that as a full statement, for example \u201cThe Earth o
 
 _THANKS = re.compile(r"^\W*(?:ok(?:ay)?\W+)?(?:thanks?|thank\s+you|thx|great|nice|cool|got\s+it|ok(?:ay)?)\b[\w\s]{0,20}\W*$", re.I)
 _HELLO = re.compile(r"^\W*(?:hi+|hey+|hello+|namaste|good\s+(?:morning|afternoon|evening))\b[\w\s]{0,20}\W*$", re.I)
-_ABOUT = re.compile(r"\b(?:who|what)\s+are\s+you\b|\bhow\s+do(?:es)?\s+(?:you|this|it)\s+work\b|\bwhat\s+can\s+you\s+do\b", re.I)
+# Questions about this site itself. They have no Wikipedia page, so they must never be searched as facts.
+_ITSELF = r"(?:you(?!\s*-?\s*tube)|verify\s*ai|this\s+(?:ai|app|bot|chat|chatbot|site|website|tool))\b"
+_ABOUT = re.compile(
+    rf"\b(?:who|what)\s+(?:are|r)\s+(?:you|u)\b|\b(?:who|what)(?:\s+is|'s)\s+(?:verify\s*ai|this\s+(?:ai|app|bot|chatbot|site|website|tool))\b"
+    rf"|\bhow\s+do(?:es)?\s+(?:{_ITSELF}|it)\s+work\b|\bwhat\s+(?:can|do)\s+you\s+do\b|\bwhat(?:\s+is|'s)\s+your\s+name\b"
+    r"|\b(?:about|introduce)\s+yourself\b|\bare\s+you\s+(?:an?\s+)?(?:real\s+)?(?:ai|bot|robot|human|person|machine)\b", re.I)
+_MAKER = re.compile(
+    rf"\bwho\b.{{0,15}}\b(?:made|makes?|built|builds?|created?|creates|dev\w*lop\w*|designed?|trained?|owns?|runs?|(?:is|are)\s+behind)\s+{_ITSELF}"
+    r"|\byour\s+(?:own\s+)?(?:creat[eo]rs?|makers?|dev\w*lopers?|owners?|founders?|team)\b"
+    r"|\b(?:where\s+are\s+you\s+from|how\s+old\s+are\s+you|(?:when|where|how)\s+were\s+you\s+(?:born|made|built|created|trained))\b", re.I)
+_MODEL = re.compile(
+    r"\b(?:which|what)\s+(?:ai\s+|language\s+)?(?:model|llm|ai)\s+(?:are\s+you|do\s+you\s+use|is\s+behind\s+you)\b"
+    r"|\bare\s+you\s+(?:using\s+|based\s+on\s+)?(?:chat\s*gpt|gpt|gemini|claude|qwen|llama|openai)\b", re.I)
 _QUESTION = re.compile(
     r"\?\s*$|^\W*(?:is|are|was|were|do|does|did|has|have|had|can|could|will|would|should|who|whom|whose|what|when|"
     r"where|which|why|how|\w+n['\u2019]t)\b", re.I)
@@ -241,6 +257,16 @@ def _full_question(message, turns, before):
     return full
 
 
+def about_itself(message):
+    """The reply to "who built you?" and the like, or ""."""
+    if len(message) >= 60:
+        return ""
+    for asked, reply in ((_MODEL, MODEL), (_MAKER, MAKER), (_ABOUT, ABOUT)):
+        if asked.search(message):
+            return reply
+    return ""
+
+
 def without_opening(message):
     """"so what is ...?" asks the same as "what is ...?"."""
     bare = _OPENING.sub("", message)
@@ -256,26 +282,38 @@ def questions_in(message):
     return parts[:MAX_QUESTIONS] if all(asks(part) for part in parts) else []
 
 
+def _several_statements(message):
+    """"Mars has two moons. Jupiter is the largest planet.": checked as written, with nothing to work out first."""
+    first = re.split(r"(?<=[.!?])\s+", message)[0]
+    return ("?" not in message and not _QUESTION.search(message) and not _POINTS_BACK.search(first)
+            and len(detector.extract_claims(message)) >= 2)
+
+
 def understand(message, turns=(), has_result=False):
     """{"kind": "link" | "claim" | "question" | "followup" | "say", "statement": str, "reply": str}, or
     {"kind": "several", "parts": [str]} for a message with more than one question: each is then sent by itself."""
     say = lambda text: {"kind": "say", "statement": "", "reply": text}
     message = re.sub(r"[ \t]+", " ", message).strip()
     message = _NO_APOSTROPHE.sub(r"\1n't", message)
-    if parts := questions_in(message):
+    parts = questions_in(message)
+    replies = [about_itself(part) for part in parts]
+    if parts and all(replies):
+        return say(" ".join(dict.fromkeys(replies)))        # "who built you? do you know your creator?": one reply
+    if parts:
         return {"kind": "several", "statement": "", "reply": "", "parts": parts}
     link = URL.search(message)
-    if link:
+    # A long post that mentions a link is checked as the post it is.
+    if link and len(message) - len(link.group()) < LONG_TEXT:
         return {"kind": "link", "statement": link.group().rstrip(".,;:!?)"), "reply": ""}
     if _HELLO.match(message):
         return say(HELLO)
     if _THANKS.match(message):
         return say(THANKS)
-    if _ABOUT.search(message) and len(message) < 60:
-        return say(ABOUT)
+    if reply := about_itself(message):
+        return say(reply)
     if _FOLLOWUP.match(message):
         return {"kind": "followup", "statement": "", "reply": ""} if has_result else say(NO_LAST)
-    if len(message) >= LONG_TEXT:
+    if len(message) >= LONG_TEXT or _several_statements(message):
         return {"kind": "claim", "statement": message, "reply": ""}
     if _PREDICTION.search(message):
         return say(NOT_A_FACT)

@@ -252,3 +252,46 @@ def test_names_typed_in_small_letters_get_their_capitals(monkeypatch, message, s
 def test_names_are_left_alone_without_the_local_wikipedia(monkeypatch):
     monkeypatch.setattr(chat.wikilocal, "get", lambda: None)
     assert chat._with_names("He painted the mona lisa.", "he painted the mona lisa") == "He painted the mona lisa."
+
+
+def no_model(monkeypatch):
+    def asked(*args, **kwargs):
+        raise AssertionError("the language model must not be needed")
+    monkeypatch.setattr(llm, "ask", asked)
+
+
+@pytest.mark.parametrize("message, reply", [
+    ("who are you actually ?", chat.ABOUT),
+    ("what's your name?", chat.ABOUT),
+    ("who build you ?", chat.MAKER),
+    ("did you know about your creater ?", chat.MAKER),
+    ("who build you ?\ndid you know about your creater ?", chat.MAKER),     # one reply, not two
+    ("do you know who created this website?", chat.MAKER),
+    ("who owns Verify AI", chat.MAKER),
+    ("are you chatgpt?", chat.MODEL),
+    ("who are you?\nwho made you?", chat.ABOUT + " " + chat.MAKER),
+])
+def test_questions_about_the_site_itself_are_never_searched(monkeypatch, message, reply):
+    no_model(monkeypatch)
+    assert chat.understand(message) == {"kind": "say", "statement": "", "reply": reply}
+
+
+@pytest.mark.parametrize("message", [
+    "who created youtube?", "who founded You Tube?", "Who is the developer of Minecraft?", "who runs NASA?",
+    "Can you see the Great Wall of China from the Moon?", "Did you know that honey never spoils?",
+    "what is this disease called malaria?"])
+def test_ordinary_questions_are_not_taken_for_questions_about_the_site(message):
+    assert chat.about_itself(message) == ""
+
+
+def test_several_statements_are_checked_as_written(monkeypatch):
+    no_model(monkeypatch)
+    text = "Mars has two moons, Phobos and Deimos. Jupiter is the largest planet in the Solar System."
+    assert chat.understand(text) == {"kind": "claim", "statement": text, "reply": ""}
+
+
+def test_a_long_post_with_a_link_is_checked_as_the_post(monkeypatch):
+    no_model(monkeypatch)
+    post = "The Eiffel Tower is in Paris and was completed in 1889. " * 5 + "https://example.com/story"
+    assert chat.understand(post)["statement"] == post
+    assert chat.understand("Is this true? https://example.com/story")["kind"] == "link"

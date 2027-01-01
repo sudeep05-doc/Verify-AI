@@ -91,7 +91,8 @@ need a login return a message asking the user to paste the text instead.
 
 ## Image checks (caption, text and photo)
 
-The Verify page has an **Image** tab: upload, drag in or paste a forwarded photo or a screenshot, and
+The Verify page is one conversation: type a question or a claim, or paste a post or a news link. To check
+an **image**, upload, drag in or paste a forwarded photo or a screenshot, and
 add what the post says. Three things happen (`analyze_image` in `backend/main.py`):
 
 1. **The words.** The caption and the text in the image, read with the free

@@ -113,8 +113,7 @@ export function Footer() {
         <div>
           <h4 className="text-xs font-semibold tracking-widest text-indigo-300 uppercase">Product</h4>
           <ul className="mt-4 space-y-2.5 text-sm">
-            <li><Link className="hover:text-white" to="/verify">Verify text</Link></li>
-            <li><Link className="hover:text-white" to="/chat">Ask in the chat</Link></li>
+            <li><Link className="hover:text-white" to="/verify">Verify</Link></li>
             <li><Link className="hover:text-white" to="/history">History</Link></li>
             <li><Link className="hover:text-white" to="/dashboard">Dashboard</Link></li>
           </ul>

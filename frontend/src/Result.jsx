@@ -269,7 +269,7 @@ function ImageTextCard({ s }) {
       {s.caption && <p className="mt-3 max-h-48 overflow-auto rounded-2xl bg-white/70 p-4 text-[15px] leading-7 whitespace-pre-line text-slate-700 ring-1 ring-line">{s.caption}</p>}
       {s.caption && s.text && <p className="mt-3 text-xs font-semibold text-mut">Words in the image</p>}
       {words && <p className="mt-3 max-h-48 overflow-auto rounded-2xl bg-white/70 p-4 text-[15px] leading-7 whitespace-pre-line text-slate-700 ring-1 ring-line">{s.text || 'No readable words.'}</p>}
-      <p className="mt-3 flex items-start gap-2 text-xs text-mut"><Icon name="alert" className="mt-0.5 h-3.5 w-3.5 shrink-0" />{s.note}{s.text && ' If a word was misread, paste the corrected text in the Text tab.'}</p>
+      <p className="mt-3 flex items-start gap-2 text-xs text-mut"><Icon name="alert" className="mt-0.5 h-3.5 w-3.5 shrink-0" />{s.note}{s.text && ' If a word was misread, send the corrected text as a message.'}</p>
     </div>
   )
 }
@@ -362,7 +362,7 @@ const FILTERS = [
   ['Undecided', c => !['SUPPORTS', 'REFUTES'].includes(c.label)],
 ]
 
-export default function Result({ r }) {
+export default function Result({ r, actions = true }) {
   const [filter, setFilter] = useState('All')
   const wordCount = (r.text || '').trim().split(/\s+/).filter(Boolean).length
   const risk = wordCount >= 60 ? (r.style_risk ?? r.probability) : null
@@ -456,7 +456,7 @@ export default function Result({ r }) {
           )}
         </details>
       )}
-      {r.overall_verdict && <div className="no-print"><ResultActions key={r.id ?? r.result_key} r={r} /></div>}
+      {actions && r.overall_verdict && <div className="no-print"><ResultActions key={r.id ?? r.result_key} r={r} /></div>}
       <p className="flex items-center gap-2 text-sm text-mut">
         <Icon name="alert" className="h-4 w-4 shrink-0" />
         Verify AI checks claims automatically and can make mistakes. For important decisions, open the sources above.
