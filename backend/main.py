@@ -16,6 +16,7 @@ import detector
 import figures
 import measures
 import numbers_asked
+import occasions
 import titles
 import mailer
 import language
@@ -757,7 +758,8 @@ def _outdated(question: str, answer: str) -> bool:
 def answer_question(question: str, drafted: str) -> dict:
     """The answer to a question, in the unit it asks for ("How tall is the Eiffel Tower in feet?")."""
     wanted = measures.unit_asked(question)
-    result = _size_answer(question) or _who_answer(question) or _answer_question(measures.without_unit(question), drafted)
+    result = _size_answer(question) or _who_answer(question) or _own_article_answer(question)
+    result = result or _answer_question(measures.without_unit(question), _not_denied(question, drafted))
     result["question"] = question
     if result.get("reply") and not result.get("said"):
         remark, apart = detector.size_remark(question, result["reply"])
@@ -789,6 +791,34 @@ def _who_answer(question: str) -> dict | None:
     result.update(question=question, reply=answer, said=f"This is how Wikipedia's own article, {page[0]}, introduces them."
                   + (f" It goes on: \u201c{more}\u201d" if more else ""))
     return result
+
+
+def _own_article_answer(question: str) -> dict | None:
+    """When something was launched, opened or founded, and who wrote a book, as the right article says it. The language
+    model remembers the year the Titanic sank, and the director who filmed the book."""
+    try:
+        found = detector.who_wrote(question) or detector.when_it_happened(question)
+    except Exception:  # noqa: BLE001 - the ordinary search still follows
+        logging.getLogger("verifyai").exception("Reading the thing's own article failed")
+        return None
+    if not found or not found[0]:
+        return None
+    answer, given = found[:2]
+    result = analyze_text(answer, given=(None, tuple(given)))
+    if not _confirms(result, question, answer):
+        return None
+    result.update(question=question, reply=answer)
+    return result
+
+
+def _not_denied(question: str, drafted: str) -> str:
+    """The remembered answer, or the bare question when the thing's own article dates this to other years only."""
+    try:
+        found = detector.when_it_happened(question)
+    except Exception:  # noqa: BLE001
+        return drafted
+    said = set(occasions.YEAR.findall(drafted))
+    return question if found and said and not said & found[2] else drafted
 
 
 def _size_answer(question: str) -> dict | None:
