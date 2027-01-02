@@ -249,6 +249,7 @@ FEATURES = {
     "namesakes": True,         # several things share the subject's name: one saying something else is no denial
     "how_long": True,          # "the war lasted 4 years", worked out from the dates in its article
     "look_again": True,        # the judge may say "false" only if the article's closest lines don't lean to "true"
+    "own_article": True,       # still undecided: one line of the subject's own article that both models read the same way
     "judge": True,             # undecided claims: our fine-tuned judge reads the same passages (needs JUDGE_ADDON)
     "figures": True,           # a country's newest population, and its density worked out from it
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
@@ -4755,17 +4756,48 @@ def without_judge():
         _JUDGE_ALLOWED.reset(token)
 
 
-def _closest_lines(claim, item):
+def _closest_lines(claim, item=None, page=None):
     """The opening of this Wikipedia article and its sentences closest in meaning to the claim, from anywhere in it."""
     local = wikilocal.get()
-    page = _page_titled(item["source"].removeprefix("Wikipedia: ")) if local else None
+    page = page or (_page_titled(item["source"].removeprefix("Wikipedia: ")) if local else None)
     text = local.page(page[2]) if page else None
     if not text:
         return []
     sentences = [one for one in _split_evidence_sentences(text[3][:60000]) if 4 <= len(one.split()) <= 60][:400]
-    near = sorted(zip(_similarities(claim, sentences), sentences), reverse=True)[:6]
-    opening = " ".join(sentences[:2])
+    opening, rest = " ".join(sentences[:2]), sentences
+    if item is None:        # with the name in front, "He is ranked third" is about him
+        rest = sentences[2:]
+    named = [f"{page[0]}: {one}" for one in rest] if item is None else rest
+    near = sorted(zip(_similarities(claim, named), rest), reverse=True)[:6]
     return [line for line in [opening, *(sentence for _, sentence in near if sentence not in opening)] if line]
+
+
+LINE_BACKING = 0.5      # how clearly the evidence checker must read the same line the same way
+
+
+def _own_article_line(claim, searched, evidence):
+    """(label, {answer: chance}, passage, quote) from the article about the claim's subject, read from start to end: the found
+    passages are often its opening, and the answer stands further down. Both models must read one and the same line that way.
+    Without that the judge guesses: "Ed and Lorraine Warren were priests", from a line calling them church members."""
+    pages = _second_look_pages(searched, evidence)[:1]
+    lines = _closest_lines(searched, page=pages[0]) if pages and judge.available() else []
+    if not lines:
+        return None
+    title, url = pages[0][:2]
+    chances = judge.look_again(claim, title, lines)
+    answer = max(judge.LABELS, key=chances.get) if chances else None
+    if not chances or chances[answer] < judge.CONFIDENT:
+        return None
+    # "No Way Out was released in 1997": an album of that name says nothing about the film.
+    if answer == "false" and title.endswith(")") and title.casefold() not in claim.casefold():
+        return None
+    score = "entailment" if answer == "true" else "contradiction"
+    read = _nli_batch([f"{title}: {line}" for line in lines], searched)      # the standard model: a second opinion, not our own one
+    backed = sorted((row for row in zip(lines, read) if row[1][score] >= LINE_BACKING), key=lambda row: -row[1][score])
+    line = judge.proving_line(claim, title, [row[0] for row in backed], answer)
+    if line is None:
+        return None
+    return judge.LABELS[answer], chances, _fact_item((title, url), line, dict(dict(backed)[line])), line
 
 
 def _judged(result):
@@ -4777,7 +4809,8 @@ def _judged(result):
     evidence = result["_evidence"]
     found = judge.read(claim, evidence, _split_evidence_sentences)
     if not found:
-        return result
+        found = _own_article_line(claim, result.get("normalized_claim") or claim, evidence) if FEATURES["own_article"] else None
+        return _as_judged(result, evidence, *found) if found else result
     label, chances, deciding, quote = found
     if label == "REFUTES" and FEATURES["look_again"]:
         lines = _closest_lines(claim, deciding)
@@ -4788,6 +4821,11 @@ def _judged(result):
             label, chances, quote = "SUPPORTS", again, judge.clearest_line(claim, deciding["source"].removeprefix("Wikipedia: "), lines)
             evidence = [item for item in evidence if item is not deciding]
             deciding = {**deciding, "snippet": quote}
+    return _as_judged(result, evidence, label, chances, deciding, quote)
+
+
+def _as_judged(result, evidence, label, chances, deciding, quote):
+    """The result with this answer, and the passage it rests on shown first."""
     source = _source_name(deciding["source"])
     because = (f"From what {source} says, this appears to be true." if label == "SUPPORTS"
                else f"From what {source} says, this appears to be false.")

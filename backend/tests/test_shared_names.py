@@ -235,3 +235,45 @@ def test_a_correction_must_be_about_the_whole_name(monkeypatch, wikipedia):
     assert detector._known_myth("The Indian National Congress was founded in India.", []) == []
     found = texts
     assert detector._known_myth("The Indian National Congress was founded in India.", [])[0]["snippet"] == texts[1]
+
+
+# ---- the answer stands further down the article ----
+def read_whole(monkeypatch, wikipedia, line=(0.97, 0.01, 0.02), yes="three daughters", checker=None, pages=WAGNER, claim=CLAIM, name="Honus Wagner"):
+    """The found passage settles nothing; the article's own line is read by the judge (true, false, unknown) and by the checker."""
+    wikipedia(pages, lambda text: (checker or YES) if yes in text else OPEN)
+    monkeypatch.setattr(llm, "can_judge", lambda: True)
+    monkeypatch.setattr(llm, "chances", lambda prompt, words, _: dict(zip(words, line if yes in prompt else (0.05, 0.05, 0.9))))
+    evidence = [item(name, "An opening that settles nothing.", OPEN)]
+    return detector._judged({"_evidence": evidence, "_source_error": False, "claim": claim, "normalized_claim": claim, "label": "NOT ENOUGH INFO",
+                             "confidence": 0.0, "evidence_status": "neutral", "evidence": detector._public_evidence(evidence)})
+
+
+def test_a_line_further_down_the_article_settles_it_and_is_shown(monkeypatch, wikipedia):
+    result = read_whole(monkeypatch, wikipedia)
+    assert (result["label"], result["decided_by"]) == ("SUPPORTS", "judge")
+    assert "three daughters" in result["evidence"][0]["snippet"] and result["evidence"][0]["source"] == "Wikipedia: Honus Wagner"
+
+
+def test_it_can_say_false_too(monkeypatch, wikipedia):
+    assert read_whole(monkeypatch, wikipedia, line=(0.01, 0.97, 0.02), checker=NO)["label"] == "REFUTES"
+
+
+@pytest.mark.parametrize("line, checker", [
+    ((0.97, 0.01, 0.02), OPEN),                                                       # only the judge says so: a guess
+    ((0.97, 0.01, 0.02), NO),                                                         # they disagree
+    ((0.6, 0.1, 0.3), None),                                                          # the judge isn't sure
+])
+def test_both_models_must_read_the_line_the_same_way(monkeypatch, wikipedia, line, checker):
+    assert read_whole(monkeypatch, wikipedia, line=line, checker=checker)["label"] == "NOT ENOUGH INFO"
+
+
+def test_it_can_be_switched_off(monkeypatch, wikipedia):
+    monkeypatch.setitem(detector.FEATURES, "own_article", False)
+    assert read_whole(monkeypatch, wikipedia)["label"] == "NOT ENOUGH INFO"
+
+
+def test_a_namesake_with_a_bracket_cannot_deny(monkeypatch, wikipedia):
+    album = {"No Way Out (album)": "No Way Out is an album by Puff Daddy. It was released in the year 1997 by Bad Boy."}
+    result = read_whole(monkeypatch, wikipedia, line=(0.01, 0.97, 0.02), yes="1997", checker=NO, pages=album,
+                        claim="No Way Out was released in 1987.", name="No Way Out (album)")
+    assert result["label"] == "NOT ENOUGH INFO"

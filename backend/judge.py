@@ -115,6 +115,22 @@ def look_again(claim, title, lines):
         return None
 
 
+def available():
+    return llm.can_judge()
+
+
+def proving_line(claim, title, lines, answer):
+    """The first of these lines that gives this answer when it is read alone, or None."""
+    deadline = time.monotonic() + LOOK_AGAIN_LIMIT
+    try:
+        for line in lines:
+            if _ask(claim, [f"{title}: {line}"], deadline)[answer] >= CONFIDENT:
+                return line
+    except llm.Unavailable:
+        pass      # not proven in time: it stays "Can't tell"
+    return None
+
+
 def clearest_line(claim, title, lines):
     """The line that best shows the claim is right, to quote."""
     try:
