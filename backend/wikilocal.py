@@ -191,6 +191,18 @@ class LocalWikipedia:
         ends = (f" of {last}", f" of the {last}", f" in {last}", f" in the {last}")
         return sorted((title for (title,) in rows if title_key(title).endswith(ends)), key=len)[:limit]
 
+    def matching(self, query, limit=3000):
+        """[(title, url, page id, size)] of the articles whose introduction fits a full-text query such as
+        NEAR("first" "walk" "moon", 16), the longest articles first: those are the well-known ones."""
+        db = self._db()
+        ids = [row[0] for row in db.execute("SELECT rowid FROM search WHERE search MATCH ? LIMIT ?", (query, limit))]
+        rows = []
+        for start in range(0, len(ids), 900):
+            part = ids[start:start + 900]
+            rows += db.execute(f"SELECT id, title, url, length(body) FROM pages WHERE id IN ({','.join('?' * len(part))})", part).fetchall()
+        rows.sort(key=lambda row: -row[3])
+        return [(*self._result(row[:3]), row[3]) for row in rows]
+
     def page(self, page_id):
         """(page_id, title, url, text) or None."""
         try:

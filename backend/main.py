@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import article as articles
+import asking
 import chat
 import detector
 import figures
@@ -705,6 +706,8 @@ def _confirms(result: dict, question: str, answer: str) -> bool:
     for claim in result.get("claims") or []:
         shown.append((claim.get("explanation") or {}).get("why") or "")
         shown += [item.get("snippet") or "" for item in claim.get("evidence") or [] if item.get("stance") == "SUPPORTS"]
+    if not asking.whole_capital(question, shown[1:]) or not asking.same_place(question, answer, shown[1:]):      # "Raman won the Nobel Prize" says nothing of "the first Indian to win"
+        return False
     return not figures.unstated(answer, "\n".join(shown)) and not titles.limited(answer, "\n".join(shown[1:]))
 
 
@@ -728,6 +731,45 @@ def _number_answer(question: str, drafted: str) -> dict | None:
         return None
     result.update(question=question, reply=answer)
     return result
+
+
+def _evidence_answer(question: str) -> dict | None:
+    """The answer as Wikipedia's own sentences give it, found by the question's words alone."""
+    try:
+        found = detector.answering_sentences(question)
+    except Exception:  # noqa: BLE001 - the ordinary search still follows
+        logging.getLogger("verifyai").exception("Looking for a question's sentences failed")
+        return None
+    read = lambda: chat.read_answer(question, [(f"Wikipedia: {page[0]}", sentence) for _, page, sentence, _ in found], most=len(found)) if found else ""
+    answer = read()
+    if answer and asking.kind(question) == "person" and not asking.names_somebody(answer, question):
+        # "No one person discovered oxygen" is no answer to "who": read on without that sentence.
+        said = detector._claim_words(answer)
+        found = [one for one in found if len(said - detector._claim_words(one[2])) > 0.2 * len(said)]
+        answer = read()
+        answer = answer if asking.names_somebody(answer, question) else ""
+    if not answer:
+        return None
+    # The sentences that hold the answer's own words are its proof.
+    new = detector._claim_words(answer) - detector._claim_words(question)
+    proof = sorted(found, key=lambda one: -len(new & detector._claim_words(f"{one[1][0]} {one[2]}")))
+    result = analyze_text(answer, given=(None, tuple(proof)))
+    shown = [item["snippet"] for claim in result.get("claims") or [] for item in claim.get("evidence") or [] if item.get("stance") == "SUPPORTS"]
+    if not _confirms(result, question, answer) or _outdated(question, answer) or not asking.speaks_of(question, shown):
+        return None
+    result.update(question=question, reply=answer)
+    return result
+
+
+def _remembered_answer(question: str, guess: str) -> dict | None:
+    """What the language model remembers, only if a trusted source says the same. The source is the answer's proof."""
+    if not guess or guess == question:
+        return None
+    result = analyze_text(guess)
+    if _confirms(result, question, guess) and not _outdated(question, guess):
+        result.update(question=question, reply=guess)
+        return result
+    return _said_elsewhere(question, guess)
 
 
 def _said_elsewhere(question: str, drafted: str) -> dict | None:
@@ -759,7 +801,7 @@ def answer_question(question: str, drafted: str) -> dict:
     """The answer to a question, in the unit it asks for ("How tall is the Eiffel Tower in feet?")."""
     wanted = measures.unit_asked(question)
     result = _size_answer(question) or _who_answer(question) or _own_article_answer(question)
-    result = result or _answer_question(measures.without_unit(question), _not_denied(question, drafted))
+    result = result or _answer_question(measures.without_unit(question), drafted)
     result["question"] = question
     if result.get("reply") and not result.get("said"):
         remark, apart = detector.size_remark(question, result["reply"])
@@ -843,26 +885,31 @@ def _size_answer(question: str) -> dict | None:
 
 
 def _answer_question(question: str, drafted: str) -> dict:
-    """Check an answer the language model drafted from memory. Unless the evidence confirms it, the
-    draft is dropped: a guess must never be shown, saved or shared as if somebody had claimed it."""
+    """An answer a trusted source gives. What the language model remembers is right only about six times in ten, so it counts
+    only when a source says the same; otherwise the answer is read in the sentences the question's own words find."""
     question = chat.without_opening(question)
     if figures.asked(drafted):      # "how many people live there?" with its country filled in: no answer yet
         question = drafted
-    drafted = known if (known := detector.figure_reply(question, drafted)) else drafted
-    result = analyze_text(drafted) if drafted != question else {}
-    old = drafted if _confirms(result, question, drafted) and _outdated(question, drafted) else None
-    if old or not _confirms(result, question, drafted):
+    known = detector.figure_reply(question, drafted)
+    if not known:
         if answered := _number_answer(question, drafted):
             return answered
-        if answered := _said_elsewhere(question, drafted) if not old else None:
+        guess = _not_denied(question, chat.remembered(question) if drafted == question else drafted)
+        if answered := _remembered_answer(question, guess) or _evidence_answer(question):
             return answered
-        # The model's memory was wrong or empty: let it read the answer in the evidence, and check that.
+        drafted = guess or question
+    remembered = "" if known or drafted == question else drafted
+    drafted = known or drafted
+    result = analyze_text(drafted) if drafted != question else {}
+    if not known:
+        # What was found while checking the guess is read like any other evidence; the guess itself is not an answer.
         found = [item for claim in result.get("claims") or [] for item in claim.get("evidence") or []]
-        about = "" if drafted == question else ", ".join(detector._entity_mentions(drafted)[:2])
-        answer = chat.read_answer(question, _passages_for(question, found, "" if drafted == question else drafted), about)
-        if answer and answer != drafted:
-            drafted, result = answer, analyze_text(answer)
-    if drafted != old and _confirms(result, question, drafted):
+        about = ", ".join(detector._entity_mentions(remembered)[:2]) if remembered else ""
+        drafted = chat.read_answer(question, _passages_for(question, found, remembered), about)
+        result = (result if drafted == remembered else analyze_text(drafted)) if drafted else result
+        if drafted and _confirms(result, question, drafted) and _outdated(question, drafted):
+            return _no_answer(question, result)
+    if drafted and _confirms(result, question, drafted):
         result.update(question=question, reply=drafted)
         year, given = figures.year_asked(question), figures.claimed(drafted) if known else None
         if year and given and given.year and given.year < year:

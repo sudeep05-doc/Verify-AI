@@ -15,7 +15,9 @@ import re
 import detector
 import figures
 import llm
+import asking
 import measures
+import numbers_asked
 import wikilocal
 import reasons
 
@@ -111,6 +113,8 @@ Reply with the question only. If it does not continue the conversation, reply on
 _READ = """Answer the question using ONLY the passages. Reply with ONE short full sentence that names its subject and
 keeps numbers, dates and units exactly as written, for example:
 "When did India become independent?" -> India became independent on 15 August 1947.
+"Which country hosted the 1900 Olympics?", when a passage says they were held in Paris, France -> France hosted the 1900 Olympics.
+If the question says first, second or only, the passage must say so too, about the same thing.
 Never use your own memory. If the passages don't say it, reply only: UNKNOWN"""
 
 _EXPLAIN = """You explain the result of a fact-check to an ordinary person in simple English.
@@ -353,7 +357,7 @@ def understand(message, turns=(), has_result=False):
         kind = "question"       # the model takes "What is gravity?" for small talk
     if kind in ("claim", "question"):
         # "Is ...?" asks about the visitor's own claim; "Who ...?" asks for a fact.
-        kind = "question" if _WH.match(message) else "claim"
+        kind = "question" if _WH.match(message) or re.match(r"^\W*[\w-]+\s+of\s+(?:which|what)\b.*\?", message, re.I) else "claim"
     if kind == "claim":
         earlier = " ".join(turn["text"] for turn in turns[-TURNS:])
         if not (_keeps_the_claim(statement, message, earlier) and _in_order(statement, message)):
@@ -362,7 +366,10 @@ def understand(message, turns=(), has_result=False):
                 return say(REPHRASE)
         return {"kind": "claim", "statement": _with_names(statement, message), "reply": ""}
     if kind == "question":
-        # Without an answer from memory, the evidence itself is searched for one (main.answer_question).
+        # The evidence is searched with the question's own words (main.answer_question), so the model isn't asked what it
+        # remembers, unless "it" has to be filled in from the conversation or several numbers have to be told apart.
+        if not _POINTS_BACK.search(message) and not numbers_asked.parse(message):
+            return {"kind": "question", "statement": message, "reply": "", **({"question": message} if size else {})}
         return {**(_draft_answer(message, before) or (
             say(NO_ANSWER) if _POINTS_BACK.search(message) else {"kind": "question", "statement": message, "reply": ""})),
                 **({"question": message} if size else {})}
@@ -385,10 +392,15 @@ def _draft_answer(question, before):
     return {"kind": "question", "statement": answer, "reply": ""} if answer else None
 
 
-def read_answer(question, passages, about=""):
+def remembered(question):
+    """What the language model remembers, or "": a hint where to look, never an answer."""
+    return (_draft_answer(question, "") or {}).get("statement", "")
+
+
+def read_answer(question, passages, about="", most=5):
     """An answer the model reads in the evidence, or "". Still only something to check: numbers and names
     that are not in the passages are refused here, and the evidence check then decides."""
-    text = "\n".join(f"- {source}: {snippet[:700]}" for source, snippet in passages[:5])
+    text = "\n".join(f"- {source}: {snippet[:700]}" for source, snippet in passages[:most])
     if not text:
         return ""
     about = f"\n(The question is about: {about})" if about and _POINTS_BACK.search(question) else ""
@@ -437,6 +449,8 @@ def _full_answer(question, answer):
         answer = answer[:1].lower() + answer[1:] if not joined else answer
         verb = f"{place.group(4).lower()} " if place.group(4) else ""
         return f"{place.group(3)[:1].upper()}{place.group(3)[1:]} {place.group(2).lower()} {verb}{joined}{answer.rstrip('.')}."
+    if len(answer.split()) <= 6 and (said := asking.in_full(question, answer.rstrip("."))):
+        return said
     verb = re.match(r"^\W*who\s+(?!(?:is|are|was|were|do|does|did|has|have|had)\b)(\w+\s+.+?)\W*$", question, re.I)
     return f"{answer.rstrip('.')} {verb.group(1)}." if verb and len(answer.split()) <= 6 else ""
 
