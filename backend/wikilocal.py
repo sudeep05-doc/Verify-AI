@@ -181,6 +181,15 @@ class LocalWikipedia:
         ).fetchall()
         return [self._result(row) for row in rows]
 
+    def numbered(self, name, limit=40):
+        """Articles titled `name of somewhere`: "Henry III of England", "Henry III of France" for "Henry III"."""
+        key = title_key(name)
+        if not key:
+            return []
+        rows = self._db().execute("SELECT id, title, url FROM pages WHERE title_key >= ? AND title_key < ? LIMIT ?",
+                                  (key + " of ", key + " of!", limit)).fetchall()
+        return [self._result(row) for row in rows]
+
     def about_things_of(self, things, owner, limit=3):
         """Titles such as "States and union territories of India" for ("states", "India"), shortest first."""
         first, last = title_key(things), title_key(owner)

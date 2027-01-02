@@ -243,6 +243,14 @@ for _word, _name in _ALIASES.items():
     _PLACES.setdefault(_word, set()).add(_name)
 _NAMES = {_plain(name): name for name in CONTINENTS} | _ALIASES
 
+_PEOPLES = {_plain(word) for people in PEOPLE.values() for word in people} - set(_NAMES)
+
+
+def only_a_people(name):
+    """"American", "An Indian": a word that describes, not somebody's name."""
+    return re.sub(r"^(?:an?|the)\s+", "", _plain(name)) in _PEOPLES
+
+
 # places: the countries that would make the claim true; region: "Europe" when it names no single country
 Claim = namedtuple("Claim", "subject places region denied plain past")
 Answer = namedtuple("Answer", "holds because")
