@@ -26,6 +26,7 @@ import reasons
 import subjects
 import numbers_asked
 import occasions
+import offices
 import asking
 import oneanswer
 import titles
@@ -1659,6 +1660,105 @@ def _whole_text(page):
     return found[3] if found else ""
 
 
+OFFICE_PAGES = 160
+
+
+@lru_cache(maxsize=256)
+def holder_of(office):
+    """((title, url), sentence) of the one person whose own article says they hold this office now, or None."""
+    local = wikilocal.get()
+    if local is None:
+        return None
+    looked, holders = set(), {}
+    for query in offices.queries(office):
+        for title, url, page_id, size in local.matching(query)[:OFFICE_PAGES]:
+            if page_id in looked or re.match(r"(?:List|Family|Records|Presidency|Premiership|Early life|Electoral history|Political positions|Political career|Public image)\b", title):
+                continue
+            looked.add(page_id)
+            opening = _opening(page_id, 1500)
+            if (subjects.person(opening) or offices.BORN.search(opening[:200])) and not subjects.lists_names(opening):
+                now, sentence = offices.holds(_split_evidence_sentences(opening), office)
+                if now:
+                    holders[title] = ((title, url), sentence, size, now)
+    sure = max((one[3] for one in holders.values()), default=0)
+    best = sorted((one for one in holders.values() if one[3] == sure), key=lambda one: -one[2])
+    # Two articles that both say "since": one was not brought up to date, and nobody can tell which.
+    return best[0][:2] if len(best) == 1 or (best and best[0][2] > 4 * best[1][2]) else None
+
+
+def _says_it_today(item, office, days=365):
+    """Does this passage say who holds the office now: a record, this year's news, or an article's "since" or "current"?"""
+    if item["source"].startswith("Wikidata:"):
+        return True
+    if _is_wikipedia(item):
+        return offices.now_said(item["snippet"], office)
+    try:
+        recent = (date.today() - datetime.fromisoformat(item.get("_published") or "").date()).days <= days
+    except (TypeError, ValueError):
+        return False
+    return recent and not offices.LEFT.search(item["snippet"])
+
+
+def _holds_office(claim, evidence):
+    """"Jeff Bezos is the CEO of Amazon": his own article calls him the former one, whatever an old report says."""
+    # A news article of 2015 is not wrong because somebody else holds the office today.
+    asked = offices.claimed(claim) if wikilocal.get() is not None and not _NEWS_MODE.get() else None
+    if not asked:
+        return evidence
+    who, office = asked
+    meant = name_meant(who)[0]
+    page = _page_titled(meant[0] if isinstance(meant, tuple) else meant or who) or _page_titled(who)
+    opening = _opening(page[2], 1500) if page else ""
+    now, sentence = offices.holds(_split_evidence_sentences(opening), office) if subjects.person(opening) or offices.BORN.search(opening[:200]) else (None, "")
+    if now is None and (other := holder_of(office)) and not subjects.words(who) & subjects.words(other[0][0]):
+        now, page, sentence = False, other[0], other[1]
+    if now is None:
+        # "Twitter names Jack Dorsey as new CEO" was true on the day it was printed.
+        # One headline is not enough either: news sites put today's date on old stories.
+        sides = [item for item in evidence if item["_scores"]["entailment"] >= BLOCKING_STANCE]
+        today = [item for item in sides if _says_it_today(item, office)]
+        press = {item["source"] for item in today if item["source"].startswith(("News:", "GDELT:"))}
+        if len(press) == 1 and len(today) == sum(item["source"] in press for item in today):
+            today = []
+        return [_silenced(item) if item in sides and item not in today else item for item in evidence]
+    sure = {"entailment": OFFICE_SURE if now else 0.0, "neutral": round(1 - OFFICE_SURE, 4), "contradiction": 0.0 if now else OFFICE_SURE}
+    against = "contradiction" if now else "entailment"
+    # News from after our copy of Wikipedia was made may know better, but not "the head of state is Charles III" about a prime minister.
+    newer = lambda item: item.get("_fresh") and re.search(rf"\b(?:{office.pattern})\b", item["snippet"], re.I)
+    kept = [item if now and newer(item) else _silenced(item) if item["_scores"][against] >= BLOCKING_STANCE else item
+            for item in evidence if item["snippet"] != sentence]
+    return [_fact_item(page[:2], sentence, sure)] + kept
+
+
+def _own_article_says(claim, evidence):
+    """"The Titanic was launched in 1912": its own article says 31 May 1911. Only a clear answer to the very thing claimed counts."""
+    if wikilocal.get() is None or _NEWS_MODE.get():
+        return evidence
+    if dated := occasions.dated_claim(claim):
+        found = when_it_happened(dated[0])
+        if not found or not found[0]:
+            return evidence
+        agrees = found[2] == {dated[1]}
+        if dated[1] in found[2]:
+            claimed, known = occasions.day_of(claim), occasions.day_of(found[0])
+            if not agrees or claimed and not known:
+                return evidence
+            agrees = not claimed or claimed == known        # "on May 27, 1931" is not "on December 27, 1931"
+    elif written := occasions.written_claim(claim):
+        found = who_wrote(written[0])
+        who = subjects.words(written[1])
+        agrees = False
+        if not found or not who or any(who & subjects.words(text) for text in (found[0].split(" was written by ")[-1], found[1][0][2])):
+            return evidence
+    else:
+        return evidence
+    _, page, sentence, _ = found[1][0]
+    sure = {"entailment": OFFICE_SURE if agrees else 0.0, "neutral": round(1 - OFFICE_SURE, 4), "contradiction": 0.0 if agrees else OFFICE_SURE}
+    return [_fact_item(page, sentence, sure)] + [
+        _silenced(item) if item["_scores"]["contradiction" if agrees else "entailment"] >= BLOCKING_STANCE else item for item in evidence if item["snippet"] != sentence]
+
+
+OFFICE_SURE = 0.97
 ANSWER_PAGES, ANSWER_SENTENCES = 14, 7
 
 
@@ -3038,6 +3138,7 @@ def _score_passages(claim, retrieved):
             "_scores": scores,
             "_primary": item.get("_primary", False),
             "_fresh": item.get("_fresh", False),
+            "_published": item.get("_published", ""),
             "_title": item.get("_title", ""),
         })
     return evidence
@@ -4307,6 +4408,7 @@ def _check_claim(claim):
     evidence, web_failed = _with_web_evidence(normalized_claim, evidence)
     evidence = _titled_right(normalized_claim, evidence)
     evidence = _with_given(normalized_claim, _first_in_the_world(normalized_claim, evidence))
+    evidence = _own_article_says(normalized_claim, _holds_office(normalized_claim, evidence))
     evidence = _country_figures(normalized_claim, _citizenship(normalized_claim, _without_odd_headlines(normalized_claim, evidence)))
     evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)

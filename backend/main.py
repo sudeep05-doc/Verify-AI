@@ -18,6 +18,7 @@ import figures
 import measures
 import numbers_asked
 import occasions
+import offices
 import titles
 import mailer
 import language
@@ -800,8 +801,11 @@ def _outdated(question: str, answer: str) -> bool:
 def answer_question(question: str, drafted: str) -> dict:
     """The answer to a question, in the unit it asks for ("How tall is the Eiffel Tower in feet?")."""
     wanted = measures.unit_asked(question)
-    result = _size_answer(question) or _who_answer(question) or _own_article_answer(question)
+    result = _size_answer(question) or _holder_answer(question) or _who_answer(question) or _own_article_answer(question)
     result = result or _answer_question(measures.without_unit(question), drafted)
+    if result.get("reply") and (office := offices.asked(question)) and not _says_it_now(result, office):
+        result = _no_answer(question, result, "We found reports about this, but none that shows who holds the position now. "
+                                              "An old report could name somebody who has left, so we'd rather not guess.")
     result["question"] = question
     if result.get("reply") and not result.get("said"):
         remark, apart = detector.size_remark(question, result["reply"])
@@ -812,6 +816,42 @@ def answer_question(question: str, drafted: str) -> dict:
             result["note"] = remark
     if result.get("reply") and wanted and (said := measures.converted(result["reply"], wanted)):
         result["reply"], result["note"] = said[0], " ".join(filter(None, (said[1], result.get("note"))))
+    return result
+
+
+def _says_it_now(result: dict, office) -> bool:
+    """Is the holder of an office proved by the person's own article or by Wikidata's record, and not by a report of any age?"""
+    words = lambda text: {word.casefold() for word in re.findall(r"[^\W\d_]{3,}", text or "")}
+    who = words(result.get("reply")) - words(offices.title_of(office)) - words(office.pattern)
+    for claim in result.get("claims") or []:
+        for item in claim.get("evidence") or []:
+            source, snippet = item["source"], item.get("snippet") or ""
+            if item.get("stance") != "SUPPORTS" or not who & words(snippet):
+                continue
+            if source.startswith("Wikidata:"):
+                return True
+            # its own article: "Sheikh Hasina", not "Prime Minister of Bangladesh" or "Mindy Grossman"
+            if source.startswith("Wikipedia: ") and who & words(source[11:]) and offices.holds(detector._split_evidence_sentences(snippet), office)[0]:
+                return True
+    return False
+
+
+def _holder_answer(question: str) -> dict | None:
+    """Who holds an office now, as that person's own article says it. Old reports and the language model remember others."""
+    try:
+        office = offices.asked(question)
+        found = detector.holder_of(office) if office else None
+    except Exception:  # noqa: BLE001 - the ordinary search still follows
+        logging.getLogger("verifyai").exception("Looking up an office failed")
+        return None
+    if not found:
+        return None
+    page, sentence = found
+    answer = f"{re.sub(r' [(].*[)]$', '', page[0])} is {offices.title_of(office)}."
+    result = analyze_text(answer, given=(None, ((3.0, page, sentence, None),)))
+    if not _confirms(result, question, answer):
+        return None
+    result.update(question=question, reply=answer)
     return result
 
 

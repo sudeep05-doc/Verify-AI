@@ -122,3 +122,45 @@ def test_the_article_is_read_before_the_memory(monkeypatch):
     assert told["reply"] == "The Titanic was launched on 31 May 1911." and seen == ["The Titanic was launched on 31 May 1911."]
     assert main._not_denied("When was the Titanic launched?", "The Titanic was launched in 1912.") == "When was the Titanic launched?"
     assert main._not_denied("When was the Titanic launched?", "The Titanic was launched in May 1911.") == "The Titanic was launched in May 1911."
+
+
+@pytest.mark.parametrize("claim, question, year", [
+    ("The Titanic was launched in 1912.", "when was The Titanic launched?", "1912"),
+    ("The Titanic sank on 15 April 1913.", "when did The Titanic sink?", "1913"),
+    ("Mahatma Gandhi died in 1950.", "when did Mahatma Gandhi die?", "1950"),
+    ("Albert Einstein was born on March 14, 1885.", "when was Albert Einstein born?", "1885"),
+    ("The Titanic was launched in Belfast.", None, None),
+    ("The ship was launched by the queen in 1912 and sank in 1915.", None, None),
+])
+def test_a_claim_with_a_date_asks_its_own_article(claim, question, year):
+    assert occasions.dated_claim(claim) == ((question, year) if question else None)
+
+
+@pytest.mark.parametrize("claim, asked", [
+    ("Hamlet was written by Christopher Marlowe.", ("who wrote Hamlet?", "Christopher Marlowe")),
+    ("Charles Dickens wrote Pride and Prejudice.", ("who wrote Pride and Prejudice?", "Charles Dickens")),
+    ("Charles Dickens wrote many novels.", None),
+    ("Charles Dickens wrote his first novel in 1836.", None),
+])
+def test_a_claim_about_an_author_asks_who_wrote_it(claim, asked):
+    assert occasions.written_claim(claim) == asked
+
+
+def test_the_second_sentence_may_name_the_author():
+    sentences = ['"Vande Mataram" is a poem that was adopted as the national song of the Republic of India in 1950.',
+                 "It was written in Bengali by Bankim Chandra Chatterjee in the 1870s, and was first published in 1882."]
+    assert occasions.written_work(sentences[0])
+    assert occasions.author(sentences, "Vande Mataram", True)[0] == "Bankim Chandra Chatterjee"
+    assert occasions.work_asked("who wrote the national song Vande Mataram?") == "Vande Mataram"
+
+
+def test_a_full_date_is_compared_in_full(monkeypatch):
+    import detector
+    said = "Winfield Scott Moore III (December 27, 1931 \u2013 June 28, 2016) was an American guitarist."
+    monkeypatch.setattr(detector.wikilocal, "get", lambda: object())
+    monkeypatch.setattr(detector, "when_it_happened", lambda question: ("Scotty Moore was born on 27 December 1931.", [(3.0, ("Scotty Moore", "u"), said, None)], {"1931"}))
+    stance = lambda claim: detector._own_article_says(claim, [])[0]["stance"]
+    assert stance("Scotty Moore was born on December 27, 1931.") == "SUPPORTS"
+    assert stance("Scotty Moore was born in 1931.") == "SUPPORTS"
+    assert stance("Scotty Moore was born on May 27, 1931.") == "REFUTES"
+    assert stance("Scotty Moore was born in 1940.") == "REFUTES"

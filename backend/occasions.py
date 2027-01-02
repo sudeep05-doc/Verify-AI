@@ -149,6 +149,7 @@ _NAME = r"(?:[A-Z]\.\s?)*[A-Z][\w'\u2019-]*[a-z](?:\s+(?:(?:de|van|von|der|la|le
 _WRITER = r"(?:author|writer|novelist|poet|playwright|dramatist|journalist|screenwriter|essayist|philosopher|historian|economist|politician|physicist|scientist)(?:ess)?"
 _ROLE = rf"(?:(?:the\s+)?(?:[\w-]+\s+){{0,5}}?{_WRITER}(?:\s*(?:,|and|&)\s*(?:[a-z-]+\s+)?{_WRITER})*,?\s+)?"
 _BY = re.compile(rf"\b(?i:{_BOOK})\b(?P<title>[^.;]{{0,80}}?)\bby\s+{_ROLE}(?P<name>{_NAME})(?!\s+(?:[a-z-]+\s+)?{_WRITER})")
+_IT_WAS_WRITTEN = re.compile(rf"^(?:It|The\s+{_BOOK})\s+was\s+(?:\w+ly\s+)?(?:written|composed|authored)\s+(?:in\s+[A-Z]\w+\s+)?by\s+{_ROLE}(?P<name>{_NAME})")
 _A_PEOPLE = re.compile(r"^[A-Z]\w+(?:ians?|ish|ese|eans?)$")
 _OWNED = re.compile(rf"(?P<name>{_NAME})(?:'s|\u2019s|'|\u2019)\s+(?:(?:\d{{4}}|[A-Z]?[a-z-]+)\s+){{0,5}}?(?i:{_BOOK})\b(?P<title>[^.;]{{0,60}})")
 _BASED = re.compile(r"\b(?:based\s+(?:up)?on|adapt(?:ed|ation)|derived\s+from)\b", re.I)
@@ -157,11 +158,13 @@ _BASED = re.compile(r"\b(?:based\s+(?:up)?on|adapt(?:ed|ation)|derived\s+from)\b
 def written_work(opening):
     """Is this the article of something written: "Macbeth is a tragedy", "The Ramayana is an epic"?"""
     called = re.search(r"\b(?:is|was|are)\s+(.{0,140})", opening, re.S)
-    return bool(called) and bool(re.search(rf"\b{_BOOK}\b", called.group(1), re.I)) and not _SCREEN.search(called.group(1))
+    kind = re.split(r"\s(?:that|which|who|when)\b", called.group(1))[0] if called else ""     # "a poem that was adopted as the national song"
+    return bool(re.search(rf"\b{_BOOK}\b", kind, re.I)) and not _SCREEN.search(kind)
 
 
 def work_asked(question):
     """The title in "who wrote Hamlet?", without "the novel", or ""."""
+    question = re.sub(r"\bthe\s+national\s+(?:song|anthem)\s+(?=[A-Z\"'\u201c])", "", question)
     if _SCREEN.search(question):
         return ""
     for pattern in _AUTHOR_ASKED:
@@ -180,6 +183,9 @@ def author(sentences, work, book):
     """(name, sentence): who wrote the work. book: these are the sentences of the book's own article; otherwise only
     "based on the novel by ..." or a first sentence that calls the work a book counts."""
     for place, sentence in enumerate(sentences):
+        said = _IT_WAS_WRITTEN.match(sentence) if book and 0 < place < 3 else None
+        if said and not _A_PEOPLE.match(said["name"].strip()):
+            return said["name"].strip(), sentence
         based = _BASED.search(sentence)
         for pattern in (_BY, _OWNED):
             said = pattern.search(sentence, based.start() if based else 0)
@@ -215,3 +221,37 @@ def life_date(opening, said):
         return date if whole else ""
     born = _BORN.search(opening[:400]) if said == "was born" else None
     return born["born"].strip() if born else ""
+
+
+_DATED_CLAIM = re.compile(rf"^(?P<thing>.+?)\s+(?:(?P<was>was|were)\s+(?:first\s+|officially\s+)?(?P<done>launched|opened|inaugurated|completed|founded|established|formed|born|nationali[sz]ed|sunk)"
+                          rf"|(?P<did>sank|died|opened))\s+(?:in|on)\s+(?:the\s+year\s+)?{_DATE.pattern}[.!]*$")
+_WRITTEN_CLAIM = re.compile(r"^(?P<work>.+?)\s+(?:was|is)\s+(?:a\s+\w+\s+)?written\s+by\s+(?P<who>[^,;]+?)[.!]*$")
+_WROTE_CLAIM = re.compile(r"^(?P<who>[A-Z][\w.'\u2019 -]+?)\s+(?:wrote|is\s+the\s+author\s+of)\s+(?P<work>[^,;]+?)[.!]*$")
+
+
+def dated_claim(claim):
+    """("when was the Titanic launched?", "1912") for "The Titanic was launched in 1912.", or None."""
+    found = _DATED_CLAIM.match(claim)
+    if not found or YEAR.search(found["thing"]) and re.search(r"\b(?:was|were|and)\b", found["thing"]):      # two events in one sentence
+        return None
+    if found["did"]:
+        question = f"when was {found['thing']} opened?" if found["did"] == "opened" else f"when did {found['thing']} {'sink' if found['did'] == 'sank' else 'die'}?"
+    else:
+        question = f"when did {found['thing']} sink?" if found["done"] == "sunk" else f"when {found['was']} {found['thing']} {found['done']}?"
+    return question, found["year"]
+
+
+def written_claim(claim):
+    """("who wrote Hamlet?", "Christopher Marlowe") for "Hamlet was written by Christopher Marlowe.", or None."""
+    found = _WRITTEN_CLAIM.match(claim) or _WROTE_CLAIM.match(claim)
+    return (f"who wrote {found['work']}?", found["who"]) if found and not re.search(r"\b(?:and|an?|many|his|her|their)\b", found["who"] + " " + found["work"][:4], re.I) else None
+
+
+_DAY = re.compile(r"\b(?:(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?)?(January|February|March|April|May|June|July|August|September|October|November|December)(?:\s+(\d{1,2})(?:st|nd|rd|th)?)?,?\s+\d{4}\b")
+
+
+def day_of(text):
+    """("27", "May") for "on May 27, 1931" and "on 27 May 1931"; None without a day."""
+    found = _DAY.search(text)
+    day = found and (found[1] or found[3])
+    return (day.lstrip("0"), found[2]) if day else None
