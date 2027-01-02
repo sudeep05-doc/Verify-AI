@@ -21,6 +21,7 @@ import citizenship
 import counts
 import figures
 import judge
+import lasting
 import measures
 import reasons
 import subjects
@@ -245,6 +246,9 @@ FEATURES = {
     "one_answer": True,        # who painted / won / was first, and "X is taller than Y", from the other thing's article
     "citizenship": True,       # "Elon Musk is a European citizen" compared with the countries on record
     "exact_subject": True,     # "PM Modi" is Narendra Modi: films, copies and other people of that name are left out
+    "namesakes": True,         # several things share the subject's name: one saying something else is no denial
+    "how_long": True,          # "the war lasted 4 years", worked out from the dates in its article
+    "look_again": True,        # the judge may say "false" only if the article's closest lines don't lean to "true"
     "judge": True,             # undecided claims: our fine-tuned judge reads the same passages (needs JUDGE_ADDON)
     "figures": True,           # a country's newest population, and its density worked out from it
     # Phase 1 experiments: helped the tuning claims, gave no held-out gain (Dec 2026), so off by default.
@@ -562,7 +566,8 @@ def _claims_with_topics(text):
             continue
         if topic:
             sentence = _resolve_leading_pronoun(sentence, topic)
-        topic = _sentence_topic(sentence) or topic or _build_entity_only_query(sentence)
+        opened = _sentence_topic(sentence)
+        topic = ("" if FEATURES["namesakes"] and citizenship.only_a_people(opened) else opened) or topic or _named_subject(sentence)
         for claim in _split_atomic_claims(sentence):
             if (not claim or claim.endswith("?") or _is_opinion(claim) or _too_thin(claim)
                     or _not_a_statement(claim)):
@@ -667,6 +672,14 @@ def _build_entity_only_query(claim):
     return _clean_entity(entities[0]) if entities else ""
 
 
+def _named_subject(claim):
+    """The first name in the claim. "An American punk rock band made Kerplunk" is about Kerplunk: "American" only describes."""
+    names = [_clean_entity(name) for name in _entity_mentions(claim)]
+    if FEATURES["namesakes"] and len(names) > 1 and re.match(r"an?\s", claim, re.I) and citizenship.only_a_people(names[0]):
+        return next((name for name in names[1:] if not citizenship.only_a_people(name)), names[0])
+    return names[0] if names else ""
+
+
 def _complete_claim_clause(clause, source):
     clause = clause.strip(" ,;")
     if clause and source.rstrip().endswith((".", "!", "?")) and clause[-1] not in ".!?":
@@ -750,7 +763,9 @@ def _split_atomic_claims(sentence):
     subject = _build_entity_only_query(sentence)
     sentence = _keep_title_brackets(sentence)
     alias = _SUBJECT_ALIAS.match(sentence)
-    if alias:
+    # "Make It or Break It ended in May 14th, 2012": that "or" belongs to the name, and what follows it is the claim itself.
+    if alias and (not FEATURES["namesakes"] or re.match(r"\s*,", sentence[alias.end("subject"):]) or not re.search(r"\d|\b(?:in|on|at|by|for|to)\b|\w{3}ed\b", alias["alias"])
+                  and not _CLAUSE_PREDICATE.search(alias["alias"])):
         # Keep "DNA is a molecule ..." instead of the fragment "DNA, or deoxyribonucleic acid".
         sentence = f"{alias.group('subject').strip()} {sentence[alias.end():]}"
     # Keep ", known as X," inside its clause instead of splitting at the next comma.
@@ -1011,6 +1026,10 @@ def _part_of_longer_name(claim, name):
     return bool(word) and word.group(1).casefold() not in _COMMON_SENTENCE_STARTS | _QUERY_STOPWORDS
 
 
+_BARE_KINDS = {"records", "university", "college", "school", "company", "corporation", "institute", "hospital", "airport", "station", "bank",
+               "museum", "church", "party", "league", "association", "foundation", "studios", "pictures", "entertainment", "group", "club"}
+
+
 def normalize_claim(claim):
     """Clean common honorifics and resolve proper names using Wikipedia search."""
     normalized = _HONORIFIC_PREFIX.sub("", claim)
@@ -1018,6 +1037,8 @@ def normalize_claim(claim):
     normalized = _capitalized_event(re.sub(r"\s+", " ", normalized).strip())
 
     for mention in _entity_mentions(normalized)[:2]:
+        if FEATURES["namesakes"] and mention.strip().casefold() in _BARE_KINDS:
+            continue    # "asylum Records" is not short for "Madhouse Records"
         # A name with its own article is never replaced below, so it needs no (slow) search.
         if (known := wikilocal.get()) and known.has_title(re.sub(r"^the\s+", "", mention.strip(), flags=re.I)):
             continue
@@ -1758,6 +1779,81 @@ def _own_article_says(claim, evidence):
         _silenced(item) if item["_scores"]["contradiction" if agrees else "entailment"] >= BLOCKING_STANCE else item for item in evidence if item["snippet"] != sentence]
 
 
+def _how_long(claim, evidence):
+    """"The American Civil War lasted 4 years", worked out from "(April 12, 1861 – May 26, 1865)" in its own article."""
+    said = lasting.claimed(claim) if FEATURES["how_long"] and wikilocal.get() is not None and not _NEWS_MODE.get() else None
+    name = re.sub(r"^the\s+", "", said[0], flags=re.I) if said else ""
+    page = next((page for called in (name, name.replace("-", "\u2013"), said[0]) if (page := _page_titled(called))), None) if said else None
+    if not page:
+        return evidence
+    sentences = _split_evidence_sentences(_opening(page[2], 1500))
+    known = lasting.span(sentences, page[0]) if lasting.an_event(page[0], sentences) else None
+    agrees = lasting.agrees(said, known[0]) if known else None
+    if agrees is None:
+        return evidence
+    against = "contradiction" if agrees else "entailment"
+    sure = {"entailment": OFFICE_SURE if agrees else 0.0, "neutral": round(1 - OFFICE_SURE, 4), "contradiction": 0.0 if agrees else OFFICE_SURE}
+    return [_fact_item(page[:2], known[1], sure)] + [_silenced(item) if item["_scores"][against] >= BLOCKING_STANCE else item
+                                                     for item in evidence if item["snippet"] != known[1]]
+
+
+_REGNAL = re.compile(r"\b[IVX]+$")
+NAMESAKES, NAMESAKES_READ, NAMESAKE_SENTENCES = 80, 12, 2
+
+
+def _namesakes(subject):
+    """Every article the claim's subject may mean: "Lost (film)", "Lost (TV series)" ... or "Henry III of England" and the others."""
+    local = wikilocal.get()
+    name = re.sub(r"\s*\([^()]*\)$", "", subject or "")
+    if not name or local is None or not hasattr(local, "numbered"):
+        return []
+    found = [*local.variants(name, NAMESAKES), *(local.numbered(name) if _REGNAL.search(name) else ())]
+    return [page for page in found if not _DISAMBIGUATION.search(page[0])]
+
+
+def _any_of_that_name(claim, evidence):
+    """"Lost is an American drama": a song called "Lost" is no denial while a series called "Lost" is one. When several things
+    share the subject's name and none of them has confirmed the claim, the openings of all of them are read."""
+    if not FEATURES["namesakes"] or wikilocal.get() is None or _NEWS_MODE.get():
+        return evidence
+    label = _aggregate_stance([item["_scores"] for item in evidence])[0] if evidence else "NOT ENOUGH INFO"
+    subject = _wikipedia_subject(claim, _TOPIC.get())
+    # "Paul Nicholls is not an actor": a horse trainer of that name doesn't show it, the actor does.
+    if label == "SUPPORTS" or not subject or subject.endswith(")") or _NEGATED.search(claim):
+        return evidence
+    family = _namesakes(subject)
+    # Its own article says no: this is not about a shared name.
+    if len(family) < 2 or any(item.get("_title") == subject and item["_scores"]["contradiction"] >= BLOCKING_STANCE for item in evidence):
+        return evidence
+    rows = []
+    for title, url, page_id in family:
+        sentences = _split_evidence_sentences(_opening(page_id, 900))
+        if sentences and not subjects.lists_names(sentences[0]):
+            rows += [(title, url, _resolve_lead_pronouns(sentence, title)) for sentence in sentences[:NAMESAKE_SENTENCES]]
+    if not rows:
+        return evidence
+    nearest = sorted(zip(_similarities(claim, [f"{row[0]}. {row[2]}" for row in rows]), range(len(rows))), reverse=True)[:NAMESAKES_READ]
+    rows = [rows[index] for _, index in nearest]
+    hypothesis, premises = _same_number_style(claim), [_same_number_style(row[2]) for row in rows]
+    first = _scored_as({"source": "Wikipedia"}, _nli_batch, premises, hypothesis)
+    second = _nli_batch(premises, hypothesis)
+    level, number = max((min(a["entailment"], b["entailment"]), -index) for index, (a, b) in enumerate(zip(first, second)))
+    title, url, sentence = rows[-number]
+    others = {page[0] for page in family if page[0] != title}
+    if level < NAMESAKE_SURE:
+        if level < NAMESAKE_LEANS:
+            return evidence
+        # Nearly a yes: the series "Lost" was made in America. The song of that name can't be the denial.
+        return [_fact_item((title, url), sentence, dict(first[-number]))] + [item for item in evidence if item.get("_title") not in others]
+    checked = _score_passages(claim, [{"source": f"Wikipedia: {title}", "url": url, "snippet": sentence, "_title": title, "_claim": "",
+                                       "_rating": "", "_primary": True}])[0]["_scores"]
+    if checked["entailment"] < STRONG_STANCE:
+        return evidence         # the number, date or direction in it is another one
+    return [_fact_item((title, url), sentence, dict(first[-number]))] + [
+        _silenced(item) if item["_scores"]["contradiction"] >= BLOCKING_STANCE else item for item in evidence if item["snippet"] != sentence]
+
+
+NAMESAKE_SURE, NAMESAKE_LEANS = 0.8, 0.35
 OFFICE_SURE = 0.97
 ANSWER_PAGES, ANSWER_SENTENCES = 14, 7
 
@@ -2166,7 +2262,9 @@ def _opening_title(claim):
             continue    # "A song is on Overexposed" is about Overexposed
         for form in _name_forms(name):
             if local.has_title(form):
-                return form
+                # "No Strings Attached came out ...": "No Strings Attached (film)" is meant, not "No Strings".
+                longer = len(re.sub(r"^(?:the|an?)\s+", "", bracketed, flags=re.I).split()) > len(core)
+                return bracketed if longer and FEATURES["namesakes"] else form
             # "Halsey" has no article of its own, only "Halsey (singer)" and others.
             if not bracketed and form[:1].isupper() and _bracketed_titles(form):
                 bracketed = form
@@ -2388,7 +2486,7 @@ def _wikipedia_subject(claim, topic):
             return titled
         return topic
     # "Octopuses have three hearts": a common noun opening the sentence is the subject.
-    subject = _build_entity_only_query(claim) or (
+    subject = _named_subject(claim) or (
         _singular(match.group(1)).capitalize() if (match := _LEADING_NOUN.match(claim)) else "")
     # An exact article title written in the claim beats a guessed subject ("II", "Make It")
     # when it contains it or comes first; "Jupiter ... the Solar System" keeps "Jupiter".
@@ -3411,9 +3509,12 @@ def _known_myth(claim, evidence):
     # A correction found only through other forms of the words must be about the same thing: "originating from the working
     # class, many were Indian" is not about Diwali.
     subject = next((_stem(word) for word in re.findall(r"[a-z0-9]+", claim.casefold()) if _stem(word) in words), "")
+    # "The Indian National Congress was founded in India" is not about "West Indian ... National Front".
+    name = re.match(r"(?:The\s+)?((?:[A-Z]\w{3,}\s+){2,}[A-Z]\w{3,})\b", claim) if FEATURES["namesakes"] else None
+    called = {_stem(word) for word in name[1].casefold().split()} if name else set()
     rows = sorted(((common / len(words), -len(theirs), sentence, page) for sentence, theirs, page in _corrections()
                    if (common := beliefs.shared(words, theirs)) >= shared
-                   and (len(words & theirs) >= shared or beliefs.shared({subject}, theirs))), key=lambda row: row[:2], reverse=True)[:MYTH_SENTENCES]
+                   and (len(words & theirs) >= shared or beliefs.shared({subject}, theirs)) and called <= theirs), key=lambda row: row[:2], reverse=True)[:MYTH_SENTENCES]
     if not rows:
         return evidence
     hypothesis, premises = _same_number_style(claim), [_same_number_style(row[2]) for row in rows]
@@ -4409,6 +4510,7 @@ def _check_claim(claim):
     evidence = _titled_right(normalized_claim, evidence)
     evidence = _with_given(normalized_claim, _first_in_the_world(normalized_claim, evidence))
     evidence = _own_article_says(normalized_claim, _holds_office(normalized_claim, evidence))
+    evidence = _how_long(normalized_claim, _any_of_that_name(normalized_claim, evidence))
     evidence = _country_figures(normalized_claim, _citizenship(normalized_claim, _without_odd_headlines(normalized_claim, evidence)))
     evidence = _story_gate(normalized_claim, evidence)
     source_error = source_error or (web_failed and not evidence)
@@ -4653,6 +4755,19 @@ def without_judge():
         _JUDGE_ALLOWED.reset(token)
 
 
+def _closest_lines(claim, item):
+    """The opening of this Wikipedia article and its sentences closest in meaning to the claim, from anywhere in it."""
+    local = wikilocal.get()
+    page = _page_titled(item["source"].removeprefix("Wikipedia: ")) if local else None
+    text = local.page(page[2]) if page else None
+    if not text:
+        return []
+    sentences = [one for one in _split_evidence_sentences(text[3][:60000]) if 4 <= len(one.split()) <= 60][:400]
+    near = sorted(zip(_similarities(claim, sentences), sentences), reverse=True)[:6]
+    opening = " ".join(sentences[:2])
+    return [line for line in [opening, *(sentence for _, sentence in near if sentence not in opening)] if line]
+
+
 def _judged(result):
     """An undecided claim, read once more by our fine-tuned judge (judge.py). It sees only the evidence already found."""
     claim = result["claim"]      # in the writer's words: the search form may have filled in the wrong name
@@ -4664,6 +4779,15 @@ def _judged(result):
     if not found:
         return result
     label, chances, deciding, quote = found
+    if label == "REFUTES" and FEATURES["look_again"]:
+        lines = _closest_lines(claim, deciding)
+        again = judge.look_again(claim, deciding["source"].removeprefix("Wikipedia: "), lines)
+        if again and again["true"] >= again["false"]:       # the article itself leans the other way
+            if again["true"] < judge.CONFIDENT:
+                return result
+            label, chances, quote = "SUPPORTS", again, judge.clearest_line(claim, deciding["source"].removeprefix("Wikipedia: "), lines)
+            evidence = [item for item in evidence if item is not deciding]
+            deciding = {**deciding, "snippet": quote}
     source = _source_name(deciding["source"])
     because = (f"From what {source} says, this appears to be true." if label == "SUPPORTS"
                else f"From what {source} says, this appears to be false.")

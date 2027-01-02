@@ -20,6 +20,7 @@ import llm
 CONFIDENT = 0.7          # fixed before the trial
 MAX_PASSAGES = 5
 TIME_LIMIT = 20          # seconds for one claim, waiting for other visitors included; then it stays "Can't tell"
+LOOK_AGAIN_LIMIT = 8      # seconds for reading the article's closest lines before saying "false"
 ANSWERS = ("true", "false", "unknown")
 LABELS = {"true": "SUPPORTS", "false": "REFUTES"}
 SYSTEM = (      # word for word as in training
@@ -100,3 +101,23 @@ def read(claim, evidence, sentences_of):
     if answer not in LABELS or chances[answer] < CONFIDENT:
         return None
     return (LABELS[answer], chances, *_shown(claim, passages, answer, sentences_of, deadline))
+
+
+def look_again(claim, title, lines):
+    """The same question asked of an article's own lines closest to the claim: {answer: chance}, or None when it can't be asked.
+    A "false" given because a few sentences don't mention something is taken back when these say it ("Honus Wagner had three
+    children")."""
+    if not lines or not llm.can_judge():
+        return None
+    try:
+        return _ask(claim, [f"{title}: {line}" for line in lines], time.monotonic() + LOOK_AGAIN_LIMIT)
+    except llm.Unavailable:
+        return None
+
+
+def clearest_line(claim, title, lines):
+    """The line that best shows the claim is right, to quote."""
+    try:
+        return lines[_clearest(claim, [f"{title}: {line}" for line in lines], "true", CONFIDENT, time.monotonic() + LOOK_AGAIN_LIMIT)[0]]
+    except llm.Unavailable:
+        return lines[0]
