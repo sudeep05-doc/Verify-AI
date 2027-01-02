@@ -115,7 +115,13 @@ def test_drafted_answer_is_hidden_unless_the_evidence_confirms_it(monkeypatch):
     assert "1950" not in str(out) and out["plain"]["tone"] == "unclear" and "1947" in out["closest"]["quote"]
     evidence[0]["stance"] = "SUPPORTS"
     monkeypatch.setattr(main, "analyze_text", lambda text: checked("real"))
+    # A source says the same as the model remembers: that is an answer.
     assert main.answer_question("When?", "India became independent in 1947.")["reply"] == "India became independent in 1947."
+    monkeypatch.setattr(main, "analyze_text", lambda text: checked("real" if "1947" in text else "fake"))
+    # It remembers the wrong year: the right one is read in the evidence.
+    says(monkeypatch, "India became independent in 1947.")
+    monkeypatch.setattr(main.detector, "question_passages", lambda text, drafted: [("Wikipedia: India", evidence[0]["snippet"])])
+    assert main.answer_question("When did India become independent?", "India became independent in 1950.")["reply"] == "India became independent in 1947."
 
 
 @pytest.mark.parametrize("message, statement, kept", [
@@ -134,17 +140,16 @@ def test_rewriting_keeps_the_meaning(message, statement, kept):
     assert chat._keeps_the_claim(statement, message) is kept
 
 
-def test_question_gets_a_drafted_answer_to_check(monkeypatch):
-    says(monkeypatch, claim("", "question"), "Canberra is the capital of Australia.", claim("", "question"), "UNKNOWN", "UNKNOWN")
+def test_a_question_is_searched_with_its_own_words_not_from_memory(monkeypatch):
+    says(monkeypatch, claim("", "question"), claim("", "question"))
     assert chat.understand("What is the capital of Australia?") == {
-        "kind": "question", "statement": "Canberra is the capital of Australia.", "reply": ""}
-    # Not known from memory: the evidence is searched with the question itself.
+        "kind": "question", "statement": "What is the capital of Australia?", "reply": ""}
     assert chat.understand("Who is the mayor of Smalltown?")["statement"] == "Who is the mayor of Smalltown?"
     says(monkeypatch, claim("", "question"), "UNKNOWN")
     assert chat.understand("who built it?")["reply"] == chat.NO_ANSWER
-    # It says UNKNOWN too easily: asked again, it guesses, and the guess is checked like any answer.
-    says(monkeypatch, claim("", "question"), "UNKNOWN", "Mandarin Chinese has the most native speakers.")
-    assert chat.understand("Which language has the most native speakers?")["statement"] == "Mandarin Chinese has the most native speakers."
+    # The hint for a second search. It says UNKNOWN too easily: asked again, it guesses.
+    says(monkeypatch, "UNKNOWN", "Mandarin Chinese has the most native speakers.")
+    assert chat.remembered("Which language has the most native speakers?") == "Mandarin Chinese has the most native speakers."
 
 
 def test_predictions_and_advice_are_not_checked(monkeypatch):

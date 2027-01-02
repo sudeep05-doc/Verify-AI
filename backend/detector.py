@@ -26,6 +26,7 @@ import reasons
 import subjects
 import numbers_asked
 import occasions
+import asking
 import oneanswer
 import titles
 import quantities
@@ -1578,6 +1579,12 @@ def who_is(question):
 def when_it_happened(question):
     """(answer, [given sentences], years) for "when was the Titanic launched?", from the thing's own article. answer is ""
     when its sentences disagree. None: not such a question, or the article does not date it."""
+    if life := occasions.life_asked(question):
+        page = _page_of(life[0])
+        first = next(iter(_split_evidence_sentences(_whole_text(page))), "") if page else ""
+        date = occasions.life_date(first, life[1])
+        return (f"{re.sub(r' [(].*[)]$', '', page[0])} {life[1]} {'on' if re.match(r'[0-9]{1,2} |[A-Z]', date) else 'in'} {date}.",
+                [(3.0, page[:2], first, None)], {occasions.YEAR.search(date).group()}) if date else None
     asked = occasions.when_asked(question)
     if not asked:
         return None
@@ -1650,6 +1657,72 @@ def _whole_text(page):
     local = wikilocal.get()
     found = local.page(page[2]) if local else None
     return found[3] if found else ""
+
+
+ANSWER_PAGES, ANSWER_SENTENCES = 14, 7
+
+
+def answering_sentences(question):
+    """[(score, (title, url), sentence, None)], best first: the sentences of Wikipedia that may answer a question. They are
+    found by the question's own words standing close together, never by what the language model remembers."""
+    local = wikilocal.get()
+    wanted = asking.terms(question)
+    if not local or not wanted or not hasattr(local, "matching"):
+        return []
+    forms = {word: {_stem(form) for form in asking.said_as(word)} | {_stem(word)} for word in wanted}
+    weight = {word: 1.0 if len(asking.said_as(word)) > 1 else 1.4 for word in wanted}
+    stems = lambda text: {_stem(word) for word in re.findall(r"[^\W_]+(?:-[^\W_]+)*", text.casefold().replace("\u2019s", "").replace("'s", ""))}
+    covers = lambda words: {word for word in wanted if forms[word] & words}
+
+    own = []                # the articles the question names
+    for name in asking.names_in(question):
+        for item in filter(None, (_page_titled(name), *_bracketed_titles(name)[:12])):
+            if item[2] not in {page[2] for page in own} and not (len(own) > 1 and len(name.split()) == 1 and len(wanted) > 3):
+                own.append(item)
+    sizes = {item[2]: len(_whole_text(item)) for item in own[:30]}
+    own = sorted(own[:30], key=lambda item: -len(covers(stems(item[0]))) - sizes[item[2]] / 200_000)[:6]
+
+    found, queries = [], [wanted, *asking.looser(wanted)[:4]]
+    phrase, nth = asking.nth_phrase(question), asking.nth_said(question)
+    for words in [*([None] if phrase else []), *queries]:
+        try:
+            found += local.matching(phrase if words is None else asking.near(words))[:40]
+        except Exception as error:  # noqa: BLE001 - a word the index cannot take: the named articles remain
+            logger.info("Searching for a question's words failed (%s)", type(error).__name__)
+        if len({item[2] for item in found}) >= ANSWER_PAGES:
+            break
+    found = sorted({item[2]: item for item in found}.values(), key=lambda item: -len(covers(stems(item[0]))) - item[3] / 60_000)[:ANSWER_PAGES]
+    rows, named = [], {item[2] for item in own}
+    for item in [*own, *(item for item in found if item[2] not in named)]:
+        if _DISAMBIGUATION.search(item[0]) or item[0].startswith("List of"):
+            continue
+        text, titled = _whole_text(item), covers(stems(item[0]))
+        big = min(len(text) / 60_000, 1)
+        for place, sentence in enumerate(_split_evidence_sentences(text if item[2] in named else text[:5000])):
+            here = covers(stems(sentence))
+            if not here or place > 400:
+                continue
+            share = sum(weight[word] * (1 if word in here else 0.75 if word in titled and place < 12 else 0.4 if word in titled else 0)
+                        for word in wanted) / sum(weight.values())
+            if share >= 0.45:
+                rows.append([share + 0.2 * big + (0.15 if place < 3 else 0), item, sentence])
+    rows.sort(key=lambda row: -row[0])
+    rows = rows[:48]
+    for row, close in zip(rows, _similarities(question, [f"{row[1][0]}: {row[2]}" for row in rows])):
+        row[0] += close
+    needs = {"date": occasions.YEAR.search, "person": re.compile(r"[a-z,(]\s+\(?[A-Z][\w.'-]+\s+[A-Z]|^[A-Z][\w.'-]+\s+[A-Z]").search}.get(asking.kind(question))
+    for row in rows:
+        if needs and needs(row[2]):
+            row[0] += 0.15
+        if nth and nth.search(row[2]):       # "the second president", not "his second term as president"
+            row[0] += 0.5
+    rows.sort(key=lambda row: -row[0])
+    best, per_page = [], {}
+    for score, item, sentence in rows:
+        if per_page.get(item[2], 0) < 3 and sentence not in {one[2] for one in best}:
+            per_page[item[2]] = per_page.get(item[2], 0) + 1
+            best.append((round(score, 3), item[:2], sentence, None))
+    return best[:ANSWER_SENTENCES]
 
 
 def question_passages(question, drafted=""):

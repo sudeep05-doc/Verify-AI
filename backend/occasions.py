@@ -193,3 +193,25 @@ def author(sentences, work, book):
             if based and not book or place == 0 and not based and pattern is _BY or book and place < 2 and not based:
                 return said["name"].strip(), sentence
     return None
+
+
+_LIFE = re.compile(r"^\W*(?:when|(?:on|in)?\s*(?:what|which)\s+(?:year|date|day))\s+(?:(?P<died>did)|was|is)\s+(?P<who>.+?)\s+(?(died)(?:die|pass\s+away)|born)\W*$", re.I)
+_LIVED = re.compile(r"\((?P<before>[^()]{0,120}?)(?P<born>(?:\d{1,2}\s+)?(?:[A-Z][a-z]+\s+)?(?:\d{1,2},\s+)?1?\d{3}|20\d\d)\s*[\u2013-]\s*(?P<died>[^();]{4,40}?)\)")
+_BORN = re.compile(rf"\(\s*(?:[^()]{{0,120}}?[;,]\s*)?born\s+(?P<born>{_DATE.pattern})")
+
+
+def life_asked(question):
+    """("Mahatma Gandhi", "died") for "when did Mahatma Gandhi die?", or None."""
+    found = _LIFE.match(question)
+    return (found["who"].strip(), "died" if found["died"] else "was born") if found else None
+
+
+def life_date(opening, said):
+    """The date of birth or death in the first sentence of a person's article: "(2 October 1869 - 30 January 1948)", or ""."""
+    lived = _LIVED.search(opening[:400])
+    if lived:
+        date = lived["died" if said == "died" else "born"].strip()
+        whole = _DATE.fullmatch(date)
+        return date if whole else ""
+    born = _BORN.search(opening[:400]) if said == "was born" else None
+    return born["born"].strip() if born else ""
